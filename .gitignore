@@ -1,0 +1,57 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# Database
+*.db
+*.sqlite3
+
+# Environment variables
+.env
+.env.local
+.env.production
+
+# pytest
+.pytest_cache/
+
+# Uploads/media
+/uploads/
+/media/
+
+# IPython/Jupyter
+ipython_cache/
+__ipynb__/
+
+# PyCharm
+.idea/
+*.iws
+*.iml
+*.ipynb
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# Docker
+.dockerignore
+
+# Temporary files
+*.tmp
+*.temp
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+.SublimeMerge
+.SublimeText

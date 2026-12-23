@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.config import get_settings
+from app.db.models import Base
+
+
+def _prepare_db_config(raw_url: str) -> tuple[str, dict]:
+    if raw_url.startswith("postgresql://"):
+        raw_url = raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    elif raw_url.startswith("postgres://"):
+        raw_url = raw_url.replace("postgres://", "postgresql+asyncpg://", 1)
+
+    if not raw_url.startswith("postgresql+asyncpg://"):
+        return raw_url, {"pool_pre_ping": True}
+
+    parts = urlsplit(raw_url)
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    ssl_requested = params.pop("sslmode", None) in {"require", "verify-ca", "verify-full"} or (
+        params.pop("ssl", None) in {"require", "true", "1"}
+    )
+    params.pop("channel_binding", None)  # Not supported as a kwarg by asyncpg
+
+    clean_url = urlunsplit(parts._replace(query=urlencode(params)))
+    kwargs: dict = {"pool_pre_ping": True, "pool_size": 10, "max_overflow": 10}
+    if ssl_requested or "neon.tech" in parts.netloc:
+        kwargs["connect_args"] = {"ssl": "require"}
+    return clean_url, kwargs
+
+
+settings = get_settings()
+db_url, engine_kwargs = _prepare_db_config(settings.database_url)
+
+engine = create_async_engine(db_url, **engine_kwargs)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+
+async def init_db() -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+
+async def get_db() -> AsyncIterator[AsyncSession]:
+    async with AsyncSessionLocal() as session:
+        yield session

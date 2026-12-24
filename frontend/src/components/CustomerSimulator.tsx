@@ -1,12 +1,32 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Bot, Headset, PlusCircle, Send, Sparkles, UserRound } from "lucide-react";
-import { api, ChatMessage, formatISTTime, formatReason } from "@/lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Bot,
+  Headset,
+  PlusCircle,
+  Search,
+  Send,
+  Shuffle,
+  Sparkles,
+  UserRound,
+  Users,
+} from "lucide-react";
+import {
+  api,
+  ChatMessage,
+  formatISTTime,
+  formatLanguageLabel,
+  formatReason,
+  ShipmentSummary,
+} from "@/lib/api";
 
 const QUICK_TESTS = [
   { label: "Hinglish Re-attempt", text: "Main ghar pe nahi tha, parso shaam mein aa jao bhaiya" },
-  { label: "Bad Pincode (41102)", text: "Address galat hai. Flat 302, Shanti Apartments, Sector 21, SBI ATM ke paas, pincode 41102" },
+  {
+    label: "Bad Pincode (41102)",
+    text: "Address galat hai. Flat 302, Shanti Apartments, Sector 21, SBI ATM ke paas, pincode 41102",
+  },
   { label: "Fix Pincode (411021)", text: "Sorry, 411021 hai" },
   { label: "Hindi Reschedule", text: "हाँ चाहिए, कल सुबह में आ जाइए।" },
   { label: "Tamil Prepaid", text: "பணம் இல்லை. ஆன்லைனில் செலுத்தலாமா?" },
@@ -15,6 +35,15 @@ const QUICK_TESTS = [
   { label: "STOP Opt-out", text: "STOP" },
 ];
 
+const PRESET_NAMES_BY_LANG: Record<string, string[]> = {
+  hinglish: ["Aarav Sharma", "Rohan Mehta", "Neha Kapoor", "Vikram Malhotra"],
+  en: ["Priya Nair", "Siddharth Menon", "Ananya Iyer", "Kabir Khanna"],
+  hi: ["Rajesh Verma", "Pooja Tiwari", "Amit Srivastava", "Sunita Gupta"],
+  ta: ["Karthik Subramanian", "Divya Krishnan", "Arjun Natarajan", "Meenakshi Sundaram"],
+};
+
+const ALL_PRESET_NAMES = new Set(Object.values(PRESET_NAMES_BY_LANG).flat());
+
 interface Props {
   activeConvId: string | null;
   activeAwb: string | null;
@@ -22,9 +51,13 @@ interface Props {
 }
 
 export default function CustomerSimulator({ activeConvId, activeAwb, onSelectConv }: Props) {
+  const [customers, setCustomers] = useState<ShipmentSummary[]>([]);
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [switchingAwb, setSwitchingAwb] = useState<string | null>(null);
+
   const [reasonCode, setReasonCode] = useState("ADDRESS_ISSUE");
   const [language, setLanguage] = useState("hinglish");
-  const [customerName, setCustomerName] = useState("Aarav Sharma");
+  const [customerName, setCustomerName] = useState(PRESET_NAMES_BY_LANG.hinglish[0]);
   const [creating, setCreating] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -42,7 +75,26 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
 
   const sendingRef = useRef(false);
   const tempSeqRef = useRef(0);
+  const nameIdxRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const refreshCustomers = useCallback(async () => {
+    const res = await api.listShipments({ limit: "50" });
+    setCustomers(res.items);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listShipments({ limit: "50" })
+      .then((res) => {
+        if (!cancelled) setCustomers(res.items);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadThread = useCallback(async (convId: string, force = false) => {
     if (!force && sendingRef.current) return;
@@ -60,28 +112,102 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
   }, []);
 
   useEffect(() => {
-    if (activeConvId) {
-      loadThread(activeConvId, true).catch(() => {});
-      const t = setInterval(() => {
-        if (!sendingRef.current) {
-          loadThread(activeConvId).catch(() => {});
-        }
-      }, 3500);
-      return () => clearInterval(t);
-    }
+    if (!activeConvId) return;
+    let cancelled = false;
+    api
+      .getChatThread(activeConvId)
+      .then((data) => {
+        if (cancelled) return;
+        setMessages(data.messages);
+        setMeta({
+          brand: data.brand,
+          reason_code: data.reason_code,
+          cod_amount: data.cod_amount,
+          status: data.status,
+          mode: data.mode,
+          opted_out: data.opted_out,
+        });
+      })
+      .catch(() => {});
+
+    const t = setInterval(() => {
+      if (!sendingRef.current) {
+        loadThread(activeConvId).catch(() => {});
+      }
+    }, 3500);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
   }, [activeConvId, loadThread]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, sending]);
 
+  const filteredCustomers = useMemo(() => {
+    const q = customerSearch.trim().toLowerCase();
+    if (!q) return customers;
+    return customers.filter(
+      (c) =>
+        c.customer_name.toLowerCase().includes(q) ||
+        c.awb.toLowerCase().includes(q) ||
+        c.brand.toLowerCase().includes(q)
+    );
+  }, [customers, customerSearch]);
+
+  const activeCustomer = useMemo(
+    () => customers.find((c) => c.awb === activeAwb) ?? null,
+    [customers, activeAwb]
+  );
+
+  const handleSelectExistingCustomer = async (awb: string) => {
+    if (!awb) return;
+    const target = customers.find((c) => c.awb === awb);
+    if (!target) return;
+
+    setError(null);
+    if (target.conversation_id) {
+      onSelectConv(target.conversation_id, target.awb);
+      return;
+    }
+
+    setSwitchingAwb(awb);
+    try {
+      const started = await api.startChatForAwb(awb);
+      onSelectConv(started.conversation_id, started.awb);
+      await Promise.all([loadThread(started.conversation_id, true), refreshCustomers()]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not open customer chat");
+    } finally {
+      setSwitchingAwb(null);
+    }
+  };
+
+  const handleLanguageChange = (nextLang: string) => {
+    setLanguage(nextLang);
+    if (ALL_PRESET_NAMES.has(customerName.trim()) || !customerName.trim()) {
+      const pool = PRESET_NAMES_BY_LANG[nextLang] ?? PRESET_NAMES_BY_LANG.en;
+      nameIdxRef.current = (nameIdxRef.current + 1) % pool.length;
+      setCustomerName(pool[nameIdxRef.current]);
+    }
+  };
+
+  const handleCyclePresetName = () => {
+    const pool = PRESET_NAMES_BY_LANG[language] ?? PRESET_NAMES_BY_LANG.en;
+    nameIdxRef.current = (nameIdxRef.current + 1) % pool.length;
+    setCustomerName(pool[nameIdxRef.current]);
+  };
+
   const handleCreateLiveNdr = async () => {
     setCreating(true);
     setError(null);
     try {
-      const res = await api.createSandboxNdrChat(reasonCode, language, customerName);
+      const nameToUse = customerName.trim() || PRESET_NAMES_BY_LANG.en[0];
+      const res = await api.createSandboxNdrChat(reasonCode, language, nameToUse);
       onSelectConv(res.conversation_id, res.awb);
-      await loadThread(res.conversation_id, true);
+      await Promise.all([loadThread(res.conversation_id, true), refreshCustomers()]);
+      handleCyclePresetName();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create sandbox NDR");
     } finally {
@@ -123,60 +249,113 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
 
   return (
     <div className="grid h-full grid-cols-1 gap-4 lg:grid-cols-12 min-h-0">
-      {/* Left: Live Sandbox NDR Generator */}
-      <div className="lg:col-span-4 space-y-3.5 overflow-y-auto min-h-0 pr-0.5">
-        <div className="rounded-xl border border-emerald-400/25 bg-emerald-500/10 p-3 text-xs text-emerald-100">
-          <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
-            <UserRound className="h-3.5 w-3.5" />
-            Customer Perspective (WhatsApp Simulator)
+      {/* Left Column: Existing Customer Switcher + Mint New NDR + Quick Replies */}
+      <div className="lg:col-span-4 space-y-3 overflow-y-auto min-h-0 pr-0.5">
+        {/* 1. Pick Any Customer From Live Queue */}
+        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+              <Users className="h-3.5 w-3.5 text-indigo-300" />
+              Switch Customer ({customers.length} live)
+            </div>
+            <span className="text-[10px] text-slate-400">From TMS queue</span>
           </div>
-          <p className="mt-1 text-[11px] text-emerald-100/80">
-            Messages sent here hit the live orchestrator and write confirmed updates directly to Dellivery&apos;s TMS sandbox.
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+            <input
+              value={customerSearch}
+              onChange={(e) => setCustomerSearch(e.target.value)}
+              placeholder="Filter by name, AWB, brand…"
+              className="w-full rounded-lg border border-white/10 bg-slate-950 py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-400/50 focus:outline-none"
+            />
+          </div>
+
+          <select
+            value={activeAwb ?? ""}
+            disabled={switchingAwb !== null}
+            onChange={(e) => handleSelectExistingCustomer(e.target.value)}
+            className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-2 text-xs text-slate-100 focus:border-emerald-400/50 focus:outline-none disabled:opacity-50"
+          >
+            <option value="">
+              {switchingAwb
+                ? `Opening ${switchingAwb}…`
+                : `Select a customer (${filteredCustomers.length} available)…`}
+            </option>
+            {filteredCustomers.map((c) => {
+              const statusTag =
+                !c.conversation_id && c.resolution_status === "active"
+                  ? "PENDING"
+                  : c.resolution_status.toUpperCase();
+              return (
+                <option key={c.id} value={c.awb}>
+                  {c.customer_name} · {c.brand} ({c.awb}) · {statusTag}
+                </option>
+              );
+            })}
+          </select>
+
+          <p className="text-[10px] text-slate-400">
+            Resumes active chats or starts AI outreach automatically for pending shipments.
           </p>
         </div>
 
-        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-3">
+        {/* 2. Mint Fresh Sandbox NDR */}
+        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-2.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-            <PlusCircle className="h-4 w-4 text-emerald-400" />
-            Mint Live Sandbox NDR
+            <PlusCircle className="h-3.5 w-3.5 text-emerald-400" />
+            Mint New Sandbox NDR
           </div>
-          <div className="space-y-2.5 text-xs">
-            <label className="block space-y-1">
-              <span className="text-[11px] text-slate-400">Failure Reason</span>
-              <select
-                value={reasonCode}
-                onChange={(e) => setReasonCode(e.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-              >
-                <option value="ADDRESS_ISSUE">Address Issue (Pincode + Landmark)</option>
-                <option value="CUSTOMER_NOT_REACHABLE">Customer Not Reachable</option>
-                <option value="COD_NOT_READY">COD Not Ready (Prepaid Switch)</option>
-                <option value="FUTURE_DELIVERY_REQUESTED">Future Delivery Requested</option>
-                <option value="CUSTOMER_REFUSED">Customer Refused (RTO)</option>
-              </select>
-            </label>
+          <div className="space-y-2 text-xs">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-400">Failure Reason</span>
+                <select
+                  value={reasonCode}
+                  onChange={(e) => setReasonCode(e.target.value)}
+                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="ADDRESS_ISSUE">Address Issue</option>
+                  <option value="CUSTOMER_NOT_REACHABLE">Not Reachable</option>
+                  <option value="COD_NOT_READY">COD Not Ready</option>
+                  <option value="FUTURE_DELIVERY_REQUESTED">Future Delivery</option>
+                  <option value="CUSTOMER_REFUSED">Customer Refused</option>
+                </select>
+              </label>
 
-            <label className="block space-y-1">
-              <span className="text-[11px] text-slate-400">Initial Language</span>
-              <select
-                value={language}
-                onChange={(e) => setLanguage(e.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-              >
-                <option value="en">English</option>
-                <option value="hinglish">Hinglish</option>
-                <option value="hi">Hindi (हिन्दी)</option>
-                <option value="ta">Tamil (தமிழ்)</option>
-              </select>
-            </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-400">Language</span>
+                <select
+                  value={language}
+                  onChange={(e) => handleLanguageChange(e.target.value)}
+                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="en">English</option>
+                  <option value="hinglish">Hinglish</option>
+                  <option value="hi">Hindi (हिन्दी)</option>
+                  <option value="ta">Tamil (தமிழ்)</option>
+                </select>
+              </label>
+            </div>
 
             <label className="block space-y-1">
               <span className="text-[11px] text-slate-400">Customer Name</span>
-              <input
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Enter any customer name…"
+                  className="flex-1 rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={handleCyclePresetName}
+                  title="Pick another realistic customer name"
+                  className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/5 px-2.5 text-slate-300 hover:bg-white/10 hover:text-white transition"
+                >
+                  <Shuffle className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </label>
 
             <button
@@ -195,6 +374,7 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
           )}
         </div>
 
+        {/* 3. Quick Test Replies */}
         <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
           <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             <Sparkles className="h-3.5 w-3.5 text-emerald-400" /> Quick Test Replies
@@ -215,14 +395,16 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
         </div>
       </div>
 
-      {/* Right: Customer WhatsApp Frame */}
+      {/* Right Column: Customer WhatsApp Frame */}
       <div className="lg:col-span-8 flex justify-center min-h-[520px] lg:min-h-0">
         <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-slate-950/60 overflow-hidden flex flex-col min-h-0">
           {/* Header */}
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/80 px-4 py-2.5">
             <div>
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <span>Dellivery Support · WhatsApp</span>
+              <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-white">
+                <span>
+                  {activeCustomer ? `${activeCustomer.customer_name} · WhatsApp` : "Dellivery Support · WhatsApp"}
+                </span>
                 {meta && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
@@ -245,8 +427,10 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
                 {activeAwb && meta
-                  ? `${activeAwb} · ${meta.brand} · ${formatReason(meta.reason_code)} · COD ₹${meta.cod_amount}`
-                  : "Mint a live NDR on the left or open one from Ops Desk"}
+                  ? `${activeAwb} · ${meta.brand} · ${formatReason(meta.reason_code)} · ${formatLanguageLabel(
+                      activeCustomer?.language || language
+                    )} · COD ₹${meta.cod_amount}`
+                  : "Pick an existing customer or mint a fresh sandbox NDR on the left"}
               </div>
             </div>
 
@@ -257,11 +441,12 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             )}
           </div>
 
-          {/* Messages (Consistent Role Colors: Customer=Emerald, AI=Indigo, Human=Amber) */}
+          {/* Messages */}
           <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5">
             {!activeConvId ? (
               <div className="mx-auto mt-16 max-w-sm rounded-xl border border-white/10 bg-white/[0.03] p-5 text-center text-xs text-slate-400">
-                Click <strong>Mint Live NDR &amp; Start Chat</strong> on the left to simulate a live customer conversation.
+                Select any live customer from <strong>Switch Customer</strong> or click{" "}
+                <strong>Mint Live NDR &amp; Start Chat</strong> on the left.
               </div>
             ) : (
               messages.map((m) => {
@@ -290,7 +475,8 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
                         >
                           {isCustomer ? (
                             <>
-                              <UserRound className="h-3 w-3" /> You (Customer)
+                              <UserRound className="h-3 w-3" />{" "}
+                              {activeCustomer ? activeCustomer.customer_name : "You (Customer)"}
                             </>
                           ) : isHuman ? (
                             <>
@@ -329,7 +515,7 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             <div ref={bottomRef} />
           </div>
 
-          {/* Compact Amber Takeover Notice above Input */}
+          {/* Compact Amber Takeover Notice */}
           {meta?.mode === "human" && !meta.opted_out && (
             <div className="shrink-0 border-t border-amber-400/25 bg-amber-500/10 px-3.5 py-1.5 text-center text-[11px] text-amber-200">
               Human Ops Agent has taken over this chat — AI auto-replies are paused. Reply from{" "}

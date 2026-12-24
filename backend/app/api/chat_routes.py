@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import desc, select
@@ -118,7 +120,13 @@ async def get_chat_thread(conversation_id: str, db: AsyncSession = Depends(get_d
                 "sender": m.sender,
                 "text": m.text,
                 "language": m.language,
-                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "created_at": (
+                    (m.created_at if m.created_at.tzinfo else m.created_at.replace(tzinfo=timezone.utc))
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                    if m.created_at
+                    else None
+                ),
             }
             for m in msgs
         ],

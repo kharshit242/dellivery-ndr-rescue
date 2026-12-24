@@ -27,7 +27,6 @@ from app.services.validators import validate_reattempt_date, verify_pincode_serv
 
 router = APIRouter(prefix="/api", tags=["ops"])
 
-# Estimated Meta WhatsApp India utility conversation cost (INR) for unit-economics transparency
 ESTIMATED_WHATSAPP_UTILITY_INR = 0.12
 
 
@@ -35,6 +34,11 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    u = _ensure_utc(dt)
+    return u.isoformat().replace("+00:00", "Z") if u else None
 
 
 # --- Request Schemas ---
@@ -73,12 +77,15 @@ class SyncNowReq(BaseModel):
     auto_start_conversations: bool = False
 
 
-# --- 1. Live KPIs & Unit Economics (M5 + G1) ---
+# --- 1. Live KPIs & Unit Economics ---
 
 @router.get("/ops/metrics")
 async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     total_shipments = (await db.execute(select(func.count(Shipment.id)))).scalar() or 0
-    contacted = (await db.execute(select(func.count(Conversation.id)))).scalar() or 0
+    contacted = (
+        await db.execute(select(func.count(func.distinct(Conversation.shipment_id))))
+    ).scalar() or 0
+    uncontacted = max(0, total_shipments - contacted)
 
     status_rows = (
         await db.execute(
@@ -96,7 +103,6 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     resolved = rescued + rto + opted_out
     rescued_pct = round((rescued / resolved * 100.0), 1) if resolved > 0 else 0.0
 
-    # Median time to resolve (minutes)
     resolved_convs = (
         await db.execute(
             select(Conversation.created_at, Conversation.resolved_at).where(
@@ -104,15 +110,17 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
             )
         )
     ).all()
-    durations_mins = []
+    durations_secs = []
     for created_at, resolved_at in resolved_convs:
         c_utc, r_utc = _ensure_utc(created_at), _ensure_utc(resolved_at)
         if c_utc and r_utc and r_utc >= c_utc:
-            durations_mins.append((r_utc - c_utc).total_seconds() / 60.0)
-    median_resolve_mins = round(statistics.median(durations_mins), 2) if durations_mins else 0.0
+            durations_secs.append((r_utc - c_utc).total_seconds())
+    median_resolve_secs = round(statistics.median(durations_secs), 1) if durations_secs else 0.0
+    median_resolve_mins = round(median_resolve_secs / 60.0, 2)
 
-    # LLM + messaging unit economics (₹ / rescued shipment)
-    total_llm_inr = (await db.execute(select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0)))).scalar() or 0.0
+    total_llm_inr = (
+        await db.execute(select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0)))
+    ).scalar() or 0.0
     total_tokens = (
         await db.execute(
             select(func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0))
@@ -124,7 +132,6 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     cost_per_rescued_inr = round(total_cost_inr / rescued, 4) if rescued > 0 else 0.0
     llm_cost_per_rescued_inr = round(float(total_llm_inr) / rescued, 4) if rescued > 0 else 0.0
 
-    # Reason code breakdown
     reason_rows = (
         await db.execute(
             select(Shipment.reason_code, func.count(Shipment.id)).group_by(Shipment.reason_code)
@@ -134,14 +141,16 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     return {
         "total_shipments": total_shipments,
         "contacted": contacted,
+        "uncontacted": uncontacted,
         "resolved": resolved,
         "rescued": rescued,
         "rto": rto,
         "escalated": escalated,
         "opted_out": opted_out,
         "rescued_pct": rescued_pct,
+        "median_time_to_resolve_secs": median_resolve_secs,
         "median_time_to_resolve_mins": median_resolve_mins,
-        "estimated_rto_savings_inr": rescued * 175,  # midpoint of ₹150–₹200 RTO freight cost
+        "estimated_rto_savings_inr": rescued * 175,
         "llm_total_cost_inr": round(float(total_llm_inr), 4),
         "whatsapp_est_cost_inr": round(whatsapp_est_inr, 4),
         "cost_per_rescued_inr": cost_per_rescued_inr,
@@ -152,7 +161,7 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     }
 
 
-# --- 2. Live Filterable Shipment Queue (M5) ---
+# --- 2. Live Filterable Shipment Queue ---
 
 @router.get("/ops/shipments")
 async def list_ops_shipments(
@@ -160,15 +169,19 @@ async def list_ops_shipments(
     reason_code: str | None = None,
     brand: str | None = None,
     language: str | None = None,
+    contact_state: str | None = None,
     q: str | None = None,
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Shipment).order_by(desc(Shipment.updated_at))
 
     if status and status != "all":
-        stmt = stmt.where(Shipment.resolution_status == status)
+        if status == "resolved":
+            stmt = stmt.where(Shipment.resolution_status.in_(["rescued", "rto", "opted_out"]))
+        else:
+            stmt = stmt.where(Shipment.resolution_status == status)
     if reason_code and reason_code != "all":
         stmt = stmt.where(Shipment.reason_code == reason_code)
     if brand and brand != "all":
@@ -181,12 +194,14 @@ async def list_ops_shipments(
                 Shipment.brand.ilike(pattern),
                 Shipment.address_city.ilike(pattern),
                 Shipment.ndr_id.ilike(pattern),
+                Shipment.customer_name.ilike(pattern),
             )
         )
 
-    shipments = (await db.execute(stmt.offset(offset).limit(limit))).scalars().all()
-    results = []
-    for s in shipments:
+    all_shipments = (await db.execute(stmt)).scalars().all()
+    filtered = []
+
+    for s in all_shipments:
         conv = (
             await db.execute(
                 select(Conversation)
@@ -196,16 +211,57 @@ async def list_ops_shipments(
             )
         ).scalar_one_or_none()
 
+        is_contacted = conv is not None
+        if contact_state == "contacted" and not is_contacted:
+            continue
+        if contact_state == "uncontacted" and is_contacted:
+            continue
+
         detected_lang = conv.detected_language if conv else (s.preferred_language or "en")
         if language and language != "all" and detected_lang != language:
             continue
 
-        results.append(
+        last_msg = None
+        if conv:
+            last_msg = (
+                await db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conv.id)
+                    .order_by(desc(Message.created_at))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        escalation_reason = None
+        if s.resolution_status == "escalated":
+            if conv and conv.status == "closed_abuse":
+                escalation_reason = "Customer Frustrated"
+            elif conv and conv.reminder_sent_at is not None:
+                escalation_reason = "No Reply (1/1)"
+            else:
+                escalation_reason = "Ops Review"
+
+        waiting_for_reply = bool(
+            last_msg
+            and last_msg.sender == "customer"
+            and conv
+            and not conv.opted_out
+            and conv.status not in {"resolved", "opted_out", "closed_abuse"}
+        )
+
+        item_name = (
+            s.items_json[0].get("name")
+            if isinstance(s.items_json, list) and s.items_json and isinstance(s.items_json[0], dict)
+            else "Order item"
+        )
+
+        filtered.append(
             {
                 "id": s.id,
                 "awb": s.awb,
                 "ndr_id": s.ndr_id,
                 "brand": s.brand,
+                "item_name": item_name,
                 "reason_code": s.reason_code,
                 "courier_remark": s.courier_remark,
                 "attempt_no": s.attempt_no,
@@ -218,17 +274,30 @@ async def list_ops_shipments(
                 "resolution_status": s.resolution_status,
                 "final_action": s.final_action,
                 "language": detected_lang,
+                "is_contacted": is_contacted,
                 "conversation_id": conv.id if conv else None,
                 "conversation_status": conv.status if conv else None,
                 "conversation_mode": conv.mode if conv else "ai",
+                "reminder_sent": bool(conv and conv.reminder_sent_at is not None),
                 "opted_out": conv.opted_out if conv else False,
-                "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+                "waiting_for_reply": waiting_for_reply,
+                "escalation_reason": escalation_reason,
+                "last_message_sender": last_msg.sender if last_msg else None,
+                "last_message_at": _iso_utc(last_msg.created_at) if last_msg else None,
+                "updated_at": _iso_utc(s.updated_at),
             }
         )
-    return {"items": results, "count": len(results)}
+
+    total_matching = len(filtered)
+    page_items = filtered[offset : offset + limit]
+    return {
+        "items": page_items,
+        "count": len(page_items),
+        "total_matching": total_matching,
+    }
 
 
-# --- 3. Shipment Detail, Conversation Thread, Outbox & Chronological Timeline (M4 + M5) ---
+# --- 3. Shipment Detail, Conversation Thread, Outbox & Chronological Timeline ---
 
 @router.get("/ops/shipments/{awb}")
 async def get_ops_shipment_detail(
@@ -283,7 +352,7 @@ async def get_ops_shipment_detail(
                 "redacted_text": m.redacted_text,
                 "language": m.language,
                 "metadata": m.metadata_json,
-                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "created_at": _iso_utc(m.created_at),
             }
             for m in msgs
         ]
@@ -317,7 +386,7 @@ async def get_ops_shipment_detail(
             "reason_code": shipment.reason_code,
             "courier_remark": shipment.courier_remark,
             "attempt_no": shipment.attempt_no,
-            "attempted_at": shipment.attempted_at.isoformat() if shipment.attempted_at else None,
+            "attempted_at": _iso_utc(shipment.attempted_at),
             "payment_mode": shipment.payment_mode,
             "cod_amount": shipment.cod_amount,
             "customer_name": shipment.customer_name,
@@ -346,9 +415,9 @@ async def get_ops_shipment_detail(
             "mode": conv.mode,
             "detected_language": conv.detected_language,
             "opted_out": conv.opted_out,
-            "reminder_sent_at": conv.reminder_sent_at.isoformat() if conv.reminder_sent_at else None,
+            "reminder_sent_at": _iso_utc(conv.reminder_sent_at),
             "pending_action": conv.pending_action_json,
-            "resolved_at": conv.resolved_at.isoformat() if conv.resolved_at else None,
+            "resolved_at": _iso_utc(conv.resolved_at),
         }
         if conv
         else None,
@@ -360,7 +429,7 @@ async def get_ops_shipment_detail(
                 "actor": t.actor,
                 "summary": t.summary,
                 "details": t.details_json,
-                "created_at": t.created_at.isoformat() if t.created_at else None,
+                "created_at": _iso_utc(t.created_at),
             }
             for t in timeline
         ],
@@ -372,14 +441,14 @@ async def get_ops_shipment_detail(
                 "status": o.status,
                 "attempts": o.attempts,
                 "last_http_status": o.last_http_status,
-                "created_at": o.created_at.isoformat() if o.created_at else None,
+                "created_at": _iso_utc(o.created_at),
             }
             for o in outbox_rows
         ],
     }
 
 
-# --- 4. Human Takeover, Manual Ops Reply & Manual TMS Write-Back (M5) ---
+# --- 4. Human Takeover, Manual Ops Reply & Manual TMS Write-Back ---
 
 @router.post("/ops/conversations/{conversation_id}/takeover")
 async def toggle_human_takeover(
@@ -396,7 +465,7 @@ async def toggle_human_takeover(
     conv.mode = body.mode
     event_type = "human_takeover" if body.mode == "human" else "ai_resumed"
     summary = (
-        f"{body.agent_name} took over conversation (AI auto-replies paused)"
+        f"{body.agent_name} took over conversation — AI auto-replies paused"
         if body.mode == "human"
         else f"{body.agent_name} handed conversation back to AI agent"
     )
@@ -429,7 +498,19 @@ async def ops_human_reply(
         raise HTTPException(status_code=409, detail="Customer has opted out (STOP); messaging is blocked")
 
     shipment = (await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))).scalar_one()
+    was_ai = conv.mode != "human"
     conv.mode = "human"
+    if was_ai:
+        db.add(
+            TimelineEvent(
+                shipment_id=shipment.id,
+                awb=shipment.awb,
+                event_type="human_takeover",
+                actor="ops_human",
+                summary=f"{body.agent_name} took over conversation — AI auto-replies paused",
+                details_json={"agent_name": body.agent_name, "mode": "human"},
+            )
+        )
     msg = Message(
         conversation_id=conv.id,
         sender="human_ops",
@@ -451,7 +532,12 @@ async def ops_human_reply(
     )
     await db.commit()
     await db.refresh(msg)
-    return {"id": msg.id, "sender": msg.sender, "text": msg.text, "created_at": msg.created_at.isoformat()}
+    return {
+        "id": msg.id,
+        "sender": msg.sender,
+        "text": msg.text,
+        "created_at": _iso_utc(msg.created_at),
+    }
 
 
 @router.post("/ops/shipments/{awb}/manual-action")
@@ -528,7 +614,7 @@ async def ops_manual_tms_action(
             awb=shipment.awb,
             event_type="ops_manual_tms_write",
             actor="ops_human",
-            summary=f"{body.agent_name} executed manual TMS {body.action}",
+            summary=f"{body.agent_name} executed manual TMS {body.action.replace('_', ' ')}",
             details_json={"action": body.action, "idempotency_key": outbox.idempotency_key},
         )
     )
@@ -536,7 +622,7 @@ async def ops_manual_tms_action(
     return {"status": "ok", "action": body.action, "idempotency_key": outbox.idempotency_key}
 
 
-# --- 5. Reminder Trigger & Bonus Outbound Voice Call Escalation (+30 pts) ---
+# --- 5. Reminder Trigger & Outbound Voice Escalation ---
 
 @router.post("/ops/conversations/{conversation_id}/remind")
 async def trigger_single_reminder(
@@ -554,10 +640,6 @@ async def trigger_outbound_voice_escalation(
     conversation_id: str,
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    Bonus (+30 pts): Outbound multilingual AI voice call escalation for silent/no-reply shipments.
-    Generates native-language TTS script for Web Speech / Twilio playback and logs audit event.
-    """
     conv = (
         await db.execute(select(Conversation).where(Conversation.id == conversation_id))
     ).scalar_one_or_none()
@@ -600,7 +682,7 @@ async def trigger_outbound_voice_escalation(
     }
 
 
-# --- 6. Brand Configs (G2) ---
+# --- 6. Brand Configs ---
 
 @router.get("/ops/brands")
 async def list_brand_configs(db: AsyncSession = Depends(get_db)):
@@ -648,7 +730,7 @@ async def update_brand_config(
     }
 
 
-# --- 7. On-Demand TMS Poll & Webhook Ingestion (M2) ---
+# --- 7. On-Demand TMS Poll & Webhook Ingestion ---
 
 @router.post("/ops/sync-now")
 async def ops_sync_now(body: SyncNowReq, request: Request):
@@ -671,12 +753,10 @@ async def tms_webhook_receiver(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    """Receives ndr.created webhook events (supplementing the primary 50/page poller)."""
     settings = get_settings()
     ndr = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     if not ndr or not ndr.get("awb"):
         return {"status": "ignored"}
-
     orchestrator = request.app.state.orchestrator
     shipment = await orchestrator.upsert_shipment_from_ndr(
         db, settings.tms_api_key or "webhook-default", ndr

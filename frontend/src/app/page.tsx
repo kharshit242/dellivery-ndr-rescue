@@ -72,10 +72,7 @@ export default function HomePage() {
       {/* Main Viewport Region */}
       <main className="flex-1 min-h-0 flex flex-col">
         {tab === "ops" && (
-          <OpsConsole
-            onOpenCustomerChat={openSimulator}
-            onOpenAnalytics={() => setTab("analytics")}
-          />
+          <OpsConsole onOpenCustomerChat={openSimulator} />
         )}
         {tab === "chat" && (
           <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden mx-auto w-full max-w-[1600px] p-3.5">

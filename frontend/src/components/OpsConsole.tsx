@@ -59,10 +59,9 @@ const DOT_COLORS = {
 
 interface Props {
   onOpenCustomerChat: (convId: string, awb: string) => void;
-  onOpenAnalytics: () => void;
 }
 
-export default function OpsConsole({ onOpenCustomerChat, onOpenAnalytics }: Props) {
+export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const [metrics, setMetrics] = useState<OpsMetrics | null>(null);
   const [shipments, setShipments] = useState<ShipmentSummary[]>([]);
   const [totalMatching, setTotalMatching] = useState(0);
@@ -593,14 +592,6 @@ export default function OpsConsole({ onOpenCustomerChat, onOpenAnalytics }: Prop
               title="Estimated return freight saved at ₹175 avg per rescued shipment"
             />
           </div>
-
-          <button
-            type="button"
-            onClick={onOpenAnalytics}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-slate-400 hover:bg-white/5 hover:text-slate-100 transition"
-          >
-            Analytics <ArrowUpRight className="h-3 w-3" />
-          </button>
         </div>
       </div>
 

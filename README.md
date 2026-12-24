@@ -71,7 +71,7 @@ POST https://dellivery-ndr-rescue-xi.vercel.app/api/eval/conversations/{conversa
 ### Prerequisites
 * Python 3.12+ and Node.js 20+
 * Google Cloud ADC (`gcloud auth application-default login`) or a Gemini / NVIDIA NIM API key
-* A sandbox `TMS_API_KEY` from `POST [https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants](https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants)`
+* A sandbox `TMS_API_KEY` from `POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants`
 
 ### 1. Backend (FastAPI)
 ```bash
@@ -111,3 +111,4 @@ backend/.venv/bin/python -u eval/run_eval.py --concurrency 12
   * Used AI to accelerate FastAPI/SQLAlchemy boilerplate, Next.js Ops Console components, and initial `pytest` + 300-conversation harness scaffolding.
   * Manually inspected the live TMS sandbox API responses, caught contract differences (`data`/`next_page` pagination, `valid`/`serviceable` pincode response, `db-f1-micro` connection limits), debugged Vertex AI ADC initialization vs. fallback routing, refined deterministic date/slot fallbacks (`extract_reattempt_parts`) and Sunday IST guards after analyzing real eval failures, and audited UI state transitions (UTC→IST conversion, `PENDING` vs `ACTIVE` queue badges, escalated state handling, and optimistic chat rendering).
   * Verified changes via live TMS sandbox smoke tests, `pytest` chaos tests, `tsc`/`eslint`/`next build`, and fresh-tenant live production tests against the deployed Vercel + Cloud Run stack.
+

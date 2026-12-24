@@ -23,10 +23,15 @@ def _prepare_db_config(raw_url: str) -> tuple[str, dict]:
     ssl_requested = params.pop("sslmode", None) in {"require", "verify-ca", "verify-full"} or (
         params.pop("ssl", None) in {"require", "true", "1"}
     )
-    params.pop("channel_binding", None)  # Not supported as a kwarg by asyncpg
+    params.pop("channel_binding", None)
 
     clean_url = urlunsplit(parts._replace(query=urlencode(params)))
-    kwargs: dict = {"pool_pre_ping": True, "pool_size": 10, "max_overflow": 10}
+    kwargs: dict = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "pool_size": 10,
+        "max_overflow": 10,
+    }
     if ssl_requested or "neon.tech" in parts.netloc:
         kwargs["connect_args"] = {"ssl": "require"}
     return clean_url, kwargs

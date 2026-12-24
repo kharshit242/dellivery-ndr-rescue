@@ -41,21 +41,37 @@ import {
 } from "@/lib/api";
 
 const STATUS_PILL: Record<string, string> = {
-  rescued: "bg-emerald-500/15 text-emerald-300 border-emerald-400/30",
-  rto: "bg-rose-500/15 text-rose-300 border-rose-400/30",
-  escalated: "bg-amber-500/15 text-amber-300 border-amber-400/30",
-  opted_out: "bg-slate-500/20 text-slate-300 border-slate-400/30",
-  active: "bg-indigo-500/15 text-indigo-200 border-indigo-400/30",
-  pending: "bg-white/5 text-slate-400 border-white/10",
+  rescued: "bg-[rgba(16,185,129,0.12)] text-[#34D399] border-[rgba(16,185,129,0.25)]",
+  rto: "bg-[rgba(244,63,94,0.12)] text-[#FB7185] border-[rgba(244,63,94,0.25)]",
+  escalated: "bg-[rgba(245,158,11,0.12)] text-[#FBBF24] border-[rgba(245,158,11,0.25)]",
+  opted_out: "bg-[#18181B] text-[#A1A1AA] border-[#27272A]",
+  active: "bg-[rgba(20,184,166,0.12)] text-[#2DD4BF] border-[rgba(20,184,166,0.28)]",
+  pending: "bg-[rgba(56,189,248,0.12)] text-[#38BDF8] border-[rgba(56,189,248,0.25)]",
 };
 
 const DOT_COLORS = {
-  emerald: "bg-emerald-400",
-  amber: "bg-amber-400",
-  rose: "bg-rose-400",
-  sky: "bg-sky-400",
-  violet: "bg-violet-400",
+  emerald: "bg-[#10B981]",
+  amber: "bg-[#F59E0B]",
+  rose: "bg-[#F43F5E]",
+  sky: "bg-[#38BDF8]",
+  violet: "bg-[#14B8A6]",
 };
+
+function getTimelineDotColor(
+  eventType: string,
+  tone: keyof typeof DOT_COLORS
+): string {
+  if (eventType === "outbound_sent" || eventType === "ai_resumed" || eventType === "voice_call_initiated") {
+    return "bg-[#14B8A6]";
+  }
+  if (eventType === "ndr_ingested") {
+    return "bg-[#38BDF8]";
+  }
+  if (eventType === "escalated_no_reply" || eventType === "reminder_sent") {
+    return "bg-[#F59E0B]";
+  }
+  return DOT_COLORS[tone];
+}
 
 interface Props {
   onOpenCustomerChat: (convId: string, awb: string) => void;
@@ -354,7 +370,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     if (!detail) return [];
     const items: Array<
       | { kind: "msg"; id: string; at: number; msg: ChatMessage }
-      | { kind: "divider"; id: string; at: number; label: string; tone: "amber" | "violet" | "rose" }
+      | { kind: "divider"; id: string; at: number; label: string; tone: "amber" | "teal" | "rose" }
     > = detail.messages.map((m) => ({
       kind: "msg",
       id: m.id,
@@ -373,11 +389,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     for (const ev of detail.timeline) {
       if (!dividerEvents.has(ev.event_type)) continue;
       const h = humanizeTimelineEvent(ev);
-      const tone: "amber" | "violet" | "rose" =
+      const tone: "amber" | "teal" | "rose" =
         ev.event_type === "opted_out" || ev.event_type === "escalated_abuse"
           ? "rose"
           : ev.event_type === "ai_resumed" || ev.event_type === "voice_call_initiated"
-          ? "violet"
+          ? "teal"
           : "amber";
       items.push({
         kind: "divider",
@@ -412,34 +428,58 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const chatStatusBadge = useMemo(() => {
     if (!detail) return null;
     if (!detail.conversation) {
-      return { label: "Pending", cls: "border-white/10 bg-white/5 text-slate-300", dot: "bg-slate-400" };
+      return {
+        label: "Pending",
+        cls: "border-[rgba(56,189,248,0.25)] bg-[rgba(56,189,248,0.12)] text-[#38BDF8]",
+        dot: "bg-[#38BDF8]",
+      };
     }
     if (isOptedOut) {
-      return { label: "Opted Out", cls: "border-rose-400/30 bg-rose-500/15 text-rose-200", dot: "bg-rose-400" };
+      return {
+        label: "Opted Out",
+        cls: "border-[#27272A] bg-[#18181B] text-[#A1A1AA]",
+        dot: "bg-[#71717A]",
+      };
     }
     if (isClosedAbuse) {
-      return { label: "Closed", cls: "border-rose-400/30 bg-rose-500/15 text-rose-200", dot: "bg-rose-400" };
+      return {
+        label: "Closed",
+        cls: "border-[#27272A] bg-[#18181B] text-[#A1A1AA]",
+        dot: "bg-[#71717A]",
+      };
     }
     if (detail.shipment.resolution_status === "rto") {
-      return { label: "RTO", cls: "border-rose-400/30 bg-rose-500/15 text-rose-200", dot: "bg-rose-400" };
+      return {
+        label: "RTO",
+        cls: "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]",
+        dot: "bg-[#F43F5E]",
+      };
     }
     if (isResolved) {
-      return { label: "Resolved", cls: "border-emerald-400/30 bg-emerald-500/15 text-emerald-200", dot: "bg-emerald-400" };
+      return {
+        label: "Resolved",
+        cls: "border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] text-[#34D399]",
+        dot: "bg-[#10B981]",
+      };
     }
     if (isEscalated) {
-      return { label: "Escalated", cls: "border-amber-400/35 bg-amber-500/15 text-amber-200", dot: "bg-amber-400" };
+      return {
+        label: "Escalated",
+        cls: "border-[rgba(245,158,11,0.25)] bg-[rgba(245,158,11,0.12)] text-[#FBBF24]",
+        dot: "bg-[#F59E0B]",
+      };
     }
     if (detail.conversation.mode === "human") {
       return {
         label: "Human Active",
-        cls: "border-amber-400/35 bg-amber-500/15 text-amber-200",
-        dot: "bg-amber-400 animate-pulse",
+        cls: "border-[#3F3F46] bg-[#18181B] text-[#FAFAFA]",
+        dot: "bg-[#F59E0B] animate-pulse",
       };
     }
     return {
       label: "AI Active",
-      cls: "border-indigo-400/35 bg-indigo-500/15 text-indigo-200",
-      dot: "bg-indigo-400 animate-pulse",
+      cls: "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]",
+      dot: "bg-[#14B8A6] animate-pulse",
     };
   }, [detail, isOptedOut, isClosedAbuse, isResolved, isEscalated]);
 
@@ -526,13 +566,13 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 rounded-xl border border-white/15 bg-slate-950/95 px-3.5 py-2 text-xs font-medium text-slate-100 shadow-2xl backdrop-blur-xl">
+        <div className="fixed bottom-4 right-4 z-50 rounded-lg border border-[#3F3F46] bg-[#18181B] px-3.5 py-2 text-xs font-medium text-[#FAFAFA] shadow-2xl">
           {toast}
         </div>
       )}
 
       {/* Slim 1-Line KPI Metrics Ribbon (~36px) */}
-      <div className="shrink-0 border-b border-white/5 bg-[#080d1c]/60 px-4 py-1.5">
+      <div className="shrink-0 border-b border-[#27272A] bg-[#09090B] px-4 py-1.5">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <RibbonMetric
@@ -545,7 +585,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 setContactFilter(contactFilter === "contacted" ? "all" : "contacted");
               }}
             />
-            <span className="text-white/15">·</span>
+            <span className="text-[#27272A]">·</span>
             <RibbonMetric
               label="Resolved"
               value={String(metrics?.resolved ?? 0)}
@@ -556,12 +596,12 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 setStatusFilter(statusFilter === "resolved" ? "all" : "resolved");
               }}
             />
-            <span className="text-white/15">·</span>
+            <span className="text-[#27272A]">·</span>
             <RibbonMetric
               label="Rescued"
               value={(metrics?.resolved ?? 0) > 0 ? `${metrics?.rescued_pct ?? 0}%` : "—"}
               badge={lowSample ? "low n" : undefined}
-              valueClass="text-emerald-300"
+              valueClass="text-[#34D399]"
               title={`${metrics?.rescued ?? 0} of ${metrics?.resolved ?? 0} resolved · ${metrics?.escalated ?? 0} escalated`}
               active={statusFilter === "rescued"}
               onClick={() => {
@@ -569,7 +609,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 setStatusFilter(statusFilter === "rescued" ? "all" : "rescued");
               }}
             />
-            <span className="text-white/15">·</span>
+            <span className="text-[#27272A]">·</span>
             <RibbonMetric
               label="Median Resolve"
               value={formatDuration(
@@ -578,17 +618,17 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               )}
               title="Median time from outreach to resolution (Target <2h)"
             />
-            <span className="text-white/15">·</span>
+            <span className="text-[#27272A]">·</span>
             <RibbonMetric
               label="₹/Rescue"
               value={`₹${(metrics?.cost_per_rescued_inr ?? 0).toFixed(2)}`}
               title={`LLM ₹${(metrics?.llm_cost_per_rescued_inr ?? 0).toFixed(3)} + WhatsApp est. ₹0.12/conv · Cap ₹10`}
             />
-            <span className="text-white/15">·</span>
+            <span className="text-[#27272A]">·</span>
             <RibbonMetric
               label="RTO Saved"
               value={`₹${(metrics?.estimated_rto_savings_inr ?? 0).toLocaleString("en-IN")}`}
-              valueClass="text-emerald-300"
+              valueClass="text-[#34D399]"
               title="Estimated return freight saved at ₹175 avg per rescued shipment"
             />
           </div>
@@ -598,17 +638,17 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       {/* 3-Pane Full-Height Workspace */}
       <div className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col lg:flex-row">
         {/* LEFT PANE: Compact Queue Sidebar (w-[264px]) */}
-        <aside className="flex flex-col border-b border-white/5 lg:w-[264px] lg:shrink-0 lg:border-b-0 lg:border-r lg:border-white/5 bg-slate-950/30 min-h-[340px] lg:min-h-0">
+        <aside className="flex flex-col border-b border-[#27272A] lg:w-[264px] lg:shrink-0 lg:border-b-0 lg:border-r lg:border-[#27272A] bg-[#09090B] min-h-[340px] lg:min-h-0">
           {/* Sidebar Search + Filter Popover + Sync Icon */}
-          <div className="relative shrink-0 border-b border-white/5 p-2.5" ref={filterPopoverRef}>
+          <div className="relative shrink-0 border-b border-[#27272A] p-2.5" ref={filterPopoverRef}>
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#71717A]" />
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search AWB, brand…"
-                  className="w-full rounded-lg border border-white/10 bg-white/[0.04] py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-400/50 focus:outline-none"
+                  className="w-full rounded-md border border-[#27272A] bg-[#18181B] py-1.5 pl-8 pr-2.5 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
                 />
               </div>
 
@@ -616,15 +656,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 type="button"
                 onClick={() => setFilterOpen((o) => !o)}
                 title="Filter queue"
-                className={`relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition ${
+                className={`relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
                   filterOpen || activeFilterCount > 0
-                    ? "border-indigo-400/40 bg-indigo-500/20 text-indigo-100"
-                    : "border-white/10 bg-white/5 text-slate-300 hover:bg-white/10"
+                    ? "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
+                    : "border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
                 }`}
               >
                 <Filter className="h-3.5 w-3.5" />
                 {activeFilterCount > 0 && (
-                  <span className="absolute -right-1 -top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-indigo-500 px-1 text-[9px] font-bold text-white tabular-nums">
+                  <span className="absolute -right-1 -top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#14B8A6] px-1 text-[9px] font-bold text-[#09090B] tabular-nums">
                     {activeFilterCount}
                   </span>
                 )}
@@ -639,17 +679,17 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     ? `Pull Latest 50 from TMS (last synced ${formatISTTime(lastSyncedAt)})`
                     : "Pull Latest 50 from TMS"
                 }
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-40 transition"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA] disabled:opacity-40 transition"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin text-indigo-300" : ""}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin text-[#14B8A6]" : ""}`} />
               </button>
             </div>
 
             {/* Clean Filter Popover */}
             {filterOpen && (
-              <div className="absolute left-2.5 right-2.5 top-12 z-40 rounded-xl border border-white/15 bg-[#0c1226] p-3 shadow-2xl space-y-2.5 text-xs">
+              <div className="absolute left-2.5 right-2.5 top-12 z-40 rounded-lg border border-[#27272A] bg-[#18181B] p-3 shadow-2xl space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-200">Filter Queue</span>
+                  <span className="font-semibold text-[#FAFAFA]">Filter Queue</span>
                   <div className="flex items-center gap-2">
                     {activeFilterCount > 0 && (
                       <button
@@ -660,7 +700,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           setReasonFilter("all");
                           setLangFilter("all");
                         }}
-                        className="text-[11px] font-medium text-indigo-300 hover:text-indigo-200"
+                        className="text-[11px] font-medium text-[#14B8A6] hover:text-[#2DD4BF]"
                       >
                         Reset
                       </button>
@@ -668,7 +708,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     <button
                       type="button"
                       onClick={() => setFilterOpen(false)}
-                      className="text-slate-400 hover:text-white"
+                      className="text-[#A1A1AA] hover:text-[#FAFAFA]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -676,11 +716,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </div>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-slate-400">Outreach</span>
+                  <span className="text-[11px] text-[#71717A]">Outreach</span>
                   <select
                     value={contactFilter}
                     onChange={(e) => setContactFilter(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                    className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2 py-1.5 text-xs text-[#F4F4F5] focus:border-[#14B8A6] focus:outline-none"
                   >
                     <option value="all">All ({metrics?.total_shipments ?? 0})</option>
                     <option value="contacted">Contacted ({metrics?.contacted ?? 0})</option>
@@ -689,11 +729,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-slate-400">Status</span>
+                  <span className="text-[11px] text-[#71717A]">Status</span>
                   <select
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                    className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2 py-1.5 text-xs text-[#F4F4F5] focus:border-[#14B8A6] focus:outline-none"
                   >
                     <option value="all">All Statuses</option>
                     <option value="active">Active</option>
@@ -706,11 +746,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-slate-400">Reason</span>
+                  <span className="text-[11px] text-[#71717A]">Reason</span>
                   <select
                     value={reasonFilter}
                     onChange={(e) => setReasonFilter(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                    className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2 py-1.5 text-xs text-[#F4F4F5] focus:border-[#14B8A6] focus:outline-none"
                   >
                     <option value="all">All Reasons</option>
                     <option value="CUSTOMER_NOT_REACHABLE">Not Reachable</option>
@@ -722,11 +762,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-slate-400">Language</span>
+                  <span className="text-[11px] text-[#71717A]">Language</span>
                   <select
                     value={langFilter}
                     onChange={(e) => setLangFilter(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                    className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2 py-1.5 text-xs text-[#F4F4F5] focus:border-[#14B8A6] focus:outline-none"
                   >
                     <option value="all">All Languages</option>
                     <option value="en">English</option>
@@ -740,9 +780,9 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           </div>
 
           {/* Queue Cards */}
-          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-white/5">
+          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#1F1F23]">
             {shipments.length === 0 && (
-              <div className="p-5 text-center text-xs text-slate-400">
+              <div className="p-5 text-center text-xs text-[#71717A]">
                 No shipments match. Click the Sync icon above or clear filters.
               </div>
             )}
@@ -758,16 +798,25 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 badgeKey === "pending"
                   ? "PENDING"
                   : badgeKey.replaceAll("_", " ").toUpperCase();
+              const secondaryMeta = [
+                formatReason(s.reason_code),
+                contacted && s.conversation_mode === "human" && s.resolution_status === "active"
+                  ? "Human"
+                  : null,
+                s.escalation_reason ? s.escalation_reason.replace(/[()]/g, "") : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
 
               return (
                 <button
                   type="button"
                   key={s.id}
                   onClick={() => handleSelectShipment(s.awb)}
-                  className={`w-full text-left px-3 py-2.5 transition hover:bg-white/[0.04] border-l-2 ${
+                  className={`w-full text-left px-3 py-2.5 transition border-l-[3px] ${
                     selected
-                      ? "bg-indigo-500/12 border-l-indigo-400"
-                      : "border-l-transparent"
+                      ? "bg-[#18181B] border-l-[#14B8A6]"
+                      : "border-l-transparent hover:bg-[#18181B]/60"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
@@ -775,10 +824,10 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                       {s.waiting_for_reply && (
                         <span
                           title="Customer replied — awaiting response"
-                          className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
+                          className="h-2 w-2 shrink-0 rounded-full bg-[#F59E0B]"
                         />
                       )}
-                      <span className="truncate font-mono text-[11px] font-semibold text-white">
+                      <span className="truncate font-mono text-[11px] font-semibold text-[#FAFAFA] tabular-nums">
                         {s.awb}
                       </span>
                     </div>
@@ -791,32 +840,20 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     </span>
                   </div>
 
-                  <div className="mt-1 flex items-center justify-between text-[11px] text-slate-300">
+                  <div className="mt-1 flex items-center justify-between text-[11px] text-[#A1A1AA]">
                     <span className="font-medium truncate">{s.brand}</span>
-                    <span className="shrink-0 text-slate-400 tabular-nums">
+                    <span className="shrink-0 text-[#A1A1AA] tabular-nums">
                       ₹{s.cod_amount} · {formatLanguageLabel(s.language)}
                     </span>
                   </div>
 
-                  <div className="mt-1 flex items-center justify-between gap-1 text-[10px]">
-                    <span className="truncate text-slate-500">{formatReason(s.reason_code)}</span>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {contacted && s.conversation_mode === "human" && s.resolution_status === "active" && (
-                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
-                          HUMAN
-                        </span>
-                      )}
-                      {s.escalation_reason && (
-                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-200">
-                          {s.escalation_reason}
-                        </span>
-                      )}
-                      {s.last_message_at && (
-                        <span className="text-slate-500 tabular-nums">
-                          {formatRelativeTime(s.last_message_at)}
-                        </span>
-                      )}
-                    </div>
+                  <div className="mt-1 flex items-center justify-between gap-1.5 text-[10px]">
+                    <span className="truncate text-[#71717A] tabular-nums">{secondaryMeta}</span>
+                    {s.last_message_at && (
+                      <span className="shrink-0 text-[#71717A] tabular-nums">
+                        {formatRelativeTime(s.last_message_at)}
+                      </span>
+                    )}
                   </div>
                 </button>
               );
@@ -824,7 +861,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           </div>
 
           {/* Queue Footer */}
-          <div className="shrink-0 flex items-center justify-between border-t border-white/5 bg-slate-950/50 px-3 py-2 text-[10px] font-medium text-slate-400 tabular-nums">
+          <div className="shrink-0 flex items-center justify-between border-t border-[#27272A] bg-[#09090B] px-3 py-2 text-[10px] font-medium text-[#71717A] tabular-nums">
             <span>
               SHOWING {shipments.length} OF {totalMatching}
             </span>
@@ -832,7 +869,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               <button
                 type="button"
                 onClick={() => setQueueLimit((n) => n + 100)}
-                className="rounded border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:bg-white/10"
+                className="rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10px] font-semibold text-[#F4F4F5] hover:bg-[#27272A] transition"
               >
                 Load All
               </button>
@@ -841,22 +878,22 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         </aside>
 
         {/* CENTER PANE: Conversation Stream (flex-1 min-w-0) */}
-        <section className="flex flex-1 min-w-0 flex-col bg-[#060a17]/50 min-h-[480px] lg:min-h-0">
+        <section className="flex flex-1 min-w-0 flex-col bg-[#111216] min-h-[480px] lg:min-h-0">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-8 text-xs text-slate-400">
+            <div className="flex flex-1 items-center justify-center p-8 text-xs text-[#71717A]">
               Select a shipment from the queue to inspect conversation and take action.
             </div>
           ) : (
             <>
               {/* Single Merged Top Bar */}
-              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/5 bg-slate-950/45 px-4 py-2.5">
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[#27272A] bg-[#111216] px-4 py-2.5">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-bold text-white">
+                    <span className="font-mono text-xs font-bold text-[#FAFAFA] tabular-nums">
                       {detail.shipment.awb}
                     </span>
-                    <span className="text-slate-600">·</span>
-                    <span className="text-xs font-semibold text-slate-200">
+                    <span className="text-[#52525B]">·</span>
+                    <span className="text-xs font-semibold text-[#A1A1AA]">
                       {detail.shipment.brand}
                     </span>
                     {chatStatusBadge && (
@@ -868,7 +905,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
+                  <div className="mt-0.5 text-[11px] text-[#A1A1AA] tabular-nums">
                     {formatReason(detail.shipment.reason_code)} ·{" "}
                     {formatLanguageLabel(detail.conversation?.detected_language || "en")} · Attempt #
                     {detail.shipment.attempt_no} · {detail.shipment.payment_mode} ₹
@@ -882,7 +919,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     <button
                       type="button"
                       onClick={() => handleStartOutreach(detail.shipment.awb)}
-                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition"
+                      className="rounded-md bg-[#FAFAFA] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#E4E4E7] transition"
                     >
                       Start AI Outreach
                     </button>
@@ -892,15 +929,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         <button
                           type="button"
                           onClick={handleTakeoverToggle}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
                             detail.conversation.mode === "human"
-                              ? "border border-indigo-400/40 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
-                              : "bg-amber-500 text-slate-950 hover:bg-amber-400"
+                              ? "border border-[#3F3F46] bg-[#18181B] text-[#FAFAFA] hover:bg-[#27272A]"
+                              : "bg-[#FAFAFA] text-[#09090B] hover:bg-[#E4E4E7]"
                           }`}
                         >
                           {detail.conversation.mode === "human" ? (
                             <>
-                              <Bot className="h-3.5 w-3.5" /> Hand Back to AI
+                              <Bot className="h-3.5 w-3.5 text-[#14B8A6]" /> Hand Back to AI
                             </>
                           ) : (
                             <>
@@ -919,13 +956,12 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                             ? "Recommended fallback: initiate outbound multilingual AI voice call"
                             : "Outbound AI voice call fallback (primarily for unresponsive customers)"
                         }
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
-                          voiceRecommended
-                            ? "border-violet-400/40 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30"
-                            : "border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
-                        }`}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] disabled:opacity-40 transition"
                       >
-                        <PhoneCall className="h-3.5 w-3.5" /> Voice Call
+                        <PhoneCall
+                          className={`h-3.5 w-3.5 ${voiceRecommended ? "text-[#14B8A6]" : "text-[#A1A1AA]"}`}
+                        />{" "}
+                        Voice Call
                       </button>
 
                       {/* Overflow Menu (Remind/Escalate + Test in Simulator) */}
@@ -934,21 +970,21 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           type="button"
                           onClick={() => setMoreMenuOpen((o) => !o)}
                           aria-label="More conversation actions"
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#27272A] bg-[#18181B] text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] transition"
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </button>
 
                         {moreMenuOpen && (
-                          <div className="absolute right-0 top-9 z-40 w-52 rounded-xl border border-white/15 bg-[#0c1226] p-1 shadow-2xl text-xs">
+                          <div className="absolute right-0 top-9 z-40 w-52 rounded-lg border border-[#27272A] bg-[#18181B] p-1 shadow-2xl text-xs">
                             <button
                               type="button"
                               onClick={handleReminder}
                               disabled={isEscalated || isTerminalChat}
-                              className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-slate-200 hover:bg-white/5 disabled:cursor-not-allowed disabled:text-slate-500 disabled:hover:bg-transparent"
+                              className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#F4F4F5] hover:bg-[#27272A] disabled:cursor-not-allowed disabled:text-[#71717A] disabled:hover:bg-transparent"
                             >
                               <span className="inline-flex items-center gap-2">
-                                <Bell className="h-3.5 w-3.5 text-amber-400" />
+                                <Bell className="h-3.5 w-3.5 text-[#A1A1AA]" />
                                 {isEscalated
                                   ? "Escalated (1/1)"
                                   : reminderAlreadySent
@@ -963,10 +999,10 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                                 setMoreMenuOpen(false);
                                 onOpenCustomerChat(detail.conversation!.id, detail.shipment.awb);
                               }}
-                              className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-slate-200 hover:bg-white/5"
+                              className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#F4F4F5] hover:bg-[#27272A]"
                             >
                               <span>Test in Simulator</span>
-                              <ArrowUpRight className="h-3.5 w-3.5 text-emerald-400" />
+                              <ArrowUpRight className="h-3.5 w-3.5 text-[#14B8A6]" />
                             </button>
                           </div>
                         )}
@@ -979,58 +1015,59 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               {/* Conditional Pending Action Strip (Readable IST Date) */}
               {pendingStateBanner && (
                 <div
-                  className={`shrink-0 flex items-center gap-2 border-b px-4 py-1.5 text-[11px] font-medium ${
-                    pendingStateBanner.amber
-                      ? "border-amber-400/20 bg-amber-500/10 text-amber-200"
-                      : "border-indigo-400/20 bg-indigo-500/10 text-indigo-200"
+                  className={`shrink-0 flex items-center gap-2 border-b border-[#27272A] bg-[#18181B] px-4 py-1.5 text-[11px] font-medium ${
+                    pendingStateBanner.amber ? "text-[#FBBF24]" : "text-[#A1A1AA]"
                   }`}
                 >
-                  <Cpu className="h-3.5 w-3.5 shrink-0" />
+                  <Cpu
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      pendingStateBanner.amber ? "text-[#F59E0B]" : "text-[#14B8A6]"
+                    }`}
+                  />
                   <span className="truncate">{pendingStateBanner.text}</span>
                 </div>
               )}
 
               {/* Voice Call Playback Banner */}
               {voiceCall && (
-                <div className="shrink-0 border-b border-violet-400/20 bg-violet-950/40 px-4 py-2 text-xs text-violet-100">
+                <div className="shrink-0 border-b border-[#27272A] bg-[#18181B] px-4 py-2 text-xs text-[#F4F4F5]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-violet-200">
-                      <Volume2 className="h-3.5 w-3.5 text-violet-300" />
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#FAFAFA] tabular-nums">
+                      <Volume2 className="h-3.5 w-3.5 text-[#14B8A6]" />
                       Outbound AI Voice Call ({voiceCall.voice_locale}) → {voiceCall.customer_phone_masked}
                     </span>
                     <button
                       type="button"
                       onClick={() => setVoiceCall(null)}
-                      className="text-violet-300 hover:text-white"
+                      className="text-[#A1A1AA] hover:text-[#FAFAFA]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                  <p className="mt-1 italic text-violet-200/85">“{voiceCall.script}”</p>
+                  <p className="mt-1 italic text-[#A1A1AA] leading-[1.65]">“{voiceCall.script}”</p>
                 </div>
               )}
 
               {/* Scrollable Transcript (Maximized Breathing Room) */}
-              <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2.5">
+              <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
                 {chatFeed.length === 0 && (
-                  <div className="mx-auto mt-12 max-w-sm rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-xs text-slate-400">
-                    No chat messages yet. Click <strong>Start AI Outreach</strong> above to initiate contact.
+                  <div className="mx-auto mt-12 max-w-sm rounded-lg border border-[#27272A] bg-[#18181B] p-4 text-center text-xs text-[#A1A1AA]">
+                    No chat messages yet. Click <strong className="text-[#FAFAFA]">Start AI Outreach</strong> above to initiate contact.
                   </div>
                 )}
 
                 {chatFeed.map((item) => {
                   if (item.kind === "divider") {
-                    const divCls =
+                    const dotColor =
                       item.tone === "rose"
-                        ? "border-rose-400/25 bg-rose-500/10 text-rose-200"
-                        : item.tone === "violet"
-                        ? "border-violet-400/25 bg-violet-500/10 text-violet-200"
-                        : "border-amber-400/25 bg-amber-500/10 text-amber-200";
+                        ? "bg-[#F43F5E]"
+                        : item.tone === "teal"
+                        ? "bg-[#14B8A6]"
+                        : "bg-[#F59E0B]";
                     return (
-                      <div key={item.id} className="flex justify-center py-0.5">
-                        <span
-                          className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium tabular-nums ${divCls}`}
-                        >
+                      <div key={item.id} className="flex justify-center py-1">
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#27272A] bg-[#18181B] px-3 py-1 text-[10px] font-medium text-[#A1A1AA] tabular-nums">
+                          <span className={`h-1.5 w-1.5 rounded-full ${dotColor}`} />
                           {item.label}
                         </span>
                       </div>
@@ -1044,67 +1081,55 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                   return (
                     <div key={m.id} className={`flex ${isCust ? "justify-start" : "justify-end"}`}>
                       <div
-                        className={`max-w-[82%] rounded-2xl border px-3.5 py-2 text-[13px] ${
+                        className={`max-w-[78%] rounded-xl border px-3.5 py-2.5 text-[13px] ${
                           isCust
-                            ? "rounded-tl-sm border-emerald-400/25 bg-emerald-500/12 text-emerald-50"
+                            ? "rounded-tl-sm border-[#27272A] bg-[#141418] text-[#E4E4E7]"
                             : isHuman
-                            ? "rounded-tr-sm border-amber-400/30 bg-amber-500/15 text-amber-50"
-                            : "rounded-tr-sm border-indigo-400/25 bg-indigo-500/15 text-slate-100"
+                            ? "rounded-tr-sm border-[#3F3F46] bg-[#27272A] text-[#FAFAFA]"
+                            : "rounded-tr-sm border-[#27272A] border-l-[3px] border-l-[#14B8A6] bg-[#18181B] text-[#F4F4F5]"
                         }`}
                       >
-                        <div className="mb-1 flex items-center justify-between gap-4 text-[10px] font-semibold uppercase tracking-wider">
-                          <span
-                            className={`inline-flex items-center gap-1 ${
-                              isCust
-                                ? "text-emerald-300"
-                                : isHuman
-                                ? "text-amber-300"
-                                : "text-indigo-200/80"
-                            }`}
-                          >
+                        <div className="mb-1.5 flex items-center justify-between gap-4 text-[10px] font-semibold uppercase tracking-wider">
+                          <span className="inline-flex items-center gap-1.5 text-[#A1A1AA]">
                             {isCust ? (
                               <>
-                                <UserRound className="h-3 w-3" /> Customer
+                                <UserRound className="h-3 w-3 text-[#A1A1AA]" /> Customer
                               </>
                             ) : isHuman ? (
                               <>
-                                <Headset className="h-3 w-3" /> Human Ops
+                                <Headset className="h-3 w-3 text-[#FAFAFA]" /> Human Ops
                               </>
                             ) : (
                               <>
-                                <Bot className="h-3 w-3" /> Dellivery AI (Auto)
+                                <Bot className="h-3 w-3 text-[#14B8A6]" /> Dellivery AI (Auto)
                               </>
                             )}
                           </span>
                           <span
                             className={`font-normal normal-case tabular-nums ${
-                              isCust
-                                ? "text-emerald-200/70"
-                                : isHuman
-                                ? "text-amber-200/75"
-                                : "text-indigo-200/80"
+                              isHuman ? "text-[#A1A1AA]" : "text-[#71717A]"
                             }`}
                           >
                             {formatISTTime(m.created_at)}
                           </span>
                         </div>
-                        <div className="whitespace-pre-wrap leading-relaxed">{m.text}</div>
+                        <div className="whitespace-pre-wrap leading-[1.65]">{m.text}</div>
                       </div>
                     </div>
                   );
                 })}
 
                 {sendingReply && (
-                  <div className="text-[11px] italic text-amber-300/80">Sending Human Ops reply…</div>
+                  <div className="text-[11px] italic text-[#A1A1AA]">Sending Human Ops reply…</div>
                 )}
                 <div ref={chatEndRef} />
               </div>
 
               {/* Single-Row Sticky Bottom Human Ops Composer */}
               {detail.conversation && (
-                <div className="shrink-0 border-t border-white/5 bg-slate-950/65 px-3 py-2.5">
+                <div className="shrink-0 border-t border-[#27272A] bg-[#111216] px-3 py-2.5">
                   {isOptedOut ? (
-                    <div className="rounded-lg border border-rose-400/20 bg-rose-500/10 px-3 py-1.5 text-center text-xs text-rose-200">
+                    <div className="rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-center text-xs text-[#A1A1AA]">
                       Customer opted out via STOP. Outbound messaging is permanently locked.
                     </div>
                   ) : (
@@ -1121,16 +1146,16 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         }}
                         title="Sending a manual reply pauses AI auto-replies automatically"
                         placeholder="Type reply as Human Ops (sending pauses AI automatically)…"
-                        className="flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-400/50 focus:outline-none"
+                        className="flex-1 rounded-lg border border-[#27272A] bg-[#18181B] px-3.5 py-2 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#3F3F46] focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={handleHumanReply}
                         disabled={sendingReply || !chatInput.trim()}
-                        className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
                           sendingReply || !chatInput.trim()
-                            ? "cursor-not-allowed bg-white/10 text-slate-500"
-                            : "bg-amber-500 text-slate-950 hover:bg-amber-400"
+                            ? "cursor-not-allowed border border-[#27272A] bg-[#18181B] text-[#71717A]"
+                            : "bg-[#FAFAFA] text-[#09090B] hover:bg-[#E4E4E7]"
                         }`}
                       >
                         <Send className="h-3.5 w-3.5" /> Send
@@ -1144,15 +1169,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         </section>
 
         {/* RIGHT PANE: Full-Height 4-Tab Panel (w-[320px]) */}
-        <aside className="flex flex-col border-t border-white/5 lg:w-[320px] lg:shrink-0 lg:border-t-0 lg:border-l lg:border-white/5 bg-slate-950/30 min-h-[380px] lg:min-h-0">
+        <aside className="flex flex-col border-t border-[#27272A] lg:w-[320px] lg:shrink-0 lg:border-t-0 lg:border-l lg:border-[#27272A] bg-[#09090B] min-h-[380px] lg:min-h-0">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-6 text-xs text-slate-500">
+            <div className="flex flex-1 items-center justify-center p-6 text-xs text-[#71717A]">
               Select a shipment to inspect details.
             </div>
           ) : (
             <>
               {/* 4 Short Single-Line Tabs */}
-              <div className="shrink-0 grid grid-cols-4 gap-1 border-b border-white/5 bg-slate-950/50 p-1.5">
+              <div className="shrink-0 grid grid-cols-4 border-b border-[#27272A] bg-[#09090B] px-1">
                 <RightTabButton
                   active={rightTab === "timeline"}
                   onClick={() => setRightTab("timeline")}
@@ -1180,21 +1205,24 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               {/* TAB 1: Timeline (Newest First + Color-Coded Dots + IST) */}
               {rightTab === "timeline" && (
                 <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs">
-                  <ol className="relative ml-2 border-l border-white/10 space-y-3.5">
+                  <ol className="relative ml-2 border-l border-[#27272A] space-y-3.5">
                     {[...detail.timeline].reverse().map((ev) => {
                       const h = humanizeTimelineEvent(ev);
                       return (
                         <li key={ev.id} className="ml-4">
                           <span
-                            className={`absolute -left-1.5 mt-1 h-2.5 w-2.5 rounded-full ring-2 ring-[#070b18] ${DOT_COLORS[h.tone]}`}
+                            className={`absolute -left-1.5 mt-1 h-2.5 w-2.5 rounded-full ring-2 ring-[#09090B] ${getTimelineDotColor(
+                              ev.event_type,
+                              h.tone
+                            )}`}
                           />
                           <div className="flex items-baseline justify-between gap-2">
-                            <span className="font-semibold text-slate-100">{h.title}</span>
-                            <span className="shrink-0 text-[10px] text-slate-400 tabular-nums">
+                            <span className="font-semibold text-[#FAFAFA]">{h.title}</span>
+                            <span className="shrink-0 text-[10px] text-[#71717A] tabular-nums">
                               {formatISTTime(ev.created_at)}
                             </span>
                           </div>
-                          <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
+                          <p className="mt-0.5 text-[11px] leading-snug text-[#A1A1AA]">
                             {h.summary}
                           </p>
                         </li>
@@ -1210,27 +1238,27 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                   <div className="flex items-center justify-between gap-2">
                     <span
                       title="Ops sees full details here; LLM prompts & logs replace phone, name, and address units with tokens like [REDACTED_PHONE] and [UNIT_1]."
-                      className="inline-flex items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 cursor-help"
+                      className="inline-flex items-center gap-1 rounded-full border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[10px] font-medium text-[#34D399] cursor-help"
                     >
                       <Lock className="h-2.5 w-2.5" /> Masked before LLM
                     </span>
-                    <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-100 tabular-nums">
+                    <span className="rounded-full border border-[#27272A] bg-[#18181B] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#FAFAFA] tabular-nums">
                       {detail.shipment.payment_mode} ₹{detail.shipment.cod_amount}
                     </span>
                   </div>
 
-                  <dl className="space-y-2.5 rounded-xl border border-white/5 bg-white/[0.02] p-3 text-[11px]">
+                  <dl className="space-y-2.5 rounded-lg border border-[#27272A] bg-[#18181B] p-3 text-[11px]">
                     <DetailRow label="Customer" value={detail.shipment.customer_name} />
 
                     <div className="flex items-center justify-between gap-2">
-                      <dt className="text-slate-400">Phone</dt>
-                      <dd className="flex items-center gap-1.5 font-mono text-slate-100 tabular-nums">
+                      <dt className="text-[#71717A]">Phone</dt>
+                      <dd className="flex items-center gap-1.5 font-mono text-[#F4F4F5] tabular-nums">
                         <span>{detail.shipment.customer_phone}</span>
                         {detail.shipment.phone_masked && (
                           <button
                             type="button"
                             onClick={() => loadDetail(detail.shipment.awb, true, true)}
-                            className="inline-flex items-center gap-0.5 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-200 hover:bg-white/10"
+                            className="inline-flex items-center gap-0.5 rounded border border-[#27272A] bg-[#27272A] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#F4F4F5] hover:bg-[#3F3F46] transition"
                           >
                             <Eye className="h-2.5 w-2.5" /> Reveal
                           </button>
@@ -1245,23 +1273,23 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     <DetailRow
                       label="Attempt"
                       value={`#${detail.shipment.attempt_no}`}
-                      valueClass="text-amber-300 font-semibold tabular-nums"
+                      valueClass="text-[#FAFAFA] font-semibold tabular-nums"
                     />
                     <DetailRow
                       label="Reason"
                       value={formatReason(detail.shipment.reason_code)}
                     />
 
-                    <div className="border-t border-white/5 pt-2">
-                      <dt className="text-slate-400 mb-0.5">Courier Remark</dt>
-                      <dd className="text-slate-200 leading-relaxed">
+                    <div className="border-t border-[#1F1F23] pt-2">
+                      <dt className="text-[#71717A] mb-0.5">Courier Remark</dt>
+                      <dd className="text-[#F4F4F5] leading-relaxed">
                         {detail.shipment.courier_remark || "—"}
                       </dd>
                     </div>
 
-                    <div className="border-t border-white/5 pt-2">
-                      <dt className="text-slate-400 mb-0.5">Address</dt>
-                      <dd className="text-slate-200 leading-relaxed">
+                    <div className="border-t border-[#1F1F23] pt-2">
+                      <dt className="text-[#71717A] mb-0.5">Address</dt>
+                      <dd className="text-[#F4F4F5] leading-relaxed">
                         {detail.shipment.address.line1}, {detail.shipment.address.city} -{" "}
                         <span className="tabular-nums">{detail.shipment.address.pincode}</span>
                       </dd>
@@ -1269,10 +1297,10 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                   </dl>
 
                   {detail.brand_config && (
-                    <div className="rounded-xl border border-white/5 bg-white/[0.02] p-3 space-y-2">
-                      <div className="text-[11px] text-slate-400">
+                    <div className="rounded-lg border border-[#27272A] bg-[#18181B] p-3 space-y-2">
+                      <div className="text-[11px] text-[#71717A]">
                         Brand Tone:{" "}
-                        <strong className="font-semibold text-slate-100">
+                        <strong className="font-semibold text-[#FAFAFA]">
                           {formatTone(detail.brand_config.tone)}
                         </strong>
                       </div>
@@ -1280,7 +1308,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         {detail.brand_config.allowed_actions.map((a) => (
                           <span
                             key={a}
-                            className="whitespace-nowrap rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-slate-200"
+                            className="whitespace-nowrap rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[10px] font-medium text-[#A1A1AA]"
                           >
                             {formatActionLabel(a)}
                           </span>
@@ -1310,12 +1338,12 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           setManualAction(act);
                           setConfirmRtoArmed(false);
                         }}
-                        className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
+                        className={`rounded-md border px-2 py-1.5 text-[11px] font-medium transition ${
                           manualAction === act
                             ? act === "rto"
-                              ? "border-rose-400/45 bg-rose-500/20 text-rose-200"
-                              : "border-indigo-400/45 bg-indigo-500/20 text-indigo-100"
-                            : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-100"
+                              ? "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]"
+                              : "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
+                            : "border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
                         }`}
                       >
                         {label}
@@ -1330,21 +1358,21 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           type="date"
                           value={manualDate}
                           onChange={(e) => setManualDate(e.target.value)}
-                          className="flex-1 rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100 tabular-nums"
+                          className="flex-1 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] tabular-nums focus:border-[#14B8A6] focus:outline-none"
                         />
                         <select
                           value={manualSlot}
                           onChange={(e) =>
                             setManualSlot(e.target.value as "morning" | "afternoon" | "evening")
                           }
-                          className="rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                          className="rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                         >
                           <option value="morning">Morning</option>
                           <option value="afternoon">Afternoon</option>
                           <option value="evening">Evening</option>
                         </select>
                       </div>
-                      <p className="text-[11px] text-slate-400">
+                      <p className="text-[11px] text-[#71717A]">
                         Today to +3 days, Mon–Sat only (Sundays are blocked).
                       </p>
                     </div>
@@ -1356,37 +1384,37 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         value={manualLine1}
                         onChange={(e) => setManualLine1(e.target.value)}
                         placeholder="Flat / House No., Building, Street…"
-                        className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
+                        className="w-full rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
                       />
                       <div className="flex gap-2">
                         <input
                           value={manualLandmark}
                           onChange={(e) => setManualLandmark(e.target.value)}
                           placeholder="Nearby landmark"
-                          className="flex-1 rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
+                          className="flex-1 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
                         />
                         <input
                           value={manualPincode}
                           onChange={(e) => setManualPincode(e.target.value)}
                           placeholder="6-digit pin"
-                          className="w-24 rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500 tabular-nums"
+                          className="w-24 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] tabular-nums focus:border-[#14B8A6] focus:outline-none"
                         />
                       </div>
-                      <p className="text-[11px] text-slate-400">
+                      <p className="text-[11px] text-[#71717A]">
                         Verified against live TMS pincode serviceability before saving.
                       </p>
                     </div>
                   )}
 
                   {manualAction === "prepaid" && (
-                    <p className="rounded-lg border border-indigo-400/20 bg-indigo-500/10 p-2.5 text-[11px] text-indigo-200">
+                    <p className="rounded-md border border-[#27272A] bg-[#18181B] p-2.5 text-[11px] text-[#A1A1AA]">
                       Converts this ₹{detail.shipment.cod_amount} COD order to Prepaid and triggers an online payment link in TMS.
                     </p>
                   )}
 
                   {manualAction === "rto" && (
-                    <div className="flex items-start gap-2 rounded-lg border border-rose-400/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-200">
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+                    <div className="flex items-start gap-2 rounded-md border border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] p-2.5 text-[11px] text-[#FB7185]">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-[#F43F5E] mt-0.5" />
                       <span>
                         Returning to origin cancels delivery and incurs ₹150–₹200 return freight. Click twice to confirm.
                       </span>
@@ -1397,17 +1425,17 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     type="button"
                     onClick={handleManualAction}
                     disabled={manualSubmitting}
-                    className={`w-full rounded-lg py-2 font-semibold transition disabled:opacity-50 ${
+                    className={`w-full rounded-md py-2 font-semibold transition disabled:opacity-50 ${
                       manualAction === "rto"
-                        ? "bg-rose-600 text-white hover:bg-rose-500"
-                        : "border border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                        ? "bg-[#E11D48] text-[#FAFAFA] hover:bg-[#F43F5E]"
+                        : "bg-[#FAFAFA] text-[#09090B] hover:bg-[#E4E4E7]"
                     }`}
                   >
                     {manualSubmitting ? "Updating TMS…" : manualCtaText[manualAction]}
                   </button>
 
-                  <div className="flex items-center justify-center gap-1 text-[10px] text-slate-500">
-                    <ShieldCheck className="h-3 w-3 text-emerald-400" />
+                  <div className="flex items-center justify-center gap-1 text-[10px] text-[#71717A]">
+                    <ShieldCheck className="h-3 w-3 text-[#10B981]" />
                     Protected by Idempotency-Key
                   </div>
                 </div>
@@ -1417,33 +1445,33 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               {rightTab === "outbox" && (
                 <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs space-y-2">
                   {detail.tms_outbox.length === 0 ? (
-                    <div className="py-10 text-center text-slate-500">
+                    <div className="py-10 text-center text-[#71717A]">
                       No TMS write-backs recorded for this shipment yet.
                     </div>
                   ) : (
                     [...detail.tms_outbox].reverse().map((o) => (
                       <div
                         key={o.idempotency_key}
-                        className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-1"
+                        className="rounded-lg border border-[#27272A] bg-[#18181B] p-2.5 space-y-1"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-slate-100">
+                          <span className="font-semibold text-[#FAFAFA]">
                             {formatActionLabel(o.action_type)}
                           </span>
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tabular-nums ${
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tabular-nums ${
                               o.status === "succeeded"
-                                ? "bg-emerald-500/15 text-emerald-300"
-                                : "bg-rose-500/15 text-rose-300"
+                                ? "border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] text-[#34D399]"
+                                : "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]"
                             }`}
                           >
                             {o.status} · {o.attempts} try
                           </span>
                         </div>
-                        <div className="truncate font-mono text-[10px] text-slate-400">
+                        <div className="truncate font-mono text-[10px] text-[#A1A1AA]">
                           {o.idempotency_key}
                         </div>
-                        <div className="flex items-center justify-between text-[10px] text-slate-500 tabular-nums">
+                        <div className="flex items-center justify-between text-[10px] text-[#71717A] tabular-nums">
                           <span>HTTP {o.last_http_status ?? "—"}</span>
                           <span>{formatISTTime(o.created_at)}</span>
                         </div>
@@ -1465,7 +1493,7 @@ function RibbonMetric({
   value,
   badge,
   title,
-  valueClass = "text-white",
+  valueClass = "text-[#FAFAFA]",
   active = false,
   onClick,
 }: {
@@ -1479,10 +1507,10 @@ function RibbonMetric({
 }) {
   const inner = (
     <span className="inline-flex items-center gap-1.5">
-      <span className="text-[11px] text-slate-400">{label}</span>
+      <span className="text-[11px] text-[#71717A]">{label}</span>
       <span className={`font-semibold tabular-nums ${valueClass}`}>{value}</span>
       {badge && (
-        <span className="rounded border border-amber-400/30 bg-amber-500/15 px-1 py-0.2 text-[9px] font-medium text-amber-300">
+        <span className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[9px] font-medium text-[#A1A1AA]">
           {badge}
         </span>
       )}
@@ -1503,7 +1531,9 @@ function RibbonMetric({
       onClick={onClick}
       title={title}
       className={`rounded-md px-1.5 py-0.5 transition ${
-        active ? "bg-indigo-500/20 ring-1 ring-indigo-400/40" : "hover:bg-white/5"
+        active
+          ? "bg-[rgba(20,184,166,0.12)] ring-1 ring-[rgba(20,184,166,0.28)]"
+          : "hover:bg-[#18181B]"
       }`}
     >
       {inner}
@@ -1526,15 +1556,21 @@ function RightTabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`inline-flex items-center justify-center gap-1 rounded-lg border px-1.5 py-1.5 text-[11px] font-medium transition whitespace-nowrap ${
+      className={`inline-flex items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 text-[11px] font-medium transition whitespace-nowrap ${
         active
-          ? "border-indigo-400/40 bg-indigo-500/20 text-indigo-100"
-          : "border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-100"
+          ? "border-[#14B8A6] text-[#FAFAFA]"
+          : "border-transparent text-[#71717A] hover:text-[#A1A1AA]"
       }`}
     >
       <span>{label}</span>
       {count !== undefined && (
-        <span className="rounded bg-white/10 px-1 text-[9px] tabular-nums text-slate-300">
+        <span
+          className={`rounded border px-1 text-[9px] tabular-nums ${
+            active
+              ? "border-[#3F3F46] bg-[#18181B] text-[#FAFAFA]"
+              : "border-[#27272A] bg-[#18181B] text-[#71717A]"
+          }`}
+        >
           {count}
         </span>
       )}
@@ -1545,7 +1581,7 @@ function RightTabButton({
 function DetailRow({
   label,
   value,
-  valueClass = "text-slate-100",
+  valueClass = "text-[#F4F4F5]",
 }: {
   label: string;
   value: string;
@@ -1553,7 +1589,7 @@ function DetailRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <dt className="text-slate-400">{label}</dt>
+      <dt className="text-[#71717A]">{label}</dt>
       <dd className={`text-right truncate ${valueClass}`}>{value}</dd>
     </div>
   );

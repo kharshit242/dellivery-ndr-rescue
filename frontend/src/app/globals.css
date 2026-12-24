@@ -2,14 +2,33 @@
 
 :root {
   color-scheme: dark;
+  --surface-base: #09090b;
+  --surface-canvas: #111216;
+  --surface-elevated: #18181b;
+  --surface-hover: #27272a;
+  --surface-customer: #141418;
+  --border-primary: #27272a;
+  --border-subtle: #1f1f23;
+  --border-strong: #3f3f46;
+  --text-primary: #fafafa;
+  --text-body: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent-teal: #14b8a6;
+  --accent-teal-hover: #2dd4bf;
+  --accent-teal-soft: rgba(20, 184, 166, 0.12);
+  --accent-teal-border: rgba(20, 184, 166, 0.28);
+}
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), var(--font-noto-devanagari), "Noto Sans Devanagari", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 body {
-  background-color: #060914;
-  background-image:
-    radial-gradient(ellipse 75% 45% at 15% -10%, rgba(99, 102, 241, 0.14), transparent 60%),
-    radial-gradient(ellipse 60% 40% at 88% 0%, rgba(16, 185, 129, 0.08), transparent 55%);
-  color: #e2e8f0;
+  background-color: var(--surface-base);
+  color: var(--text-body);
+  font-family: var(--font-sans);
   min-height: 100vh;
 }
 
@@ -23,10 +42,10 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(113, 113, 122, 0.35);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.42);
+  background: rgba(161, 161, 170, 0.55);
 }

@@ -252,22 +252,22 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
       {/* Left Column: Existing Customer Switcher + Mint New NDR + Quick Replies */}
       <div className="lg:col-span-4 space-y-3 overflow-y-auto min-h-0 pr-0.5">
         {/* 1. Pick Any Customer From Live Queue */}
-        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-2.5">
+        <div className="rounded-xl border border-[#27272A] bg-[#18181B] p-3.5 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-              <Users className="h-3.5 w-3.5 text-indigo-300" />
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FAFAFA]">
+              <Users className="h-3.5 w-3.5 text-[#14B8A6]" />
               Switch Customer ({customers.length} live)
             </div>
-            <span className="text-[10px] text-slate-400">From TMS queue</span>
+            <span className="text-[10px] text-[#71717A]">From TMS queue</span>
           </div>
 
           <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#71717A]" />
             <input
               value={customerSearch}
               onChange={(e) => setCustomerSearch(e.target.value)}
               placeholder="Filter by name, AWB, brand…"
-              className="w-full rounded-lg border border-white/10 bg-slate-950 py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-400/50 focus:outline-none"
+              className="w-full rounded-md border border-[#27272A] bg-[#09090B] py-1.5 pl-8 pr-2.5 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
             />
           </div>
 
@@ -275,7 +275,7 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             value={activeAwb ?? ""}
             disabled={switchingAwb !== null}
             onChange={(e) => handleSelectExistingCustomer(e.target.value)}
-            className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-2 text-xs text-slate-100 focus:border-emerald-400/50 focus:outline-none disabled:opacity-50"
+            className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-2 text-xs text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none disabled:opacity-50"
           >
             <option value="">
               {switchingAwb
@@ -295,25 +295,25 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             })}
           </select>
 
-          <p className="text-[10px] text-slate-400">
+          <p className="text-[10px] text-[#71717A]">
             Resumes active chats or starts AI outreach automatically for pending shipments.
           </p>
         </div>
 
         {/* 2. Mint Fresh Sandbox NDR */}
-        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-2.5">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-            <PlusCircle className="h-3.5 w-3.5 text-emerald-400" />
+        <div className="rounded-xl border border-[#27272A] bg-[#18181B] p-3.5 space-y-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FAFAFA]">
+            <PlusCircle className="h-3.5 w-3.5 text-[#14B8A6]" />
             Mint New Sandbox NDR
           </div>
           <div className="space-y-2 text-xs">
             <div className="grid grid-cols-2 gap-2">
               <label className="block space-y-1">
-                <span className="text-[11px] text-slate-400">Failure Reason</span>
+                <span className="text-[11px] text-[#71717A]">Failure Reason</span>
                 <select
                   value={reasonCode}
                   onChange={(e) => setReasonCode(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2 py-1.5 text-xs text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                 >
                   <option value="ADDRESS_ISSUE">Address Issue</option>
                   <option value="CUSTOMER_NOT_REACHABLE">Not Reachable</option>
@@ -324,11 +324,11 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
               </label>
 
               <label className="block space-y-1">
-                <span className="text-[11px] text-slate-400">Language</span>
+                <span className="text-[11px] text-[#71717A]">Language</span>
                 <select
                   value={language}
                   onChange={(e) => handleLanguageChange(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2 py-1.5 text-xs text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                 >
                   <option value="en">English</option>
                   <option value="hinglish">Hinglish</option>
@@ -339,19 +339,19 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             </div>
 
             <label className="block space-y-1">
-              <span className="text-[11px] text-slate-400">Customer Name</span>
+              <span className="text-[11px] text-[#71717A]">Customer Name</span>
               <div className="flex gap-1.5">
                 <input
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
                   placeholder="Enter any customer name…"
-                  className="flex-1 rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  className="flex-1 rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={handleCyclePresetName}
                   title="Pick another realistic customer name"
-                  className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/5 px-2.5 text-slate-300 hover:bg-white/10 hover:text-white transition"
+                  className="inline-flex items-center justify-center rounded-md border border-[#27272A] bg-[#09090B] px-2.5 text-[#A1A1AA] hover:border-[#3F3F46] hover:bg-[#27272A] hover:text-[#FAFAFA] transition"
                 >
                   <Shuffle className="h-3.5 w-3.5" />
                 </button>
@@ -362,22 +362,22 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
               type="button"
               onClick={handleCreateLiveNdr}
               disabled={creating}
-              className="w-full rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 transition"
+              className="w-full rounded-md bg-[#FAFAFA] py-2 text-xs font-semibold text-[#09090B] hover:bg-[#E4E4E7] disabled:opacity-50 transition"
             >
               {creating ? "Creating in TMS Sandbox…" : "Mint Live NDR & Start Chat"}
             </button>
           </div>
           {error && (
-            <div className="rounded-lg border border-rose-400/30 bg-rose-500/15 p-2 text-xs text-rose-200">
+            <div className="rounded-md border border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] p-2 text-xs text-[#FB7185]">
               {error}
             </div>
           )}
         </div>
 
         {/* 3. Quick Test Replies */}
-        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
-          <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            <Sparkles className="h-3.5 w-3.5 text-emerald-400" /> Quick Test Replies
+        <div className="rounded-xl border border-[#27272A] bg-[#18181B] p-3.5">
+          <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+            <Sparkles className="h-3.5 w-3.5 text-[#14B8A6]" /> Quick Test Replies
           </div>
           <div className="flex flex-wrap gap-1.5">
             {QUICK_TESTS.map((qt) => (
@@ -386,7 +386,7 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
                 key={qt.label}
                 disabled={!activeConvId || sending}
                 onClick={() => sendText(qt.text)}
-                className="rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200 disabled:opacity-40 transition"
+                className="rounded-full border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[11px] font-medium text-[#A1A1AA] hover:border-[rgba(20,184,166,0.28)] hover:bg-[rgba(20,184,166,0.12)] hover:text-[#2DD4BF] disabled:opacity-40 transition"
               >
                 {qt.label}
               </button>
@@ -397,11 +397,11 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
 
       {/* Right Column: Customer WhatsApp Frame */}
       <div className="lg:col-span-8 flex justify-center min-h-[520px] lg:min-h-0">
-        <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-slate-950/60 overflow-hidden flex flex-col min-h-0">
+        <div className="w-full max-w-2xl rounded-xl border border-[#27272A] bg-[#09090B] overflow-hidden flex flex-col min-h-0">
           {/* Header */}
-          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/80 px-4 py-2.5">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[#27272A] bg-[#18181B] px-4 py-2.5">
             <div>
-              <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-white">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[#FAFAFA]">
                 <span>
                   {activeCustomer ? `${activeCustomer.customer_name} · WhatsApp` : "Dellivery Support · WhatsApp"}
                 </span>
@@ -409,23 +409,23 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
                       meta.mode === "human"
-                        ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-                        : "border-indigo-400/35 bg-indigo-500/15 text-indigo-200"
+                        ? "border-[#3F3F46] bg-[#27272A] text-[#FAFAFA]"
+                        : "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
                     }`}
                   >
                     {meta.mode === "human" ? (
                       <>
-                        <Headset className="h-3 w-3" /> Human Ops Replying
+                        <Headset className="h-3 w-3 text-[#F59E0B]" /> Human Ops Replying
                       </>
                     ) : (
                       <>
-                        <Bot className="h-3 w-3" /> Dellivery AI Active
+                        <Bot className="h-3 w-3 text-[#14B8A6]" /> Dellivery AI Active
                       </>
                     )}
                   </span>
                 )}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
+              <div className="mt-0.5 text-[11px] text-[#A1A1AA] tabular-nums">
                 {activeAwb && meta
                   ? `${activeAwb} · ${meta.brand} · ${formatReason(meta.reason_code)} · ${formatLanguageLabel(
                       activeCustomer?.language || language
@@ -435,18 +435,18 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             </div>
 
             {meta && (
-              <span className="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[10px] font-semibold uppercase text-slate-200">
+              <span className="rounded-full border border-[#27272A] bg-[#09090B] px-2.5 py-0.5 text-[10px] font-semibold uppercase text-[#A1A1AA]">
                 {meta.status}
               </span>
             )}
           </div>
 
           {/* Messages */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5">
+          <div className="flex-1 min-h-0 overflow-y-auto bg-[#09090B] p-4 space-y-3">
             {!activeConvId ? (
-              <div className="mx-auto mt-16 max-w-sm rounded-xl border border-white/10 bg-white/[0.03] p-5 text-center text-xs text-slate-400">
-                Select any live customer from <strong>Switch Customer</strong> or click{" "}
-                <strong>Mint Live NDR &amp; Start Chat</strong> on the left.
+              <div className="mx-auto mt-16 max-w-sm rounded-lg border border-[#27272A] bg-[#18181B] p-5 text-center text-xs text-[#A1A1AA]">
+                Select any live customer from <strong className="text-[#FAFAFA]">Switch Customer</strong> or click{" "}
+                <strong className="text-[#FAFAFA]">Mint Live NDR &amp; Start Chat</strong> on the left.
               </div>
             ) : (
               messages.map((m) => {
@@ -455,52 +455,40 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
                 return (
                   <div key={m.id} className={`flex ${isCustomer ? "justify-end" : "justify-start"}`}>
                     <div
-                      className={`max-w-[82%] rounded-2xl border px-3.5 py-2 text-[13px] ${
+                      className={`max-w-[78%] rounded-xl border px-3.5 py-2.5 text-[13px] ${
                         isCustomer
-                          ? "rounded-tr-sm border-emerald-400/25 bg-emerald-500/15 text-emerald-50"
+                          ? "rounded-tr-sm border-[#27272A] bg-[#141418] text-[#E4E4E7]"
                           : isHuman
-                          ? "rounded-tl-sm border-amber-400/30 bg-amber-500/15 text-amber-50"
-                          : "rounded-tl-sm border-indigo-400/25 bg-indigo-500/15 text-slate-100"
+                          ? "rounded-tl-sm border-[#3F3F46] bg-[#27272A] text-[#FAFAFA]"
+                          : "rounded-tl-sm border-[#27272A] border-l-[3px] border-l-[#14B8A6] bg-[#18181B] text-[#F4F4F5]"
                       }`}
                     >
-                      <div className="mb-1 flex items-center justify-between gap-4 text-[10px] font-semibold uppercase tracking-wider">
-                        <span
-                          className={`inline-flex items-center gap-1 ${
-                            isCustomer
-                              ? "text-emerald-300"
-                              : isHuman
-                              ? "text-amber-300"
-                              : "text-indigo-200/80"
-                          }`}
-                        >
+                      <div className="mb-1.5 flex items-center justify-between gap-4 text-[10px] font-semibold uppercase tracking-wider">
+                        <span className="inline-flex items-center gap-1.5 text-[#A1A1AA]">
                           {isCustomer ? (
                             <>
-                              <UserRound className="h-3 w-3" />{" "}
+                              <UserRound className="h-3 w-3 text-[#A1A1AA]" />{" "}
                               {activeCustomer ? activeCustomer.customer_name : "You (Customer)"}
                             </>
                           ) : isHuman ? (
                             <>
-                              <Headset className="h-3 w-3" /> Human Ops Agent
+                              <Headset className="h-3 w-3 text-[#FAFAFA]" /> Human Ops Agent
                             </>
                           ) : (
                             <>
-                              <Bot className="h-3 w-3" /> Dellivery AI
+                              <Bot className="h-3 w-3 text-[#14B8A6]" /> Dellivery AI
                             </>
                           )}
                         </span>
                         <span
                           className={`font-normal normal-case tabular-nums ${
-                            isCustomer
-                              ? "text-emerald-200/70"
-                              : isHuman
-                              ? "text-amber-200/75"
-                              : "text-indigo-200/80"
+                            isHuman ? "text-[#A1A1AA]" : "text-[#71717A]"
                           }`}
                         >
                           {formatISTTime(m.created_at)}
                         </span>
                       </div>
-                      <div className="whitespace-pre-wrap leading-relaxed">{m.text}</div>
+                      <div className="whitespace-pre-wrap leading-[1.65]">{m.text}</div>
                     </div>
                   </div>
                 );
@@ -508,23 +496,23 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
             )}
 
             {sending && meta?.mode !== "human" && (
-              <div className="text-[11px] italic text-indigo-300/80">
+              <div className="text-[11px] italic text-[#A1A1AA]">
                 Dellivery AI is typing &amp; checking TMS…
               </div>
             )}
             <div ref={bottomRef} />
           </div>
 
-          {/* Compact Amber Takeover Notice */}
+          {/* Compact Takeover Notice */}
           {meta?.mode === "human" && !meta.opted_out && (
-            <div className="shrink-0 border-t border-amber-400/25 bg-amber-500/10 px-3.5 py-1.5 text-center text-[11px] text-amber-200">
+            <div className="shrink-0 border-t border-[#27272A] bg-[#18181B] px-3.5 py-1.5 text-center text-[11px] text-[#FBBF24]">
               Human Ops Agent has taken over this chat — AI auto-replies are paused. Reply from{" "}
-              <strong>Ops Desk</strong> or hand back to AI.
+              <strong className="text-[#FAFAFA]">Ops Desk</strong> or hand back to AI.
             </div>
           )}
 
           {/* Input */}
-          <div className="shrink-0 border-t border-white/10 bg-slate-950/80 p-3 flex gap-2">
+          <div className="shrink-0 border-t border-[#27272A] bg-[#09090B] p-3 flex gap-2">
             <input
               value={input}
               disabled={!activeConvId || sending}
@@ -540,16 +528,16 @@ export default function CustomerSimulator({ activeConvId, activeAwb, onSelectCon
                   ? "Opted out — test sending another message to verify silence…"
                   : "Type as Customer (English, Hinglish, हिन्दी, தமிழ்)…"
               }
-              className="flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none disabled:opacity-50"
+              className="flex-1 rounded-lg border border-[#27272A] bg-[#18181B] px-3.5 py-2 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none disabled:opacity-50"
             />
             <button
               type="button"
               onClick={() => sendText(input)}
               disabled={!activeConvId || !input.trim() || sending}
-              className={`inline-flex items-center justify-center rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              className={`inline-flex items-center justify-center rounded-lg px-4 py-2 text-xs font-semibold transition ${
                 !activeConvId || !input.trim() || sending
-                  ? "cursor-not-allowed bg-white/10 text-slate-500"
-                  : "bg-emerald-600 text-white hover:bg-emerald-500"
+                  ? "cursor-not-allowed border border-[#27272A] bg-[#18181B] text-[#71717A]"
+                  : "bg-[#FAFAFA] text-[#09090B] hover:bg-[#E4E4E7]"
               }`}
             >
               <Send className="h-3.5 w-3.5" />

@@ -21,26 +21,26 @@ export default function HomePage() {
   };
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col text-slate-100">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col bg-[#09090B] text-[#F4F4F5]">
       {/* Slim 1-line Header (~48px) */}
-      <header className="shrink-0 h-12 border-b border-white/10 bg-[#080d1c]/90 backdrop-blur-xl px-4">
+      <header className="shrink-0 h-12 border-b border-[#27272A] bg-[#09090B] px-4">
         <div className="mx-auto flex h-full max-w-[1600px] items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-indigo-400/30 bg-indigo-500/20 text-indigo-200">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#27272A] bg-[#18181B] text-[#14B8A6]">
               <Truck className="h-4 w-4" />
             </div>
-            <h1 className="truncate text-sm font-semibold tracking-tight text-white">
+            <h1 className="truncate text-sm font-semibold tracking-tight text-[#FAFAFA]">
               Dellivery NDR Rescue
             </h1>
             <span
               title="All timestamps displayed in Indian Standard Time (Asia/Kolkata)"
-              className="hidden sm:inline-flex items-center rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-slate-400"
+              className="hidden sm:inline-flex items-center rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[10px] font-medium text-[#71717A]"
             >
               IST
             </span>
           </div>
 
-          <nav className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.03] p-0.5">
+          <nav className="flex items-center gap-1 rounded-lg border border-[#27272A] bg-[#09090B] p-0.5">
             <NavTab
               active={tab === "ops"}
               onClick={() => setTab("ops")}
@@ -70,7 +70,7 @@ export default function HomePage() {
       </header>
 
       {/* Main Viewport Region */}
-      <main className="flex-1 min-h-0 flex flex-col">
+      <main className="flex-1 min-h-0 flex flex-col bg-[#111216]">
         {tab === "ops" && (
           <OpsConsole onOpenCustomerChat={openSimulator} />
         )}
@@ -116,13 +116,13 @@ function NavTab({
     <button
       type="button"
       onClick={onClick}
-      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition whitespace-nowrap ${
+      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition whitespace-nowrap ${
         active
-          ? "border-indigo-400/35 bg-indigo-500/20 text-indigo-100"
-          : "border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-100"
+          ? "border-[#3F3F46] bg-[#18181B] text-[#FAFAFA]"
+          : "border-transparent text-[#A1A1AA] hover:bg-[#18181B]/70 hover:text-[#FAFAFA]"
       }`}
     >
-      {icon}
+      <span className={active ? "text-[#14B8A6]" : "text-[#71717A]"}>{icon}</span>
       <span>{label}</span>
     </button>
   );

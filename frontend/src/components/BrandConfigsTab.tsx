@@ -59,13 +59,13 @@ export default function BrandConfigsTab() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-sm font-semibold text-white">Per-Brand Rescue Policies</h2>
-          <p className="text-xs text-slate-400">
+          <h2 className="text-sm font-semibold text-[#FAFAFA]">Per-Brand Rescue Policies</h2>
+          <p className="text-xs text-[#A1A1AA]">
             Configure tone, allowed TMS write-back actions, and supported languages per D2C brand.
           </p>
         </div>
         {savedMsg && (
-          <div className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200">
+          <div className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-3 py-1.5 text-xs font-medium text-[#34D399]">
             {savedMsg}
           </div>
         )}
@@ -75,18 +75,18 @@ export default function BrandConfigsTab() {
         {brands.map((b) => (
           <div
             key={b.brand_name}
-            className="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-3"
+            className="rounded-xl border border-[#27272A] bg-[#18181B] p-4 space-y-3"
           >
             <div className="flex items-center justify-between">
               <div>
-                <div className="text-sm font-semibold text-white">{b.brand_name}</div>
-                <div className="text-[11px] text-slate-400">{formatTone(b.tone)}</div>
+                <div className="text-sm font-semibold text-[#FAFAFA]">{b.brand_name}</div>
+                <div className="text-[11px] text-[#A1A1AA]">{formatTone(b.tone)}</div>
               </div>
               <button
                 type="button"
                 onClick={() => handleSave(b)}
                 disabled={saving === b.brand_name}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 py-1.5 text-xs font-medium text-indigo-100 hover:bg-indigo-500/30 disabled:opacity-50 transition"
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#FAFAFA] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#E4E4E7] disabled:opacity-50 transition"
               >
                 <Save className="h-3.5 w-3.5" /> {saving === b.brand_name ? "Saving…" : "Save"}
               </button>
@@ -94,7 +94,7 @@ export default function BrandConfigsTab() {
 
             <div className="grid grid-cols-2 gap-2.5 text-xs">
               <label className="space-y-1">
-                <span className="text-[11px] text-slate-400">Tone Key</span>
+                <span className="text-[11px] text-[#71717A]">Tone Key</span>
                 <select
                   value={b.tone}
                   onChange={(e) =>
@@ -102,7 +102,7 @@ export default function BrandConfigsTab() {
                       prev.map((x) => (x.brand_name === b.brand_name ? { ...x, tone: e.target.value } : x))
                     )
                   }
-                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                 >
                   {!TONE_OPTIONS.some((opt) => opt.value === b.tone) && (
                     <option value={b.tone}>{formatTone(b.tone)}</option>
@@ -115,7 +115,7 @@ export default function BrandConfigsTab() {
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-[11px] text-slate-400">Support Contact</span>
+                <span className="text-[11px] text-[#71717A]">Support Contact</span>
                 <input
                   value={b.support_contact}
                   onChange={(e) =>
@@ -125,13 +125,13 @@ export default function BrandConfigsTab() {
                       )
                     )
                   }
-                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                 />
               </label>
             </div>
 
             <div className="text-xs">
-              <div className="mb-1.5 text-[11px] text-slate-400">Allowed Actions</div>
+              <div className="mb-1.5 text-[11px] text-[#71717A]">Allowed Actions</div>
               <div className="flex flex-wrap gap-1.5">
                 {ALL_ACTIONS.map((a) => (
                   <button
@@ -140,8 +140,8 @@ export default function BrandConfigsTab() {
                     onClick={() => toggleItem(b.brand_name, "allowed_actions", a)}
                     className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
                       b.allowed_actions.includes(a)
-                        ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
-                        : "border-white/10 bg-white/[0.02] text-slate-500"
+                        ? "border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] text-[#34D399]"
+                        : "border-[#27272A] bg-[#09090B] text-[#71717A] hover:text-[#A1A1AA]"
                     }`}
                   >
                     {formatActionLabel(a)}
@@ -151,7 +151,7 @@ export default function BrandConfigsTab() {
             </div>
 
             <div className="text-xs">
-              <div className="mb-1.5 text-[11px] text-slate-400">Supported Languages</div>
+              <div className="mb-1.5 text-[11px] text-[#71717A]">Supported Languages</div>
               <div className="flex flex-wrap gap-1.5">
                 {ALL_LANGS.map((l) => (
                   <button
@@ -160,8 +160,8 @@ export default function BrandConfigsTab() {
                     onClick={() => toggleItem(b.brand_name, "supported_languages", l)}
                     className={`rounded-md border px-2.5 py-1 text-[11px] font-medium uppercase transition ${
                       b.supported_languages.includes(l)
-                        ? "border-indigo-400/35 bg-indigo-500/15 text-indigo-200"
-                        : "border-white/10 bg-white/[0.02] text-slate-500"
+                        ? "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
+                        : "border-[#27272A] bg-[#09090B] text-[#71717A] hover:text-[#A1A1AA]"
                     }`}
                   >
                     {l}

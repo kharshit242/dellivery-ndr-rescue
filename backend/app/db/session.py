@@ -20,19 +20,22 @@ def _prepare_db_config(raw_url: str) -> tuple[str, dict]:
 
     parts = urlsplit(raw_url)
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    is_cloudsql_socket = params.get("host", "").startswith("/cloudsql/")
+
     ssl_requested = params.pop("sslmode", None) in {"require", "verify-ca", "verify-full"} or (
         params.pop("ssl", None) in {"require", "true", "1"}
     )
     params.pop("channel_binding", None)
 
-    clean_url = urlunsplit(parts._replace(query=urlencode(params)))
+    clean_url = urlunsplit(parts._replace(query=urlencode(params, safe="/:")))
     kwargs: dict = {
         "pool_pre_ping": True,
         "pool_recycle": 300,
-        "pool_size": 10,
-        "max_overflow": 10,
+        "pool_size": 5,
+        "max_overflow": 2,
     }
-    if ssl_requested or "neon.tech" in parts.netloc:
+    # Cloud SQL Auth Proxy Unix sockets encrypt traffic at the proxy layer; TCP hosts can require SSL
+    if not is_cloudsql_socket and (ssl_requested or "neon.tech" in parts.netloc):
         kwargs["connect_args"] = {"ssl": "require"}
     return clean_url, kwargs
 

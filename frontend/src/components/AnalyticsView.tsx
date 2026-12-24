@@ -46,9 +46,18 @@ export default function AnalyticsView({ onBackToOps }: Props) {
     };
   }, []);
 
+  const contactedCount = metrics?.contacted ?? 0;
   const uncontacted =
     metrics?.uncontacted ??
-    Math.max(0, (metrics?.total_shipments ?? 0) - (metrics?.contacted ?? 0));
+    Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
+  const pendingCount = Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
+  const rawActiveCount = metrics?.by_status?.active ?? 0;
+  const activeContacted = Math.max(0, rawActiveCount - pendingCount);
+  const statusRows = [
+    ...(pendingCount > 0 ? [["pending", pendingCount] as const] : []),
+    ...(activeContacted > 0 ? [["active", activeContacted] as const] : []),
+    ...Object.entries(metrics?.by_status ?? {}).filter(([status]) => status !== "active"),
+  ];
   const lowSample = (metrics?.resolved ?? 0) < 5;
   const totalShipments = metrics?.total_shipments || 1;
 
@@ -166,7 +175,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
               value={`₹${(metrics?.llm_cost_per_rescued_inr ?? 0).toFixed(3)}`}
             />
             <Row
-              label="Est. WhatsApp Utility (₹0.12/conv)"
+              label={`Est. WhatsApp Utility (${contactedCount} × ₹0.12)`}
               value={`₹${(metrics?.whatsapp_est_cost_inr ?? 0).toFixed(2)}`}
             />
             <Row
@@ -199,7 +208,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
         <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-2.5 text-xs">
           <div className="font-semibold text-white">By Resolution Status</div>
           <div className="space-y-2 pt-1">
-            {Object.entries(metrics?.by_status ?? {}).map(([status, count]) => (
+            {statusRows.map(([status, count]) => (
               <BarRow
                 key={status}
                 label={status.replaceAll("_", " ").toUpperCase()}
@@ -212,6 +221,8 @@ export default function AnalyticsView({ onBackToOps }: Props) {
                     ? "bg-amber-400/75"
                     : status === "rto"
                     ? "bg-rose-400/75"
+                    : status === "active"
+                    ? "bg-indigo-400/70"
                     : "bg-slate-400/60"
                 }
               />

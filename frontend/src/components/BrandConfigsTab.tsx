@@ -6,6 +6,14 @@ import { api, BrandConfigItem, formatActionLabel, formatTone } from "@/lib/api";
 
 const ALL_ACTIONS = ["reattempt", "address_update", "prepaid", "rto"];
 const ALL_LANGS = ["en", "hinglish", "hi", "ta"];
+const TONE_OPTIONS = [
+  { value: "warm_friendly", label: "Warm & Friendly" },
+  { value: "warm_professional", label: "Warm & Professional" },
+  { value: "friendly_casual", label: "Friendly & Casual" },
+  { value: "concise_direct", label: "Concise & Direct" },
+  { value: "formal_premium", label: "Formal & Premium" },
+  { value: "helpful_empathetic", label: "Helpful & Empathetic" },
+];
 
 export default function BrandConfigsTab() {
   const [brands, setBrands] = useState<BrandConfigItem[]>([]);
@@ -87,7 +95,7 @@ export default function BrandConfigsTab() {
             <div className="grid grid-cols-2 gap-2.5 text-xs">
               <label className="space-y-1">
                 <span className="text-[11px] text-slate-400">Tone Key</span>
-                <input
+                <select
                   value={b.tone}
                   onChange={(e) =>
                     setBrands((prev) =>
@@ -95,7 +103,16 @@ export default function BrandConfigsTab() {
                     )
                   }
                   className="w-full rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                />
+                >
+                  {!TONE_OPTIONS.some((opt) => opt.value === b.tone) && (
+                    <option value={b.tone}>{formatTone(b.tone)}</option>
+                  )}
+                  {TONE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="space-y-1">
                 <span className="text-[11px] text-slate-400">Support Contact</span>

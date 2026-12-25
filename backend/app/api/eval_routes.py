@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -12,8 +12,8 @@ router = APIRouter(prefix="/api/eval", tags=["eval"])
 
 
 class StartConversationReq(BaseModel):
-    awb: str
-    tms_api_key: str
+    awb: str = Field(min_length=1, max_length=64)
+    tms_api_key: str = Field(min_length=1, max_length=256)
 
 
 class MessageOut(BaseModel):
@@ -26,7 +26,15 @@ class StartConversationResp(BaseModel):
 
 
 class CustomerMessageReq(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("text")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("Message text cannot be empty")
+        return s
 
 
 class CustomerMessageResp(BaseModel):

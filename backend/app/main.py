@@ -14,6 +14,7 @@ from app.db.session import AsyncSessionLocal, init_db
 from app.services.llm_client import LLMClient
 from app.services.orchestrator import NDROrchestrator
 from app.services.poller import background_poll_loop
+from app.services.security import SecurityMiddleware
 from app.services.tms_client import TMSClient
 
 DEFAULT_BRAND_CONFIGS = [
@@ -144,9 +145,18 @@ async def lifespan(app: FastAPI):
     await tms_client.aclose()
 
 
-app = FastAPI(title="Dellivery NDR Rescue API", version="1.0.0", lifespan=lifespan)
-
 _settings = get_settings()
+_is_prod = _settings.environment.lower() == "production"
+
+app = FastAPI(
+    title="Dellivery NDR Rescue API",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
+    openapi_url=None if _is_prod else "/openapi.json",
+)
+
 _cors_origins = [
     origin.strip()
     for origin in _settings.cors_allowed_origins.split(",")
@@ -159,6 +169,11 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+)
+app.add_middleware(
+    SecurityMiddleware,
+    max_body_bytes=_settings.max_request_body_bytes,
+    rate_limit_per_min=_settings.rate_limit_requests_per_min,
 )
 
 app.include_router(eval_router)

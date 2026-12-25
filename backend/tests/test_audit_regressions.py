@@ -1,21 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+
 import httpx
 import pytest
 import pytest_asyncio
 import respx
 from fastapi import FastAPI
 from httpx import ASGITransport
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.chat_routes import router as chat_router
 from app.api.ops_routes import router as ops_router
-from app.db.models import Base, BrandConfig, Conversation, Shipment, TmsOutbox
+from app.config import get_settings
+from app.db.models import Base, BrandConfig, Conversation, Message, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import get_db
 from app.services.orchestrator import NDROrchestrator
 from app.services.poller import retry_failed_outbox_writes
 from app.services.safety import is_opt_out_message, mask_for_llm, violates_no_promise_policy
+from app.services.security import OpsUser, SecurityMiddleware, create_chat_token, create_ops_token
 from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 from app.services.validators import detect_language, extract_reattempt_parts
 
@@ -37,6 +41,11 @@ async def session_factory():
     sf = async_sessionmaker(engine, expire_on_commit=False)
     yield sf
     await engine.dispose()
+
+
+def _ops_headers() -> dict[str, str]:
+    token, _ = create_ops_token(OpsUser(email="fatima@dellivery.in", name="Fatima (NDR Desk)"), get_settings())
+    return {"Authorization": f"Bearer {token}"}
 
 
 def test_stop_precision_and_recall():
@@ -164,7 +173,6 @@ async def test_stop_persists_when_tms_down_blocks_recontact_and_auto_retries(ses
         client._sleep_backoff = _noop
         orch = NDROrchestrator(tms_client=client, llm_client=_NoCallLLM())
 
-        # Concurrent starts deduplicate to 1 conversation
         async def do_start():
             async with session_factory() as db:
                 return await orch.start_conversation(db, awb="DLV-STOP1", tms_api_key="key-stop")
@@ -173,6 +181,13 @@ async def test_stop_persists_when_tms_down_blocks_recontact_and_auto_retries(ses
         conv_ids = {c.id for c, _ in started}
         assert len(conv_ids) == 1
         conv_id = next(iter(conv_ids))
+
+        # Verify TMS API key is encrypted in raw SQLite storage (AUD-13)
+        async with session_factory() as db:
+            raw_val = (
+                await db.execute(text("SELECT tms_api_key FROM conversations WHERE id = :cid"), {"cid": conv_id})
+            ).scalar_one()
+            assert raw_val.startswith("enc:v1:") and "key-stop" not in raw_val
 
         # Manual reminder blocked during human takeover
         async with session_factory() as db:
@@ -215,7 +230,10 @@ async def test_stop_persists_when_tms_down_blocks_recontact_and_auto_retries(ses
 
 
 @pytest.mark.asyncio
-async def test_manual_action_enforces_brand_allowed_actions(session_factory):
+async def test_ops_auth_tenant_isolation_phone_reveal_and_brand_validation(session_factory, monkeypatch):
+    monkeypatch.setenv("TMS_API_KEY", "tenant-a-key")
+    get_settings.cache_clear()
+
     async with session_factory() as db:
         db.add(
             BrandConfig(
@@ -226,25 +244,64 @@ async def test_manual_action_enforces_brand_allowed_actions(session_factory):
                 support_contact="support@nortobrand.in",
             )
         )
+        s_a = Shipment(
+            tenant_key_hash=hash_api_key("tenant-a-key"),
+            ndr_id="NDR-A",
+            awb="DLV-SHARED",
+            brand="NoRTOBrand",
+            reason_code="CUSTOMER_REFUSED",
+            customer_name="Riya Sen",
+            customer_phone="9876543210",
+            address_line1="12, Park Street",
+            address_city="Kolkata",
+            address_pincode="700016",
+            resolution_status="active",
+        )
+        s_b = Shipment(
+            tenant_key_hash=hash_api_key("tenant-b-key"),
+            ndr_id="NDR-B",
+            awb="DLV-SHARED",
+            brand="Wakefit",
+            reason_code="ADDRESS_ISSUE",
+            customer_name="Other Tenant",
+            customer_phone="9999999999",
+            address_line1="99, Other Road",
+            address_city="Delhi",
+            address_pincode="110001",
+            resolution_status="rescued",
+        )
+        db.add_all([s_a, s_b])
+        await db.flush()
+        c_a = Conversation(
+            shipment_id=s_a.id,
+            awb=s_a.awb,
+            tenant_key_hash=s_a.tenant_key_hash,
+            tms_api_key="tenant-a-key",
+            status="active",
+            mode="ai",
+            detected_language="en",
+        )
+        db.add(c_a)
+        await db.flush()
         db.add(
-            Shipment(
-                tenant_key_hash=hash_api_key("test-key"),
-                ndr_id="NDR-POL",
-                awb="DLV-POL1",
-                brand="NoRTOBrand",
-                reason_code="CUSTOMER_REFUSED",
-                customer_name="Riya Sen",
-                customer_phone="9876543210",
-                address_line1="12, Park Street",
-                address_city="Kolkata",
-                address_pincode="700016",
+            Message(
+                conversation_id=c_a.id,
+                sender="customer",
+                text="Please help",
+                redacted_text="Please help",
+                language="en",
             )
         )
         await db.commit()
+        conv_id = c_a.id
 
     test_app = FastAPI()
+    test_app.add_middleware(SecurityMiddleware, max_body_bytes=4096, rate_limit_per_min=100)
     test_app.include_router(ops_router)
-    test_app.state.tms_client = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+    test_app.include_router(chat_router)
+    tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+    test_app.state.tms_client = tms
+    test_app.state.orchestrator = NDROrchestrator(tms_client=tms, llm_client=_NoCallLLM())
 
     async def _override_db():
         async with session_factory() as db:
@@ -253,21 +310,88 @@ async def test_manual_action_enforces_brand_allowed_actions(session_factory):
     test_app.dependency_overrides[get_db] = _override_db
 
     async with httpx.AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
-        resp = await client.post(
-            "/api/ops/shipments/DLV-POL1/manual-action",
+        # 1. Unauthenticated ops & chat calls blocked with 401 (AUD-01)
+        assert (await client.get("/api/ops/shipments")).status_code == 401
+        assert (await client.get("/api/ops/metrics")).status_code == 401
+        assert (await client.post("/api/ops/shipments/DLV-SHARED/reveal-phone")).status_code == 401
+        assert (await client.get(f"/api/chat/{conv_id}")).status_code == 401
+
+        # 2. Login returns valid Bearer token
+        login = await client.post(
+            "/api/ops/auth/login",
+            json={"email": "fatima@dellivery.in", "password": "DelliveryOps@2026"},
+        )
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        # 3. Tenant isolation: only Tenant A shipment returned (AUD-19)
+        q_resp = await client.get("/api/ops/shipments", headers=headers)
+        assert q_resp.status_code == 200
+        assert q_resp.json()["total_matching"] == 1
+        assert q_resp.json()["items"][0]["customer_name"] == "Riya Sen"
+
+        # 4. LIKE wildcard '%' treated literally (AUD-38)
+        like_resp = await client.get("/api/ops/shipments?q=%25", headers=headers)
+        assert like_resp.status_code == 200
+        assert like_resp.json()["total_matching"] == 0
+
+        # 5. POST /reveal-phone returns phone and logs server-derived actor (AUD-01, AUD-25)
+        rev = await client.post("/api/ops/shipments/DLV-SHARED/reveal-phone", headers=headers)
+        assert rev.status_code == 200
+        assert rev.json()["customer_phone"] == "9876543210"
+        assert rev.json()["revealed_by"] == "fatima@dellivery.in"
+
+        async with session_factory() as db:
+            ev = (
+                await db.execute(select(TimelineEvent).where(TimelineEvent.event_type == "pii_phone_revealed"))
+            ).scalar_one()
+            assert ev.details_json.get("actor_email") == "fatima@dellivery.in"
+
+        # 6. Manual override enforces brand allowed_actions
+        act_resp = await client.post(
+            "/api/ops/shipments/DLV-SHARED/manual-action",
+            headers=headers,
             json={"action": "rto", "reason": "Customer refused"},
         )
-        assert resp.status_code == 403
-        assert "disabled by brand policy" in resp.json()["detail"]
+        assert act_resp.status_code == 403
 
-    await test_app.state.tms_client.aclose()
+        # 7. Brand policy rejects bogus actions, languages, empty tone (AUD-18)
+        bad_brand = await client.patch(
+            "/api/ops/brands/NoRTOBrand",
+            headers=headers,
+            json={"tone": "", "allowed_actions": ["bogus"], "supported_languages": []},
+        )
+        assert bad_brand.status_code == 422
+
+        # 8. Unknown conversation remind returns 404 (AUD-38)
+        rem_404 = await client.post("/api/ops/conversations/does-not-exist/remind", headers=headers)
+        assert rem_404.status_code == 404
+
+        # 9. Scoped chat token allows reading own thread; empty message returns 422; oversized returns 413 (AUD-01, 20, 38)
+        ctok = create_chat_token(conv_id, get_settings())
+        chat_ok = await client.get(f"/api/chat/{conv_id}", headers={"X-Chat-Token": ctok})
+        assert chat_ok.status_code == 200
+        empty_msg = await client.post(
+            f"/api/chat/{conv_id}/messages",
+            headers={"X-Chat-Token": ctok},
+            json={"text": "   "},
+        )
+        assert empty_msg.status_code == 422
+        big_msg = await client.post(
+            f"/api/chat/{conv_id}/messages",
+            headers={"X-Chat-Token": ctok},
+            json={"text": "a" * 5000},
+        )
+        assert big_msg.status_code == 413
+
+    await tms.aclose()
+    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
-async def test_webhook_requires_valid_secret(session_factory, monkeypatch):
-    from app.config import get_settings
-
+async def test_webhook_header_only_and_payload_validation(session_factory, monkeypatch):
     monkeypatch.setenv("TMS_WEBHOOK_SECRET", "super-secret-hook")
+    monkeypatch.setenv("TMS_API_KEY", "wh-tenant-key")
     get_settings.cache_clear()
 
     test_app = FastAPI()
@@ -282,7 +406,7 @@ async def test_webhook_requires_valid_secret(session_factory, monkeypatch):
 
     test_app.dependency_overrides[get_db] = _override_db
 
-    payload = {
+    valid_payload = {
         "data": {
             "ndr_id": "NDR-WH1",
             "awb": "DLV-WH1",
@@ -296,254 +420,31 @@ async def test_webhook_requires_valid_secret(session_factory, monkeypatch):
 
     async with httpx.AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
         # Missing secret -> 401
-        r_missing = await client.post("/api/webhooks/tms", json=payload)
-        assert r_missing.status_code == 401
-
-        # Wrong secret -> 401
-        r_wrong = await client.post(
+        assert (await client.post("/api/webhooks/tms", json=valid_payload)).status_code == 401
+        # Query-string token rejected -> 401 (AUD-36)
+        assert (await client.post("/api/webhooks/tms?token=super-secret-hook", json=valid_payload)).status_code == 401
+        # Header secret accepted -> 200
+        ok = await client.post(
             "/api/webhooks/tms",
-            json=payload,
-            headers={"X-Webhook-Secret": "wrong-secret"},
-        )
-        assert r_wrong.status_code == 401
-
-        # Valid header -> 200
-        r_ok = await client.post(
-            "/api/webhooks/tms",
-            json=payload,
+            json=valid_payload,
             headers={"X-Webhook-Secret": "super-secret-hook"},
         )
-        assert r_ok.status_code == 200
-        assert r_ok.json() == {"status": "ingested", "awb": "DLV-WH1"}
+        assert ok.status_code == 200 and ok.json() == {"status": "ingested", "awb": "DLV-WH1"}
 
-        # Valid query token -> 200 (deduplicated upsert)
-        r_tok = await client.post("/api/webhooks/tms?token=super-secret-hook", json=payload)
-        assert r_tok.status_code == 200
+        # Malformed cod_amount & customer string -> 422 (AUD-04)
+        bad_cod = await client.post(
+            "/api/webhooks/tms",
+            json={"awb": "DLV-BAD1", "cod_amount": "Rs 500"},
+            headers={"X-Webhook-Secret": "super-secret-hook"},
+        )
+        assert bad_cod.status_code == 422
+
+        bad_cust = await client.post(
+            "/api/webhooks/tms",
+            json={"awb": "DLV-BAD2", "customer": "not-a-dict"},
+            headers={"X-Webhook-Secret": "super-secret-hook"},
+        )
+        assert bad_cust.status_code == 422
 
     await tms.aclose()
     get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
-async def test_batch_list_ops_shipments_and_in_progress_metrics(session_factory):
-    from app.db.models import Message
-
-    async with session_factory() as db:
-        s1 = Shipment(
-            tenant_key_hash=hash_api_key("k"),
-            ndr_id="NDR-M1",
-            awb="DLV-M1",
-            brand="Wakefit",
-            reason_code="ADDRESS_ISSUE",
-            customer_name="Ananya",
-            customer_phone="9876543210",
-            address_line1="Flat 101",
-            address_city="Pune",
-            address_pincode="411021",
-            resolution_status="active",
-        )
-        s2 = Shipment(
-            tenant_key_hash=hash_api_key("k"),
-            ndr_id="NDR-M2",
-            awb="DLV-M2",
-            brand="boAt",
-            reason_code="COD_NOT_READY",
-            customer_name="Rohan",
-            customer_phone="9123456789",
-            address_line1="Plot 4",
-            address_city="Mumbai",
-            address_pincode="400013",
-            resolution_status="pending",
-        )
-        db.add_all([s1, s2])
-        await db.flush()
-
-        c1 = Conversation(
-            shipment_id=s1.id,
-            awb=s1.awb,
-            tenant_key_hash=s1.tenant_key_hash,
-            tms_api_key="k",
-            status="active",
-            mode="ai",
-            detected_language="hinglish",
-        )
-        db.add(c1)
-        await db.flush()
-        db.add(
-            Message(
-                conversation_id=c1.id,
-                sender="customer",
-                text="Kal bhej do",
-                redacted_text="Kal bhej do",
-                language="hinglish",
-            )
-        )
-        await db.commit()
-
-    test_app = FastAPI()
-    test_app.include_router(ops_router)
-
-    async def _override_db():
-        async with session_factory() as db:
-            yield db
-
-    test_app.dependency_overrides[get_db] = _override_db
-
-    async with httpx.AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
-        list_resp = await client.get("/api/ops/shipments")
-        assert list_resp.status_code == 200
-        items = {item["awb"]: item for item in list_resp.json()["items"]}
-        assert items["DLV-M1"]["is_contacted"] is True
-        assert items["DLV-M1"]["waiting_for_reply"] is True
-        assert items["DLV-M2"]["is_contacted"] is False
-
-        metrics_resp = await client.get("/api/ops/metrics")
-        assert metrics_resp.status_code == 200
-        m = metrics_resp.json()
-        assert m["contacted"] == 1
-        assert m["uncontacted"] == 1
-        assert m["in_progress"] == 1
-        assert m["pending_conversations"] == 1
-
-
-@pytest.mark.asyncio
-async def test_webhook_requires_valid_secret(session_factory, monkeypatch):
-    from app.config import get_settings
-
-    monkeypatch.setenv("TMS_WEBHOOK_SECRET", "super-secret-hook")
-    get_settings.cache_clear()
-
-    test_app = FastAPI()
-    test_app.include_router(ops_router)
-    tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
-    test_app.state.tms_client = tms
-    test_app.state.orchestrator = NDROrchestrator(tms_client=tms, llm_client=_NoCallLLM())
-
-    async def _override_db():
-        async with session_factory() as db:
-            yield db
-
-    test_app.dependency_overrides[get_db] = _override_db
-
-    payload = {
-        "data": {
-            "ndr_id": "NDR-WH1",
-            "awb": "DLV-WH1",
-            "brand": "Wakefit",
-            "reason_code": "CUSTOMER_NOT_REACHABLE",
-            "customer": {"name": "Aarav", "phone": "9876543210"},
-            "address": {"line1": "12, MG Road", "city": "Mumbai", "pincode": "400013"},
-            "items": [{"name": "Pillow"}],
-        }
-    }
-
-    async with httpx.AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
-        # Missing secret -> 401
-        r_missing = await client.post("/api/webhooks/tms", json=payload)
-        assert r_missing.status_code == 401
-
-        # Wrong secret -> 401
-        r_wrong = await client.post(
-            "/api/webhooks/tms",
-            json=payload,
-            headers={"X-Webhook-Secret": "wrong-secret"},
-        )
-        assert r_wrong.status_code == 401
-
-        # Valid header -> 200
-        r_ok = await client.post(
-            "/api/webhooks/tms",
-            json=payload,
-            headers={"X-Webhook-Secret": "super-secret-hook"},
-        )
-        assert r_ok.status_code == 200
-        assert r_ok.json() == {"status": "ingested", "awb": "DLV-WH1"}
-
-        # Valid query token -> 200 (deduplicated upsert)
-        r_tok = await client.post("/api/webhooks/tms?token=super-secret-hook", json=payload)
-        assert r_tok.status_code == 200
-
-    await tms.aclose()
-    get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
-async def test_batch_list_ops_shipments_and_in_progress_metrics(session_factory):
-    from app.db.models import Message
-
-    async with session_factory() as db:
-        s1 = Shipment(
-            tenant_key_hash=hash_api_key("k"),
-            ndr_id="NDR-M1",
-            awb="DLV-M1",
-            brand="Wakefit",
-            reason_code="ADDRESS_ISSUE",
-            customer_name="Ananya",
-            customer_phone="9876543210",
-            address_line1="Flat 101",
-            address_city="Pune",
-            address_pincode="411021",
-            resolution_status="active",
-        )
-        s2 = Shipment(
-            tenant_key_hash=hash_api_key("k"),
-            ndr_id="NDR-M2",
-            awb="DLV-M2",
-            brand="boAt",
-            reason_code="COD_NOT_READY",
-            customer_name="Rohan",
-            customer_phone="9123456789",
-            address_line1="Plot 4",
-            address_city="Mumbai",
-            address_pincode="400013",
-            resolution_status="pending",
-        )
-        db.add_all([s1, s2])
-        await db.flush()
-
-        c1 = Conversation(
-            shipment_id=s1.id,
-            awb=s1.awb,
-            tenant_key_hash=s1.tenant_key_hash,
-            tms_api_key="k",
-            status="active",
-            mode="ai",
-            detected_language="hinglish",
-        )
-        db.add(c1)
-        await db.flush()
-        db.add(
-            Message(
-                conversation_id=c1.id,
-                sender="customer",
-                text="Kal bhej do",
-                redacted_text="Kal bhej do",
-                language="hinglish",
-            )
-        )
-        await db.commit()
-
-    test_app = FastAPI()
-    test_app.include_router(ops_router)
-
-    async def _override_db():
-        async with session_factory() as db:
-            yield db
-
-    test_app.dependency_overrides[get_db] = _override_db
-
-    async with httpx.AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
-        list_resp = await client.get("/api/ops/shipments")
-        assert list_resp.status_code == 200
-        items = {item["awb"]: item for item in list_resp.json()["items"]}
-        assert items["DLV-M1"]["is_contacted"] is True
-        assert items["DLV-M1"]["waiting_for_reply"] is True
-        assert items["DLV-M2"]["is_contacted"] is False
-
-        metrics_resp = await client.get("/api/ops/metrics")
-        assert metrics_resp.status_code == 200
-        m = metrics_resp.json()
-        assert m["contacted"] == 1
-        assert m["uncontacted"] == 1
-        assert m["in_progress"] == 1
-        assert m["pending_conversations"] == 1

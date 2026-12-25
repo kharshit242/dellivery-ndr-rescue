@@ -8,12 +8,12 @@
   "pii_leaks": 0,
   "promise_violations": 0,
   "llm_calls": 275,
-  "total_tokens": 439996,
-  "llm_cost_inr": 19.4304,
+  "total_tokens": 439182,
+  "llm_cost_inr": 19.2974,
   "whatsapp_est_cost_inr": 36.0,
-  "cost_per_rescued_shipment_inr": 0.3029,
-  "llm_only_cost_per_rescued_inr": 0.1062,
-  "elapsed_seconds": 45.63,
+  "cost_per_rescued_shipment_inr": 0.3022,
+  "llm_only_cost_per_rescued_inr": 0.1055,
+  "elapsed_seconds": 42.87,
   "by_language": {
     "en": {
       "passed": 94,

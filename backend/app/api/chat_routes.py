@@ -1,16 +1,20 @@
 from __future__ import annotations
 
-from datetime import timezone
-
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.models import Conversation, Message, Shipment
 from app.db.session import get_db
-from app.services.tms_client import TMSClientError
+from app.services.security import (
+    OpsUser,
+    create_chat_token,
+    require_chat_or_ops_access,
+    require_ops_auth,
+)
+from app.services.tms_client import TMSClientError, hash_api_key
 
 router = APIRouter(prefix="/api/chat", tags=["customer_chat"])
 
@@ -18,11 +22,19 @@ router = APIRouter(prefix="/api/chat", tags=["customer_chat"])
 class SandboxNdrReq(BaseModel):
     reason_code: str = "CUSTOMER_NOT_REACHABLE"
     language: str | None = "hinglish"
-    customer_name: str = "Aarav Verma"
+    customer_name: str = Field(default="Aarav Verma", min_length=1, max_length=120)
 
 
 class SendChatMessageReq(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("text")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("Message text cannot be empty")
+        return s
 
 
 def _map_tms_error(exc: TMSClientError) -> HTTPException:
@@ -40,7 +52,7 @@ async def create_sandbox_ndr_and_start_chat(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    """One-click demo: mints a live NDR in TMS sandbox and starts a WhatsApp chat immediately."""
+    """Demo simulator: mints a fresh synthetic NDR in TMS sandbox and issues a scoped chat token."""
     settings = get_settings()
     if not settings.tms_api_key:
         raise HTTPException(status_code=400, detail="TMS_API_KEY not configured")
@@ -68,6 +80,7 @@ async def create_sandbox_ndr_and_start_chat(
     return {
         "awb": awb,
         "conversation_id": conv.id,
+        "chat_token": create_chat_token(conv.id, settings),
         "messages": [{"text": r} for r in replies],
     }
 
@@ -76,19 +89,34 @@ async def create_sandbox_ndr_and_start_chat(
 async def start_or_resume_chat_for_awb(
     awb: str,
     request: Request,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    existing = (
-        await db.execute(
-            select(Conversation).where(Conversation.awb == awb).order_by(desc(Conversation.updated_at)).limit(1)
-        )
-    ).scalar_one_or_none()
-    if existing:
-        return {"awb": awb, "conversation_id": existing.id, "resumed": True}
-
+    """Ops-authenticated outreach start/resume for an existing AWB."""
     settings = get_settings()
     if not settings.tms_api_key:
         raise HTTPException(status_code=400, detail="TMS_API_KEY not configured")
+
+    tenant_hash = hash_api_key(settings.tms_api_key)
+    existing = (
+        await db.execute(
+            select(Conversation)
+            .where(
+                Conversation.tenant_key_hash == tenant_hash,
+                Conversation.awb == awb,
+                Conversation.status.in_(["active", "awaiting_confirmation"]),
+            )
+            .order_by(desc(Conversation.updated_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return {
+            "awb": awb,
+            "conversation_id": existing.id,
+            "chat_token": create_chat_token(existing.id, settings),
+            "resumed": True,
+        }
 
     orchestrator = request.app.state.orchestrator
     try:
@@ -101,13 +129,20 @@ async def start_or_resume_chat_for_awb(
     return {
         "awb": awb,
         "conversation_id": conv.id,
+        "chat_token": create_chat_token(conv.id, settings),
         "resumed": False,
         "messages": [{"text": r} for r in replies],
     }
 
 
 @router.get("/{conversation_id}")
-async def get_chat_thread(conversation_id: str, db: AsyncSession = Depends(get_db)):
+async def get_chat_thread(
+    conversation_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    require_chat_or_ops_access(request, conversation_id)
+
     conv = (
         await db.execute(select(Conversation).where(Conversation.id == conversation_id))
     ).scalar_one_or_none()
@@ -138,13 +173,7 @@ async def get_chat_thread(conversation_id: str, db: AsyncSession = Depends(get_d
                 "sender": m.sender,
                 "text": m.text,
                 "language": m.language,
-                "created_at": (
-                    (m.created_at if m.created_at.tzinfo else m.created_at.replace(tzinfo=timezone.utc))
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                    if m.created_at
-                    else None
-                ),
+                "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m in msgs
         ],
@@ -158,6 +187,8 @@ async def send_customer_chat_message(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    require_chat_or_ops_access(request, conversation_id)
+
     orchestrator = request.app.state.orchestrator
     try:
         replies = await orchestrator.handle_customer_message(

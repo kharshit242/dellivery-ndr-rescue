@@ -5,21 +5,34 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from app.services.safety import normalize_indic_digits
 from app.services.tms_client import TMSClient, TMSClientError
 
 IST = ZoneInfo("Asia/Kolkata")
 
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
-_HINGLISH_MARKERS = {
-    "haan", "nahi", "nhi", "kal", "parso", "subah", "dopahar", "shaam", "sham",
-    "ghar", "bhaiya", "bhej", "bhejo", "karo", "karta", "sahi", "hai", "theek",
-    "thik", "galat", "paas", "chahiye", "wapas", "jao", "mein", "pe", "kya",
-    "pagal", "bekaar", "dimaag", "mat", "khao", "pehle", "phir", "lunga", "toh",
-    "bhejna", "band", "maine", "kiya", "kyun", "kaar", "accha", "batao", "aaj",
-    "kaun", "jeeta", "saktha", "sakta", "hoon", "hu", "abhi",
+
+# Unambiguously Hinglish words (never common English words) — AUD-39
+_STRONG_HINGLISH_MARKERS = {
+    "haan", "nahi", "nhi", "kal", "parso", "parson", "subah", "dopahar", "shaam", "sham",
+    "ghar", "bhaiya", "bhai", "bhej", "bhejo", "bhejna", "karo", "karta", "karna", "sahi",
+    "hai", "hain", "theek", "thik", "galat", "paas", "chahiye", "wapas", "jao", "mein",
+    "kya", "pagal", "bekaar", "dimaag", "khao", "pehle", "phir", "lunga", "toh", "maine",
+    "kiya", "kyun", "accha", "acha", "batao", "aaj", "kaun", "jeeta", "saktha", "sakta",
+    "sakti", "hoon", "abhi", "kripya", "aap", "aapka", "aapko", "mera", "paise", "paisa",
+    "dijiye", "karwa", "bulao",
 }
+# Ambiguous words that also occur in English ("mat", "band", "hu", "pe", "kaar") -> need >=2 markers total
+_WEAK_HINGLISH_MARKERS = {"mat", "band", "hu", "pe", "kaar"}
 _NEUTRAL_ACK_WORDS = {"ok", "okay", "k", "kk", "hmm", "hm", "ji", "thx", "ty"}
+
+# Same-day delivery slot cutoffs in IST (hours) — AUD-14
+SLOT_CUTOFF_HOURS_IST: dict[str, int] = {
+    "morning": 12,
+    "afternoon": 16,
+    "evening": 20,
+}
 
 _PINCODE_6_RE = re.compile(r"\b([1-9]\d{5})\b")
 _PINCODE_CONTEXT_RE = re.compile(r"(?:pin(?:code)?|पिनकोड|பின்கோடு)[\s:\-]*(\d{4,7})\b", re.IGNORECASE)
@@ -38,12 +51,23 @@ _LANDMARK_POST_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_START_RE = re.compile(
-    r"\b(?:Flat|House|Plot|H\.?\s*No\.?|Door|Apt|Block|Room)\s*#?\s*[A-Za-z0-9/-]+|\b[A-Z]-\d{1,4}\b",
+    r"\b(?:Flat|House|Plot|H\.?\s*No\.?|Door|Apt|Block|Room)\s*(?:No\.?\s*)?#?\s*(?=[A-Za-z0-9/-]*\d)[A-Za-z0-9/-]+|\b[A-Z]-\d{1,4}\b",
+    re.IGNORECASE,
+)
+
+# Negated date/slot phrases stripped before fallback extraction (AUD-39)
+_NEGATED_DAY_OR_SLOT_RE = re.compile(
+    r"\b(?:not|no|never|dont|don't|cannot|can't)\s+(?:in\s+the\s+|on\s+|for\s+)?"
+    r"(?:day\s+after\s+tomorrow|tomorrow|tmrw|today|morning|afternoon|evening|"
+    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham)\b"
+    r"|\b(?:day\s+after\s+tomorrow|tomorrow|tmrw|today|morning|afternoon|evening|"
+    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham)\s+(?:nahi|nhi|mat|not)\b"
+    r"|(?:कल|परसों|आज|सुबह|दोपहर|शाम)\s*(?:नहीं|मत)",
     re.IGNORECASE,
 )
 
 # Word-bounded relative date & slot extractors (prevents "Kalyan Nagar" matching "kal")
-_DAY2_RE = re.compile(r"\b(?:day\s+after\s+tomorrow|parso|parson)\b|परसों|நாளை\s+மறுநாள்", re.IGNORECASE)
+_DAY2_RE = re.compile(r"\b(?:day\s+after(?:\s+tomorrow)?|parso|parson)\b|परसों|நாளை\s+மறுநாள்", re.IGNORECASE)
 _DAY1_RE = re.compile(r"\b(?:tomorrow|tmrw|kal)\b|(?<!\w)कल(?!\w)|நாளை", re.IGNORECASE)
 _DAY0_RE = re.compile(r"\b(?:today|aaj)\b|(?<!\w)आज(?!\w)|இன்று", re.IGNORECASE)
 
@@ -53,7 +77,7 @@ _SLOT_EVENING_RE = re.compile(r"\b(?:evening|shaam|sham)\b|शाम|மால�
 
 
 def detect_language(text: str, fallback: str = "en") -> str:
-    """Detects exact script/language to mirror the customer's reply script."""
+    """Detects exact script/language to mirror the customer's reply script (AUD-39)."""
     safe_fallback = fallback if fallback in {"en", "hinglish", "hi", "ta"} else "en"
     if _TAMIL_RE.search(text):
         return "ta"
@@ -64,19 +88,35 @@ def detect_language(text: str, fallback: str = "en") -> str:
         return safe_fallback
     if words <= _NEUTRAL_ACK_WORDS:
         return safe_fallback
-    if words & _HINGLISH_MARKERS:
+    if words & _STRONG_HINGLISH_MARKERS:
+        return "hinglish"
+    if len(words & _WEAK_HINGLISH_MARKERS) >= 2:
         return "hinglish"
     return "en"
 
 
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
 def today_ist() -> date:
-    return datetime.now(IST).date()
+    return now_ist().date()
 
 
 def valid_reattempt_dates(ref_date: date | None = None) -> list[date]:
     """Returns valid non-Sunday dates from today to +3 days ahead in IST."""
     base = ref_date or today_ist()
     return [base + timedelta(days=d) for d in range(0, 4) if (base + timedelta(days=d)).weekday() != 6]
+
+
+def available_slots_for_date(target: date, current_ist: datetime | None = None) -> list[str]:
+    """Returns delivery slots still open for `target` in IST (AUD-14)."""
+    now = current_ist or now_ist()
+    if target > now.date():
+        return ["morning", "afternoon", "evening"]
+    if target < now.date():
+        return []
+    return [s for s, cutoff in SLOT_CUTOFF_HOURS_IST.items() if now.hour < cutoff]
 
 
 @dataclass
@@ -92,13 +132,17 @@ def validate_reattempt_date(
     *,
     day_offset: int | None = None,
     explicit_date: str | None = None,
+    slot: str | None = None,
     ref_date: date | None = None,
+    current_ist: datetime | None = None,
 ) -> DateValidationResult:
     """
-    Enforces Dellivery constraint: today to +3 days ahead (IST), strictly NO Sundays.
-    Prefers `day_offset` when provided, and safely parses ISO `explicit_date`.
+    Enforces Dellivery constraints:
+      - Today to +3 days ahead (IST), strictly NO Sundays
+      - Same-day slot cutoffs in IST when `slot` is provided (morning < 12:00, afternoon < 16:00, evening < 20:00)
     """
-    base = ref_date or today_ist()
+    ist_now = current_ist or now_ist()
+    base = ref_date or ist_now.date()
     target: date | None = None
 
     if day_offset is not None:
@@ -131,6 +175,17 @@ def validate_reattempt_date(
             reason="sunday_not_allowed",
         )
 
+    # Same-day slot cutoff check (AUD-14)
+    norm_slot = normalize_slot(slot)
+    if norm_slot and target == base and (ref_date is None or current_ist is not None):
+        cutoff_hour = SLOT_CUTOFF_HOURS_IST.get(norm_slot)
+        if cutoff_hour is not None and ist_now.hour >= cutoff_hour:
+            return DateValidationResult(
+                valid=False,
+                date_iso=target.isoformat(),
+                reason="slot_already_passed",
+            )
+
     return DateValidationResult(valid=True, date_iso=target.isoformat())
 
 
@@ -148,14 +203,15 @@ def normalize_slot(slot: str | None) -> str | None:
 
 
 def extract_candidate_pincode(text: str) -> str | None:
-    """Extracts a pincode candidate — including malformed 5-digit ones so we explicitly reject them."""
-    m = _PINCODE_CONTEXT_RE.search(text)
+    """Extracts a pincode candidate — including malformed 5-digit or Indic-digit ones."""
+    norm = normalize_indic_digits(text)
+    m = _PINCODE_CONTEXT_RE.search(norm)
     if m:
         return m.group(1)
-    m6 = _PINCODE_6_RE.search(text)
+    m6 = _PINCODE_6_RE.search(norm)
     if m6:
         return m6.group(1)
-    m_any = _ANY_5_TO_7_DIGIT_RE.search(text)
+    m_any = _ANY_5_TO_7_DIGIT_RE.search(norm)
     if m_any:
         return m_any.group(1)
     return None
@@ -175,7 +231,7 @@ async def verify_pincode_serviceability(
     pincode: str,
 ) -> PincodeCheckResult:
     """Deterministic format check + live GET /v1/pincodes/{pincode} check."""
-    cleaned = pincode.strip()
+    cleaned = normalize_indic_digits(pincode).strip()
     if not re.fullmatch(r"[1-9]\d{5}", cleaned):
         return PincodeCheckResult(
             pincode=cleaned, valid=False, serviceable=False, reason="invalid_6_digit_format"
@@ -206,10 +262,8 @@ def extract_address_parts(raw_text: str) -> tuple[str | None, str | None, str | 
     text = raw_text.strip()
     pincode = extract_candidate_pincode(text)
 
-    # 1. Strip trailing pincode clause
-    without_pin = _ADDR_PIN_TAIL_RE.sub("", text).strip().rstrip(",.")
+    without_pin = _ADDR_PIN_TAIL_RE.sub("", normalize_indic_digits(text)).strip().rstrip(",.")
 
-    # 2. Extract landmark (prefix markers like 'near'/'landmark' or postpositions like 'ke paas'/'के पास'/'அருகில்')
     landmark: str | None = None
     body = without_pin
     m_post = _LANDMARK_POST_RE.search(without_pin)
@@ -222,7 +276,6 @@ def extract_address_parts(raw_text: str) -> tuple[str | None, str | None, str | 
         landmark = m_pre.group(1).strip(" ,.")
         body = (without_pin[: m_pre.start()] + without_pin[m_pre.end() :]).strip(" ,.")
 
-    # 3. Extract line1 starting at house/flat/plot/unit token
     line1: str | None = None
     m_unit = _UNIT_START_RE.search(body)
     if m_unit:
@@ -238,25 +291,25 @@ def extract_address_parts(raw_text: str) -> tuple[str | None, str | None, str | 
 
 def extract_reattempt_parts(raw_text: str) -> tuple[int | None, str | None]:
     """
-    Word-bounded deterministic fallback extractor for (day_offset, slot) across
-    English, Hinglish, Hindi Devanagari, and Tamil.
+    Word-bounded, negation-aware fallback extractor for (day_offset, slot) across
+    English, Hinglish, Hindi Devanagari, and Tamil (AUD-39).
     """
-    # Check day_offset=2 BEFORE day_offset=1 ('day after tomorrow' contains 'tomorrow'
-    # and 'நாளை மறுநாள்' contains 'நாளை')
+    cleaned = _NEGATED_DAY_OR_SLOT_RE.sub(" ", raw_text or "")
+
     day_offset: int | None = None
-    if _DAY2_RE.search(raw_text):
+    if _DAY2_RE.search(cleaned):
         day_offset = 2
-    elif _DAY1_RE.search(raw_text):
+    elif _DAY1_RE.search(cleaned):
         day_offset = 1
-    elif _DAY0_RE.search(raw_text):
+    elif _DAY0_RE.search(cleaned):
         day_offset = 0
 
     slot: str | None = None
-    if _SLOT_MORNING_RE.search(raw_text):
+    if _SLOT_MORNING_RE.search(cleaned):
         slot = "morning"
-    elif _SLOT_AFTERNOON_RE.search(raw_text):
+    elif _SLOT_AFTERNOON_RE.search(cleaned):
         slot = "afternoon"
-    elif _SLOT_EVENING_RE.search(raw_text):
+    elif _SLOT_EVENING_RE.search(cleaned):
         slot = "evening"
 
     return day_offset, slot

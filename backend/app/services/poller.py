@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, select
 
@@ -10,10 +11,11 @@ from app.config import Settings
 from app.db.models import Conversation, Message, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import AsyncSessionLocal
 from app.services.orchestrator import NDROrchestrator
-from app.services.safety import redact_for_logs
-from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
+from app.services.outbox_effects import apply_tms_write_outcome
+from app.services.tms_client import DELIVERY_ACTION_TYPES, TMSClient, TMSClientError, hash_api_key
 
 logger = logging.getLogger("dellivery.poller")
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -22,65 +24,112 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
+def _in_quiet_hours_ist(settings: Settings) -> bool:
+    hour = datetime.now(IST).hour
+    start_h = settings.outreach_quiet_start_hour_ist
+    end_h = settings.outreach_quiet_end_hour_ist
+    if start_h > end_h:
+        return hour >= start_h or hour < end_h
+    return start_h <= hour < end_h
+
+
 async def sync_open_ndrs(
     tms_client: TMSClient,
     orchestrator: NDROrchestrator,
     *,
     api_key: str,
-    max_pages: int = 2,
+    start_page: int = 1,
+    max_pages: int | None = 4,
     auto_start_conversations: bool = False,
-) -> dict[str, int]:
-    """Polls paginated GET /v1/ndr (50/page) and upserts open NDR shipments."""
+    session_factory=AsyncSessionLocal,
+) -> dict[str, int | None]:
+    """
+    Polls paginated GET /v1/ndr (50/page) starting at `start_page`, upserting each NDR
+    inside its own savepoint so one malformed record never aborts the page (AUD-04, AUD-05).
+    """
     ingested = 0
+    skipped = 0
     started = 0
     if not api_key:
-        return {"ingested": 0, "started": 0}
+        return {"ingested": 0, "skipped": 0, "started": 0, "next_page": 1}
 
-    async with AsyncSessionLocal() as db:
-        async for ndr in tms_client.iter_ndrs(api_key, status="open", per_page=50, max_pages=max_pages):
-            shipment = await orchestrator.upsert_shipment_from_ndr(db, api_key, ndr)
-            ingested += 1
-            if auto_start_conversations:
-                existing_conv = (
-                    await db.execute(
-                        select(Conversation.id).where(Conversation.shipment_id == shipment.id).limit(1)
-                    )
-                ).scalar_one_or_none()
-                if existing_conv is None and shipment.resolution_status != "opted_out":
-                    brand_cfg = await orchestrator._get_brand_config(db, shipment.brand)
-                    opening_text, lang = orchestrator.build_opening_message(shipment, brand_cfg)
-                    extra_pii = [
-                        shipment.customer_phone,
-                        shipment.customer_name,
-                        shipment.address_line1,
-                    ]
-                    conv = Conversation(
-                        shipment_id=shipment.id,
-                        awb=shipment.awb,
-                        tenant_key_hash=shipment.tenant_key_hash,
-                        tms_api_key=api_key,
-                        status="active",
-                        mode="ai",
-                        detected_language=lang,
-                    )
-                    db.add(conv)
-                    await db.flush()
-                    db.add(
-                        Message(
-                            conversation_id=conv.id,
-                            sender="agent",
-                            text=opening_text,
-                            redacted_text=redact_for_logs(opening_text, extra_pii),
-                            language=lang,
-                        )
-                    )
-                    started += 1
-        await db.commit()
-    return {"ingested": ingested, "started": started}
+    seen_ids: set[str] = set()
+    page = max(1, start_page)
+    pages_fetched = 0
+    next_page_cursor: int | None = 1
+    awbs_to_start: list[str] = []
+
+    async with session_factory() as db:
+        while True:
+            if max_pages is not None and pages_fetched >= max_pages:
+                next_page_cursor = page
+                break
+            items, next_page = await tms_client.list_ndrs_page(
+                api_key, status="open", page=page, per_page=50
+            )
+            pages_fetched += 1
+            if not items:
+                next_page_cursor = 1
+                break
+
+            for ndr in items:
+                ndr_key = str(ndr.get("ndr_id") or ndr.get("awb"))
+                if ndr_key in seen_ids:
+                    continue
+                seen_ids.add(ndr_key)
+
+                try:
+                    async with db.begin_nested():
+                        shipment = await orchestrator.upsert_shipment_from_ndr(db, api_key, ndr)
+                    ingested += 1
+                    if auto_start_conversations and shipment.resolution_status != "opted_out":
+                        existing_active = (
+                            await db.execute(
+                                select(Conversation.id)
+                                .where(
+                                    Conversation.shipment_id == shipment.id,
+                                    Conversation.status.in_(["active", "awaiting_confirmation"]),
+                                )
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        if existing_active is None:
+                            awbs_to_start.append(shipment.awb)
+                except (ValueError, TypeError, KeyError) as exc:
+                    skipped += 1
+                    logger.warning("Skipping malformed NDR %s during sync: %s", ndr_key, exc)
+
+            await db.commit()
+
+            if next_page is None:
+                next_page_cursor = 1
+                break
+            page = next_page
+
+    # Reuse orchestrator.start_conversation so lock, brand policy, and opt-out rules stay single-sourced (AUD-43)
+    if auto_start_conversations and awbs_to_start:
+        for awb in awbs_to_start:
+            try:
+                async with session_factory() as db:
+                    _, replies = await orchestrator.start_conversation(db, awb=awb, tms_api_key=api_key)
+                    if replies:
+                        started += 1
+            except Exception as exc:
+                logger.warning("Auto-outreach failed for awb=%s: %s", awb, exc)
+
+    return {
+        "ingested": ingested,
+        "skipped": skipped,
+        "started": started,
+        "next_page": next_page_cursor,
+    }
 
 
 async def process_no_reply_reminders(
-    orchestrator: NDROrchestrator, *, delay_minutes: int = 15
+    orchestrator: NDROrchestrator,
+    *,
+    delay_minutes: int = 15,
+    session_factory=AsyncSessionLocal,
 ) -> dict[str, int]:
     """Sends max 1 reminder on silent conversations; escalates to ops after second silence."""
     now = datetime.now(timezone.utc)
@@ -88,7 +137,7 @@ async def process_no_reply_reminders(
     reminded = 0
     escalated = 0
 
-    async with AsyncSessionLocal() as db:
+    async with session_factory() as db:
         convs = (
             await db.execute(
                 select(Conversation).where(
@@ -135,12 +184,13 @@ async def retry_failed_outbox_writes(
     session_factory=AsyncSessionLocal,
 ) -> dict[str, int]:
     """
-    Sweeps failed `tms_outbox` rows and retries them with their exact persisted Idempotency-Key.
-    Ensures transient TMS outages (including during STOP opt-out) self-heal automatically.
+    Sweeps transient `failed` `tms_outbox` rows (skipping `superseded` and permanent `rejected` rows),
+    reuses their exact persisted Idempotency-Key, and syncs Shipment + Conversation on success (AUD-02, 07, 37).
     """
     retried = 0
     succeeded = 0
     failed = 0
+    superseded = 0
     default_hash = hash_api_key(default_api_key) if default_api_key else None
 
     async with session_factory() as db:
@@ -157,19 +207,41 @@ async def retry_failed_outbox_writes(
         ).scalars().all()
 
         for rec in rows:
-            api_key = (
+            # Defense-in-depth (AUD-02): never replay a failed delivery write if a newer delivery write exists
+            if rec.action_type in DELIVERY_ACTION_TYPES:
+                newer = (
+                    await db.execute(
+                        select(TmsOutbox)
+                        .where(
+                            TmsOutbox.tenant_key_hash == rec.tenant_key_hash,
+                            TmsOutbox.awb == rec.awb,
+                            TmsOutbox.action_type.in_(DELIVERY_ACTION_TYPES),
+                            TmsOutbox.id != rec.id,
+                            TmsOutbox.created_at >= rec.created_at,
+                            TmsOutbox.status.in_(["succeeded", "pending"]),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if newer is not None:
+                    rec.status = "superseded"
+                    superseded += 1
+                    await db.commit()
+                    continue
+
+            conv = (
                 await db.execute(
-                    select(Conversation.tms_api_key)
+                    select(Conversation)
                     .where(
                         Conversation.tenant_key_hash == rec.tenant_key_hash,
                         Conversation.awb == rec.awb,
-                        Conversation.tms_api_key != "",
                     )
                     .order_by(desc(Conversation.updated_at))
                     .limit(1)
                 )
             ).scalar_one_or_none()
 
+            api_key = conv.tms_api_key if (conv and conv.tms_api_key) else None
             if not api_key and default_hash and rec.tenant_key_hash == default_hash:
                 api_key = default_api_key
 
@@ -189,6 +261,12 @@ async def retry_failed_outbox_writes(
                     )
                 ).scalar_one_or_none()
                 if shipment is not None:
+                    apply_tms_write_outcome(
+                        shipment=shipment,
+                        conv=conv,
+                        action_type=rec.action_type,
+                        payload=rec.request_payload if isinstance(rec.request_payload, dict) else {},
+                    )
                     db.add(
                         TimelineEvent(
                             shipment_id=shipment.id,
@@ -208,14 +286,92 @@ async def retry_failed_outbox_writes(
             except TMSClientError as exc:
                 failed += 1
                 logger.warning(
-                    "Outbox auto-retry failed (awb=%s action=%s key=%s): %s",
+                    "Outbox auto-retry failed (awb=%s action=%s key=%s status=%s): %s",
                     rec.awb,
                     rec.action_type,
                     rec.idempotency_key,
+                    rec.status,
                     exc,
                 )
 
-    return {"retried": retried, "succeeded": succeeded, "failed": failed}
+    return {
+        "retried": retried,
+        "succeeded": succeeded,
+        "failed": failed,
+        "superseded": superseded,
+    }
+
+
+async def run_poll_cycle(
+    settings: Settings,
+    tms_client: TMSClient,
+    orchestrator: NDROrchestrator,
+    *,
+    start_page: int = 1,
+    max_pages: int = 2,
+    session_factory=AsyncSessionLocal,
+) -> dict[str, object]:
+    """
+    Executes ingestion, reminder sweep, and outbox retry in isolated try/except stages
+    so an error in one stage never blocks the others (AUD-04, AUD-05).
+    """
+    next_page = start_page
+    sync_res: dict[str, int | None] | None = None
+    rem_res: dict[str, int] | None = None
+    outbox_res: dict[str, int] | None = None
+
+    if settings.tms_api_key:
+        try:
+            should_auto_start = settings.auto_start_outreach and not _in_quiet_hours_ist(settings)
+            sync_res = await sync_open_ndrs(
+                tms_client,
+                orchestrator,
+                api_key=settings.tms_api_key,
+                start_page=start_page,
+                max_pages=max_pages,
+                auto_start_conversations=should_auto_start,
+                session_factory=session_factory,
+            )
+            next_page = int(sync_res.get("next_page") or 1)
+            logger.info(
+                "NDR poll cycle synced %d records (skipped=%d, next_page=%d)",
+                sync_res["ingested"],
+                sync_res["skipped"],
+                next_page,
+            )
+        except TMSClientError as exc:
+            logger.warning("Transient TMS error during NDR sync stage: %s", exc)
+        except Exception as exc:
+            logger.exception("Unexpected error during NDR sync stage: %s", exc)
+
+    try:
+        rem_res = await process_no_reply_reminders(
+            orchestrator,
+            delay_minutes=settings.reminder_delay_minutes,
+            session_factory=session_factory,
+        )
+        if rem_res["reminded"] or rem_res["escalated"]:
+            logger.info("Reminder sweep: %s", rem_res)
+    except Exception as exc:
+        logger.exception("Unexpected error during reminder sweep stage: %s", exc)
+
+    try:
+        outbox_res = await retry_failed_outbox_writes(
+            tms_client,
+            default_api_key=settings.tms_api_key or "",
+            session_factory=session_factory,
+        )
+        if outbox_res["retried"] or outbox_res["superseded"]:
+            logger.info("Outbox retry sweep: %s", outbox_res)
+    except Exception as exc:
+        logger.exception("Unexpected error during outbox retry stage: %s", exc)
+
+    return {
+        "sync": sync_res,
+        "reminders": rem_res,
+        "outbox": outbox_res,
+        "next_page": next_page,
+    }
 
 
 async def background_poll_loop(
@@ -224,37 +380,23 @@ async def background_poll_loop(
     orchestrator: NDROrchestrator,
     stop_event: asyncio.Event,
 ) -> None:
-    """Runs continuously on Cloud Run (--min-instances=1) without crashing on transient TMS 500s."""
+    """Runs continuously on Cloud Run (--min-instances=1) with rotating pagination and stage isolation."""
     logger.info(
-        "Background NDR poller started (interval=%ds, reminder_delay=%dm)",
+        "Background NDR poller started (interval=%ds, reminder_delay=%dm, auto_outreach=%s)",
         settings.tms_poll_interval_seconds,
         settings.reminder_delay_minutes,
+        settings.auto_start_outreach,
     )
+    cursor_page = 1
     while not stop_event.is_set():
-        try:
-            if settings.tms_api_key:
-                res = await sync_open_ndrs(
-                    tms_client,
-                    orchestrator,
-                    api_key=settings.tms_api_key,
-                    max_pages=1,  # 50 NDRs/poll keeps TMS RPM headroom wide open
-                    auto_start_conversations=False,
-                )
-                logger.info("NDR poll cycle synced %d records", res["ingested"])
-            rem = await process_no_reply_reminders(
-                orchestrator, delay_minutes=settings.reminder_delay_minutes
-            )
-            if rem["reminded"] or rem["escalated"]:
-                logger.info("Reminder sweep: %s", rem)
-            outbox_res = await retry_failed_outbox_writes(
-                tms_client, default_api_key=settings.tms_api_key or ""
-            )
-            if outbox_res["retried"]:
-                logger.info("Outbox retry sweep: %s", outbox_res)
-        except TMSClientError as exc:
-            logger.warning("Transient TMS error during poll cycle: %s", exc)
-        except Exception as exc:
-            logger.exception("Unexpected error in background poller: %s", exc)
+        cycle = await run_poll_cycle(
+            settings,
+            tms_client,
+            orchestrator,
+            start_page=cursor_page,
+            max_pages=2,
+        )
+        cursor_page = int(cycle.get("next_page") or 1)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=settings.tms_poll_interval_seconds)

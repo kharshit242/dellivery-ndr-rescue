@@ -111,7 +111,8 @@ class LLMClient:
             AsyncOpenAI(
                 api_key=settings.nvidia_nim_api_key,
                 base_url=settings.nvidia_nim_base_url,
-                timeout=30.0,
+                timeout=12.0,
+                max_retries=0,
             )
             if settings.nvidia_nim_api_key
             else None
@@ -128,15 +129,18 @@ class LLMClient:
     ) -> tuple[AgentDecision, str, int, int]:
         assert self._gemini is not None
         model = self.settings.gemini_model
-        resp = await self._gemini.aio.models.generate_content(
-            model=model,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_mime_type="application/json",
-                response_schema=AgentDecision,
-                temperature=0.0,
+        resp = await asyncio.wait_for(
+            self._gemini.aio.models.generate_content(
+                model=model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_mime_type="application/json",
+                    response_schema=AgentDecision,
+                    temperature=0.0,
+                ),
             ),
+            timeout=12.0,
         )
         decision = AgentDecision.model_validate_json(_extract_json_payload(resp.text or "{}"))
         usage = getattr(resp, "usage_metadata", None)
@@ -170,7 +174,10 @@ class LLMClient:
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
         except Exception as schema_exc:
-            logger.warning("NIM json_schema failed (%s); retrying with json_object", type(schema_exc).__name__)
+            status_code = getattr(schema_exc, "status_code", None)
+            if status_code not in (400, 422):
+                raise
+            logger.warning("NIM json_schema rejected (%s); retrying once with json_object", type(schema_exc).__name__)
             completion = await self._nim.chat.completions.create(
                 model=model,
                 messages=messages,
@@ -205,40 +212,36 @@ class LLMClient:
         output_tokens = 0
         errors: list[str] = []
 
+        deadline = start + 18.0
         for provider in order:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                errors.append(f"{provider}: skipped (overall 18s deadline exceeded)")
+                break
+
             if provider == "gemini" and self._gemini is not None:
-                for attempt in range(2):
-                    try:
-                        decision, used_model, input_tokens, output_tokens = await self._call_gemini(
-                            system_prompt, user_prompt
-                        )
-                        used_provider = "gemini"
-                        break
-                    except Exception as exc:
-                        if attempt == 0:
-                            await asyncio.sleep(0.6)
-                            continue
-                        errors.append(f"gemini: {type(exc).__name__}: {exc}")
-                        logger.warning("Gemini failed (%s); trying fallback provider", type(exc).__name__)
-                if decision is not None:
+                try:
+                    decision, used_model, input_tokens, output_tokens = await asyncio.wait_for(
+                        self._call_gemini(system_prompt, user_prompt),
+                        timeout=min(12.0, remaining),
+                    )
+                    used_provider = "gemini"
                     break
+                except Exception as exc:
+                    errors.append(f"gemini: {type(exc).__name__}: {exc}")
+                    logger.warning("Gemini failed (%s); trying fallback provider", type(exc).__name__)
 
             elif provider == "nvidia_nim" and self._nim is not None:
-                for attempt in range(2):
-                    try:
-                        decision, used_model, input_tokens, output_tokens = await self._call_nvidia_nim(
-                            system_prompt, user_prompt
-                        )
-                        used_provider = "nvidia_nim"
-                        break
-                    except Exception as exc:
-                        if attempt == 0:
-                            await asyncio.sleep(0.8)
-                            continue
-                        errors.append(f"nvidia_nim: {type(exc).__name__}: {exc}")
-                        logger.warning("NVIDIA NIM failed (%s); trying fallback provider", type(exc).__name__)
-                if decision is not None:
+                try:
+                    decision, used_model, input_tokens, output_tokens = await asyncio.wait_for(
+                        self._call_nvidia_nim(system_prompt, user_prompt),
+                        timeout=min(12.0, remaining),
+                    )
+                    used_provider = "nvidia_nim"
                     break
+                except Exception as exc:
+                    errors.append(f"nvidia_nim: {type(exc).__name__}: {exc}")
+                    logger.warning("NVIDIA NIM failed (%s); trying fallback provider", type(exc).__name__)
 
         if decision is None:
             raise RuntimeError(f"All LLM providers failed: {' | '.join(errors)}")

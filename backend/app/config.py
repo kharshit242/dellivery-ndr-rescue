@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), env_file_encoding="utf-8", extra="ignore")
 
+    environment: str = "development"  # development | production
     database_url: str = "sqlite+aiosqlite:///./dev.db"
 
     # Provider routing ("gemini" or "nvidia_nim")
@@ -33,9 +34,23 @@ class Settings(BaseSettings):
     tms_poll_interval_seconds: int = 60
     cors_allowed_origins: str = "https://dellivery-ndr-rescue-xi.vercel.app,http://localhost:3000,http://127.0.0.1:3000"
 
+    # Ops Auth & At-Rest Encryption (AUD-01, AUD-13)
+    app_secret_key: str = "dev-insecure-change-me-in-production"
+    ops_admin_email: str = "fatima@dellivery.in"
+    ops_admin_password: str = "DelliveryOps@2026"
+    ops_admin_name: str = "Fatima (NDR Desk)"
+    ops_token_ttl_hours: int = 12
+
+    # Rate Limiting & Request Caps (AUD-20)
+    rate_limit_requests_per_min: int = 120
+    max_request_body_bytes: int = 65536  # 64 KB max JSON payload
+
     # Flags
     enable_eval_hooks: bool = True
     enable_background_poller: bool = True
+    auto_start_outreach: bool = False
+    outreach_quiet_start_hour_ist: int = 21
+    outreach_quiet_end_hour_ist: int = 9
     reminder_delay_minutes: int = 15
 
 

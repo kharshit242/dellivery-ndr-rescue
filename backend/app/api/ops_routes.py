@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hmac
+import json
+import re
 import statistics
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,12 +26,41 @@ from app.db.models import (
 from app.db.session import get_db
 from app.services.poller import sync_open_ndrs
 from app.services.safety import mask_phone_display, redact_for_logs
-from app.services.tms_client import TMSClientError
+from app.services.security import (
+    OpsUser,
+    authenticate_ops_user,
+    create_chat_token,
+    create_ops_token,
+    require_ops_auth,
+)
+from app.services.tms_client import TMSClientError, hash_api_key
 from app.services.validators import validate_reattempt_date, verify_pincode_serviceability
 
 router = APIRouter(prefix="/api", tags=["ops"])
 
 ESTIMATED_WHATSAPP_UTILITY_INR = 0.12
+
+ALLOWED_BRAND_ACTIONS = Literal["reattempt", "address_update", "prepaid", "rto"]
+ALLOWED_LANGUAGES = Literal["en", "hinglish", "hi", "ta"]
+ALLOWED_TONES = {
+    "calm_professional",
+    "friendly_warm",
+    "energetic_concise",
+    "upbeat_polite",
+    "warm_caring",
+    "casual_friendly",
+    "crisp_helpful",
+    "direct_polite",
+    "modern_concise",
+    "playful_polite",
+    "warm_professional",
+    "warm_friendly",
+    "friendly_casual",
+    "concise_direct",
+    "formal_premium",
+    "helpful_empathetic",
+}
+_CONTACT_RE = re.compile(r"^(?:[^@\s]+@[^@\s]+\.[^@\s]+|[+\d][\d\s\-()]{6,20})$")
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -42,16 +74,60 @@ def _iso_utc(dt: datetime | None) -> str | None:
     return u.isoformat().replace("+00:00", "Z") if u else None
 
 
+def _ops_tenant_hash() -> str | None:
+    key = (get_settings().tms_api_key or "").strip()
+    return hash_api_key(key) if key else None
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
+async def _find_ops_shipment(
+    db: AsyncSession, awb: str, tenant_hash: str | None
+) -> Shipment | None:
+    stmt = select(Shipment).where(Shipment.awb == awb)
+    if tenant_hash:
+        stmt = stmt.where(Shipment.tenant_key_hash == tenant_hash)
+    stmt = stmt.order_by(desc(Shipment.updated_at)).limit(1)
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def _find_ops_conversation(
+    db: AsyncSession, conversation_id: str, tenant_hash: str | None
+) -> Conversation | None:
+    stmt = select(Conversation).where(Conversation.id == conversation_id)
+    if tenant_hash:
+        stmt = stmt.where(Conversation.tenant_key_hash == tenant_hash)
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
 # --- Request Schemas ---
+
+class OpsLoginReq(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+    password: str = Field(min_length=1, max_length=200)
+
 
 class TakeoverReq(BaseModel):
     mode: Literal["ai", "human"]
-    agent_name: str = "Fatima (NDR Desk)"
 
 
 class HumanReplyReq(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
-    agent_name: str = "Fatima (NDR Desk)"
+
+    @field_validator("text")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("Reply text cannot be empty")
+        return s
 
 
 class ManualActionReq(BaseModel):
@@ -63,14 +139,53 @@ class ManualActionReq(BaseModel):
     city: str | None = None
     pincode: str | None = None
     reason: str | None = None
-    agent_name: str = "Fatima (NDR Desk)"
 
 
 class BrandConfigUpdateReq(BaseModel):
     tone: str | None = None
-    allowed_actions: list[str] | None = None
-    supported_languages: list[str] | None = None
+    allowed_actions: list[ALLOWED_BRAND_ACTIONS] | None = None
+    supported_languages: list[ALLOWED_LANGUAGES] | None = None
     support_contact: str | None = None
+
+    @field_validator("tone")
+    @classmethod
+    def _validate_tone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if cleaned not in ALLOWED_TONES:
+            raise ValueError(f"Unsupported tone '{v}'. Allowed: {sorted(ALLOWED_TONES)}")
+        return cleaned
+
+    @field_validator("allowed_actions")
+    @classmethod
+    def _validate_actions(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        deduped = list(dict.fromkeys(v))
+        if not deduped:
+            raise ValueError("At least one allowed action must remain enabled")
+        return deduped
+
+    @field_validator("supported_languages")
+    @classmethod
+    def _validate_languages(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        deduped = list(dict.fromkeys(v))
+        if not deduped:
+            raise ValueError("At least one supported language must remain enabled")
+        return deduped
+
+    @field_validator("support_contact")
+    @classmethod
+    def _validate_contact(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned or not _CONTACT_RE.match(cleaned):
+            raise ValueError("support_contact must be a valid email address or phone number")
+        return cleaned
 
 
 class SyncNowReq(BaseModel):
@@ -78,18 +193,55 @@ class SyncNowReq(BaseModel):
     auto_start_conversations: bool = False
 
 
+class UndoOptOutReq(BaseModel):
+    reason: str = Field(min_length=3, max_length=300)
+
+
+# --- 0. Ops Authentication (AUD-01) ---
+
+@router.post("/ops/auth/login")
+async def ops_login(body: OpsLoginReq):
+    user = authenticate_ops_user(body.email, body.password, get_settings())
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    token, expires_in = create_ops_token(user, get_settings())
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": expires_in,
+        "user": {"email": user.email, "name": user.name, "role": user.role},
+    }
+
+
+@router.get("/ops/auth/me")
+async def ops_me(user: OpsUser = Depends(require_ops_auth)):
+    return {"email": user.email, "name": user.name, "role": user.role}
+
+
 # --- 1. Live KPIs & Unit Economics ---
 
 @router.get("/ops/metrics")
-async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
-    total_shipments = (await db.execute(select(func.count(Shipment.id)))).scalar() or 0
+async def get_ops_metrics(
+    user: OpsUser = Depends(require_ops_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant_hash = _ops_tenant_hash()
+
+    ship_filter = [Shipment.tenant_key_hash == tenant_hash] if tenant_hash else []
+    conv_filter = [Conversation.tenant_key_hash == tenant_hash] if tenant_hash else []
+
+    total_shipments = (
+        await db.execute(select(func.count(Shipment.id)).where(*ship_filter))
+    ).scalar() or 0
     contacted = (
-        await db.execute(select(func.count(func.distinct(Conversation.shipment_id))))
+        await db.execute(select(func.count(func.distinct(Conversation.shipment_id))).where(*conv_filter))
     ).scalar() or 0
     uncontacted = max(0, total_shipments - contacted)
+
     in_progress = (
         await db.execute(
             select(func.count(func.distinct(Conversation.shipment_id))).where(
+                *conv_filter,
                 Conversation.status.in_(["active", "awaiting_confirmation"]),
                 Conversation.opted_out.is_(False),
             )
@@ -98,9 +250,9 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
 
     status_rows = (
         await db.execute(
-            select(Shipment.resolution_status, func.count(Shipment.id)).group_by(
-                Shipment.resolution_status
-            )
+            select(Shipment.resolution_status, func.count(Shipment.id))
+            .where(*ship_filter)
+            .group_by(Shipment.resolution_status)
         )
     ).all()
     by_status = {status: count for status, count in status_rows}
@@ -111,11 +263,16 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     opted_out = by_status.get("opted_out", 0)
     resolved = rescued + rto + opted_out
     rescued_pct = round((rescued / resolved * 100.0), 1) if resolved > 0 else 0.0
+    outcome_incl_escalated = resolved + escalated
+    rescue_rate_incl_escalated_pct = (
+        round((rescued / outcome_incl_escalated * 100.0), 1) if outcome_incl_escalated > 0 else 0.0
+    )
 
     resolved_convs = (
         await db.execute(
             select(Conversation.created_at, Conversation.resolved_at).where(
-                Conversation.resolved_at.is_not(None)
+                *conv_filter,
+                Conversation.resolved_at.is_not(None),
             )
         )
     ).all()
@@ -127,14 +284,22 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     median_resolve_secs = round(statistics.median(durations_secs), 1) if durations_secs else 0.0
     median_resolve_mins = round(median_resolve_secs / 60.0, 2)
 
-    total_llm_inr = (
-        await db.execute(select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0)))
-    ).scalar() or 0.0
-    total_tokens = (
-        await db.execute(
-            select(func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0))
+    if tenant_hash:
+        tenant_conv_ids = select(Conversation.id).where(Conversation.tenant_key_hash == tenant_hash)
+        llm_cost_stmt = select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0)).where(
+            LlmUsageLog.conversation_id.in_(tenant_conv_ids)
         )
-    ).scalar() or 0
+        llm_tokens_stmt = select(
+            func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0)
+        ).where(LlmUsageLog.conversation_id.in_(tenant_conv_ids))
+    else:
+        llm_cost_stmt = select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0))
+        llm_tokens_stmt = select(
+            func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0)
+        )
+
+    total_llm_inr = (await db.execute(llm_cost_stmt)).scalar() or 0.0
+    total_tokens = (await db.execute(llm_tokens_stmt)).scalar() or 0
 
     whatsapp_est_inr = contacted * ESTIMATED_WHATSAPP_UTILITY_INR
     total_cost_inr = float(total_llm_inr) + whatsapp_est_inr
@@ -143,7 +308,9 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
 
     reason_rows = (
         await db.execute(
-            select(Shipment.reason_code, func.count(Shipment.id)).group_by(Shipment.reason_code)
+            select(Shipment.reason_code, func.count(Shipment.id))
+            .where(*ship_filter)
+            .group_by(Shipment.reason_code)
         )
     ).all()
 
@@ -155,10 +322,12 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
         "pending_conversations": in_progress,
         "resolved": resolved,
         "rescued": rescued,
+        "rescued_booked": rescued,
         "rto": rto,
         "escalated": escalated,
         "opted_out": opted_out,
         "rescued_pct": rescued_pct,
+        "rescue_rate_incl_escalated_pct": rescue_rate_incl_escalated_pct,
         "median_time_to_resolve_secs": median_resolve_secs,
         "median_time_to_resolve_mins": median_resolve_mins,
         "estimated_rto_savings_inr": rescued * 175,
@@ -172,7 +341,23 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
     }
 
 
-# --- 2. Live Filterable Shipment Queue ---
+@router.get("/ops/eval-report")
+async def get_eval_report(user: OpsUser = Depends(require_ops_auth)):
+    """Loads the latest offline 300-conversation evaluation report dynamically from disk (AUD-45)."""
+    candidates = [
+        Path(__file__).resolve().parents[3] / "eval" / "eval_report.json",
+        Path("/app/eval/eval_report.json"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                break
+    return {"available": False}
+
+
+# --- 2. Live Filterable Shipment Queue (Pure SQL Paging — AUD-19, AUD-26, AUD-38) ---
 
 @router.get("/ops/shipments")
 async def list_ops_shipments(
@@ -184,9 +369,48 @@ async def list_ops_shipments(
     q: str | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(Shipment).order_by(desc(Shipment.updated_at))
+    tenant_hash = _ops_tenant_hash()
+
+    conv_ranked = (
+        select(
+            Conversation.id.label("conv_id"),
+            Conversation.shipment_id.label("shipment_id"),
+            Conversation.status.label("conv_status"),
+            Conversation.mode.label("conv_mode"),
+            Conversation.detected_language.label("detected_language"),
+            Conversation.reminder_sent_at.label("reminder_sent_at"),
+            Conversation.opted_out.label("opted_out"),
+            func.row_number()
+            .over(
+                partition_by=Conversation.shipment_id,
+                order_by=(desc(Conversation.updated_at), desc(Conversation.created_at)),
+            )
+            .label("rn"),
+        )
+        .subquery()
+    )
+    lc = select(conv_ranked).where(conv_ranked.c.rn == 1).subquery("lc")
+
+    effective_lang = func.coalesce(lc.c.detected_language, Shipment.preferred_language, "en")
+
+    stmt = (
+        select(
+            Shipment,
+            lc.c.conv_id,
+            lc.c.conv_status,
+            lc.c.conv_mode,
+            lc.c.detected_language,
+            lc.c.reminder_sent_at,
+            lc.c.opted_out,
+        )
+        .outerjoin(lc, Shipment.id == lc.c.shipment_id)
+    )
+
+    if tenant_hash:
+        stmt = stmt.where(Shipment.tenant_key_hash == tenant_hash)
 
     if status and status != "all":
         if status == "resolved":
@@ -197,59 +421,45 @@ async def list_ops_shipments(
         stmt = stmt.where(Shipment.reason_code == reason_code)
     if brand and brand != "all":
         stmt = stmt.where(Shipment.brand == brand)
-    if q:
-        pattern = f"%{q.strip()}%"
+    if contact_state == "contacted":
+        stmt = stmt.where(lc.c.conv_id.is_not(None))
+    elif contact_state == "uncontacted":
+        stmt = stmt.where(lc.c.conv_id.is_(None))
+    if language and language != "all":
+        stmt = stmt.where(effective_lang == language)
+    if q and q.strip():
+        escaped = _escape_like(q.strip())
+        pattern = f"%{escaped}%"
         stmt = stmt.where(
             or_(
-                Shipment.awb.ilike(pattern),
-                Shipment.brand.ilike(pattern),
-                Shipment.address_city.ilike(pattern),
-                Shipment.ndr_id.ilike(pattern),
-                Shipment.customer_name.ilike(pattern),
+                Shipment.awb.ilike(pattern, escape="\\"),
+                Shipment.brand.ilike(pattern, escape="\\"),
+                Shipment.address_city.ilike(pattern, escape="\\"),
+                Shipment.ndr_id.ilike(pattern, escape="\\"),
+                Shipment.customer_name.ilike(pattern, escape="\\"),
             )
         )
 
-    all_shipments = (await db.execute(stmt)).scalars().all()
-    shipment_ids = [s.id for s in all_shipments]
+    count_stmt = select(func.count()).select_from(stmt.subquery())
+    total_matching = (await db.execute(count_stmt)).scalar() or 0
 
-    latest_conv_by_shipment: dict[str, Conversation] = {}
-    if shipment_ids:
-        conv_ranked = (
-            select(
-                Conversation.id.label("conv_id"),
-                func.row_number()
-                .over(
-                    partition_by=Conversation.shipment_id,
-                    order_by=(desc(Conversation.updated_at), desc(Conversation.created_at)),
-                )
-                .label("rn"),
-            )
-            .where(Conversation.shipment_id.in_(shipment_ids))
-            .subquery()
+    page_rows = (
+        await db.execute(
+            stmt.order_by(desc(Shipment.updated_at), desc(Shipment.id)).offset(offset).limit(limit)
         )
-        convs = (
-            await db.execute(
-                select(Conversation)
-                .join(conv_ranked, Conversation.id == conv_ranked.c.conv_id)
-                .where(conv_ranked.c.rn == 1)
-            )
-        ).scalars().all()
-        latest_conv_by_shipment = {c.shipment_id: c for c in convs}
+    ).all()
 
-    conv_ids = [c.id for c in latest_conv_by_shipment.values()]
+    page_conv_ids = [row.conv_id for row in page_rows if row.conv_id is not None]
     latest_msg_by_conv: dict[str, Message] = {}
-    if conv_ids:
+    if page_conv_ids:
         msg_ranked = (
             select(
                 Message.id.label("msg_id"),
                 func.row_number()
-                .over(
-                    partition_by=Message.conversation_id,
-                    order_by=desc(Message.created_at),
-                )
+                .over(partition_by=Message.conversation_id, order_by=desc(Message.created_at))
                 .label("rn"),
             )
-            .where(Message.conversation_id.in_(conv_ids))
+            .where(Message.conversation_id.in_(page_conv_ids))
             .subquery()
         )
         msgs = (
@@ -261,27 +471,23 @@ async def list_ops_shipments(
         ).scalars().all()
         latest_msg_by_conv = {m.conversation_id: m for m in msgs}
 
-    filtered = []
-    for s in all_shipments:
-        conv = latest_conv_by_shipment.get(s.id)
-
-        is_contacted = conv is not None
-        if contact_state == "contacted" and not is_contacted:
-            continue
-        if contact_state == "uncontacted" and is_contacted:
-            continue
-
-        detected_lang = conv.detected_language if conv else (s.preferred_language or "en")
-        if language and language != "all" and detected_lang != language:
-            continue
-
-        last_msg = latest_msg_by_conv.get(conv.id) if conv else None
+    items = []
+    for row in page_rows:
+        s: Shipment = row[0]
+        conv_id = row.conv_id
+        conv_status = row.conv_status
+        conv_mode = row.conv_mode or "ai"
+        detected_lang = row.detected_language or s.preferred_language or "en"
+        reminder_sent_at = row.reminder_sent_at
+        opted_out = bool(row.opted_out) if row.opted_out is not None else False
+        is_contacted = conv_id is not None
+        last_msg = latest_msg_by_conv.get(conv_id) if conv_id else None
 
         escalation_reason = None
         if s.resolution_status == "escalated":
-            if conv and conv.status == "closed_abuse":
+            if conv_status == "closed_abuse":
                 escalation_reason = "Customer Frustrated"
-            elif conv and conv.reminder_sent_at is not None:
+            elif reminder_sent_at is not None:
                 escalation_reason = "No Reply (1/1)"
             else:
                 escalation_reason = "Ops Review"
@@ -289,9 +495,9 @@ async def list_ops_shipments(
         waiting_for_reply = bool(
             last_msg
             and last_msg.sender == "customer"
-            and conv
-            and not conv.opted_out
-            and conv.status not in {"resolved", "opted_out", "closed_abuse"}
+            and conv_id
+            and not opted_out
+            and conv_status not in {"resolved", "opted_out", "closed_abuse"}
         )
 
         item_name = (
@@ -300,7 +506,7 @@ async def list_ops_shipments(
             else "Order item"
         )
 
-        filtered.append(
+        items.append(
             {
                 "id": s.id,
                 "awb": s.awb,
@@ -320,11 +526,11 @@ async def list_ops_shipments(
                 "final_action": s.final_action,
                 "language": detected_lang,
                 "is_contacted": is_contacted,
-                "conversation_id": conv.id if conv else None,
-                "conversation_status": conv.status if conv else None,
-                "conversation_mode": conv.mode if conv else "ai",
-                "reminder_sent": bool(conv and conv.reminder_sent_at is not None),
-                "opted_out": conv.opted_out if conv else False,
+                "conversation_id": conv_id,
+                "conversation_status": conv_status,
+                "conversation_mode": conv_mode,
+                "reminder_sent": reminder_sent_at is not None,
+                "opted_out": opted_out,
                 "waiting_for_reply": waiting_for_reply,
                 "escalation_reason": escalation_reason,
                 "last_message_sender": last_msg.sender if last_msg else None,
@@ -333,43 +539,27 @@ async def list_ops_shipments(
             }
         )
 
-    total_matching = len(filtered)
-    page_items = filtered[offset : offset + limit]
     return {
-        "items": page_items,
-        "count": len(page_items),
+        "items": items,
+        "count": len(items),
         "total_matching": total_matching,
+        "offset": offset,
+        "limit": limit,
     }
 
 
-# --- 3. Shipment Detail, Conversation Thread, Outbox & Chronological Timeline ---
+# --- 3. Shipment Detail, Audited Phone Reveal, Thread, Outbox & Timeline ---
 
 @router.get("/ops/shipments/{awb}")
 async def get_ops_shipment_detail(
     awb: str,
-    reveal_phone: bool = False,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    shipment = (
-        await db.execute(
-            select(Shipment).where(Shipment.awb == awb).order_by(desc(Shipment.updated_at)).limit(1)
-        )
-    ).scalar_one_or_none()
+    tenant_hash = _ops_tenant_hash()
+    shipment = await _find_ops_shipment(db, awb, tenant_hash)
     if not shipment:
         raise HTTPException(status_code=404, detail=f"Shipment {awb} not found")
-
-    if reveal_phone:
-        db.add(
-            TimelineEvent(
-                shipment_id=shipment.id,
-                awb=shipment.awb,
-                event_type="pii_phone_revealed",
-                actor="ops_human",
-                summary="Ops agent revealed masked customer phone number (audit logged)",
-                details_json={},
-            )
-        )
-        await db.commit()
 
     conv = (
         await db.execute(
@@ -413,7 +603,10 @@ async def get_ops_shipment_detail(
     outbox_rows = (
         await db.execute(
             select(TmsOutbox)
-            .where(TmsOutbox.awb == shipment.awb)
+            .where(
+                TmsOutbox.tenant_key_hash == shipment.tenant_key_hash,
+                TmsOutbox.awb == shipment.awb,
+            )
             .order_by(TmsOutbox.created_at.asc())
         )
     ).scalars().all()
@@ -435,8 +628,8 @@ async def get_ops_shipment_detail(
             "payment_mode": shipment.payment_mode,
             "cod_amount": shipment.cod_amount,
             "customer_name": shipment.customer_name,
-            "customer_phone": shipment.customer_phone if reveal_phone else mask_phone_display(shipment.customer_phone),
-            "phone_masked": not reveal_phone,
+            "customer_phone": mask_phone_display(shipment.customer_phone),
+            "phone_masked": True,
             "address": {
                 "line1": shipment.address_line1,
                 "city": shipment.address_city,
@@ -463,6 +656,7 @@ async def get_ops_shipment_detail(
             "reminder_sent_at": _iso_utc(conv.reminder_sent_at),
             "pending_action": conv.pending_action_json,
             "resolved_at": _iso_utc(conv.resolved_at),
+            "chat_token": create_chat_token(conv.id, get_settings()),
         }
         if conv
         else None,
@@ -493,26 +687,57 @@ async def get_ops_shipment_detail(
     }
 
 
-# --- 4. Human Takeover, Manual Ops Reply & Manual TMS Write-Back ---
+@router.post("/ops/shipments/{awb}/reveal-phone")
+async def reveal_shipment_phone(
+    awb: str,
+    request: Request,
+    user: OpsUser = Depends(require_ops_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Explicit POST endpoint for PII phone reveal with server-derived actor + IP audit trail (AUD-01, AUD-25)."""
+    shipment = await _find_ops_shipment(db, awb, _ops_tenant_hash())
+    if not shipment:
+        raise HTTPException(status_code=404, detail=f"Shipment {awb} not found")
+
+    client_ip = _client_ip(request)
+    db.add(
+        TimelineEvent(
+            shipment_id=shipment.id,
+            awb=shipment.awb,
+            event_type="pii_phone_revealed",
+            actor="ops_human",
+            summary=f"{user.name} revealed masked customer phone number (audit logged)",
+            details_json={"actor_email": user.email, "actor_name": user.name, "client_ip": client_ip},
+        )
+    )
+    await db.commit()
+    return {
+        "awb": shipment.awb,
+        "customer_phone": shipment.customer_phone,
+        "phone_masked": False,
+        "revealed_by": user.email,
+    }
+
+
+# --- 4. Human Takeover, Manual Ops Reply, Opt-Out Undo & Manual TMS Write-Back ---
 
 @router.post("/ops/conversations/{conversation_id}/takeover")
 async def toggle_human_takeover(
     conversation_id: str,
     body: TakeoverReq,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    conv = (
-        await db.execute(select(Conversation).where(Conversation.id == conversation_id))
-    ).scalar_one_or_none()
+    conv = await _find_ops_conversation(db, conversation_id, _ops_tenant_hash())
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     conv.mode = body.mode
     event_type = "human_takeover" if body.mode == "human" else "ai_resumed"
     summary = (
-        f"{body.agent_name} took over conversation — AI auto-replies paused"
+        f"{user.name} took over conversation — AI auto-replies paused"
         if body.mode == "human"
-        else f"{body.agent_name} handed conversation back to AI agent"
+        else f"{user.name} handed conversation back to AI agent"
     )
     db.add(
         TimelineEvent(
@@ -521,7 +746,7 @@ async def toggle_human_takeover(
             event_type=event_type,
             actor="ops_human",
             summary=summary,
-            details_json={"agent_name": body.agent_name, "mode": body.mode},
+            details_json={"actor_email": user.email, "actor_name": user.name, "mode": body.mode},
         )
     )
     await db.commit()
@@ -532,47 +757,47 @@ async def toggle_human_takeover(
 async def ops_human_reply(
     conversation_id: str,
     body: HumanReplyReq,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    conv = (
-        await db.execute(select(Conversation).where(Conversation.id == conversation_id))
-    ).scalar_one_or_none()
+    conv = await _find_ops_conversation(db, conversation_id, _ops_tenant_hash())
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.opted_out:
-        raise HTTPException(status_code=409, detail="Customer has opted out (STOP); messaging is blocked")
+        raise HTTPException(status_code=409, detail="Customer has opted out (STOP); outbound messaging is blocked")
 
     shipment = (await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))).scalar_one()
-    was_ai = conv.mode != "human"
-    conv.mode = "human"
-    if was_ai:
+    if conv.mode != "human":
+        conv.mode = "human"
         db.add(
             TimelineEvent(
-                shipment_id=shipment.id,
-                awb=shipment.awb,
+                shipment_id=conv.shipment_id,
+                awb=conv.awb,
                 event_type="human_takeover",
                 actor="ops_human",
-                summary=f"{body.agent_name} took over conversation — AI auto-replies paused",
-                details_json={"agent_name": body.agent_name, "mode": "human"},
+                summary=f"{user.name} took over conversation via manual reply",
+                details_json={"actor_email": user.email, "actor_name": user.name},
             )
         )
+
+    extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
     msg = Message(
         conversation_id=conv.id,
         sender="human_ops",
         text=body.text,
-        redacted_text=redact_for_logs(body.text, [shipment.customer_phone, shipment.address_line1]),
+        redacted_text=redact_for_logs(body.text, extra_pii),
         language=conv.detected_language,
-        metadata_json={"agent_name": body.agent_name},
+        metadata_json={"actor_email": user.email, "actor_name": user.name},
     )
     db.add(msg)
     db.add(
         TimelineEvent(
-            shipment_id=shipment.id,
-            awb=shipment.awb,
-            event_type="human_reply_sent",
+            shipment_id=conv.shipment_id,
+            awb=conv.awb,
+            event_type="ops_human_replied",
             actor="ops_human",
-            summary=f"{body.agent_name} sent manual reply",
-            details_json={"agent_name": body.agent_name},
+            summary=f"{user.name} sent manual reply",
+            details_json={"actor_email": user.email, "actor_name": user.name},
         )
     )
     await db.commit()
@@ -585,16 +810,50 @@ async def ops_human_reply(
     }
 
 
+@router.post("/ops/conversations/{conversation_id}/undo-opt-out")
+async def undo_conversation_opt_out(
+    conversation_id: str,
+    body: UndoOptOutReq,
+    user: OpsUser = Depends(require_ops_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Audited opt-out reversal for customers who opted out accidentally and explicitly re-consented (AUD-11)."""
+    conv = await _find_ops_conversation(db, conversation_id, _ops_tenant_hash())
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    shipment = (await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))).scalar_one()
+
+    conv.opted_out = False
+    if conv.status == "opted_out":
+        conv.status = "active"
+    if shipment.resolution_status == "opted_out":
+        shipment.resolution_status = "active"
+        if shipment.final_action == "opt_out":
+            shipment.final_action = None
+
+    db.add(
+        TimelineEvent(
+            shipment_id=shipment.id,
+            awb=shipment.awb,
+            event_type="opt_out_reversed",
+            actor="ops_human",
+            summary=f"{user.name} reversed opt-out lock after explicit customer consent",
+            details_json={"actor_email": user.email, "actor_name": user.name, "reason": body.reason},
+        )
+    )
+    await db.commit()
+    return {"conversation_id": conv.id, "opted_out": False, "status": conv.status}
+
+
 @router.post("/ops/shipments/{awb}/manual-action")
 async def ops_manual_tms_action(
     awb: str,
     body: ManualActionReq,
     request: Request,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    shipment = (
-        await db.execute(select(Shipment).where(Shipment.awb == awb).order_by(desc(Shipment.updated_at)).limit(1))
-    ).scalar_one_or_none()
+    shipment = await _find_ops_shipment(db, awb, _ops_tenant_hash())
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
 
@@ -609,10 +868,22 @@ async def ops_manual_tms_action(
 
     conv = (
         await db.execute(
-            select(Conversation).where(Conversation.shipment_id == shipment.id).order_by(desc(Conversation.updated_at)).limit(1)
+            select(Conversation)
+            .where(Conversation.shipment_id == shipment.id)
+            .order_by(desc(Conversation.updated_at))
+            .limit(1)
         )
     ).scalar_one_or_none()
-    api_key = conv.tms_api_key if conv else get_settings().tms_api_key
+
+    # Preserve opted-out compliance unless ops explicitly reversed opt-out (AUD-15)
+    if (conv and conv.opted_out) or shipment.resolution_status == "opted_out":
+        if body.action != "rto":
+            raise HTTPException(
+                status_code=409,
+                detail="Shipment is opted out (STOP). Reverse opt-out with customer consent before scheduling delivery actions.",
+            )
+
+    api_key = conv.tms_api_key if (conv and conv.tms_api_key) else get_settings().tms_api_key
     if not api_key:
         raise HTTPException(status_code=400, detail="No TMS API key associated with shipment")
 
@@ -621,11 +892,11 @@ async def ops_manual_tms_action(
         if body.action == "reattempt":
             if not body.date or not body.slot:
                 raise HTTPException(status_code=422, detail="date (YYYY-MM-DD) and slot are required")
-            dcheck = validate_reattempt_date(explicit_date=body.date)
+            dcheck = validate_reattempt_date(explicit_date=body.date, slot=body.slot)
             if not dcheck.valid or dcheck.original_was_sunday:
-                raise HTTPException(status_code=422, detail=f"Invalid re-attempt date: {dcheck.reason}")
+                raise HTTPException(status_code=422, detail=f"Invalid re-attempt date/slot: {dcheck.reason}")
             outbox = await tms.schedule_reattempt(
-                db, api_key, awb, date_iso=dcheck.date_iso, slot=body.slot, note=f"Manual ops action by {body.agent_name}"
+                db, api_key, awb, date_iso=dcheck.date_iso, slot=body.slot, note=f"Manual ops action by {user.name}"
             )
             shipment.resolution_status = "rescued"
             shipment.final_action = "reattempt"
@@ -637,7 +908,13 @@ async def ops_manual_tms_action(
             if not (pin.valid and pin.serviceable):
                 raise HTTPException(status_code=422, detail=f"Pincode {body.pincode} is invalid or unserviceable")
             outbox = await tms.update_address(
-                db, api_key, awb, line1=body.line1, landmark=body.landmark, city=body.city or shipment.address_city, pincode=pin.pincode
+                db,
+                api_key,
+                awb,
+                line1=body.line1,
+                landmark=body.landmark,
+                city=body.city or shipment.address_city,
+                pincode=pin.pincode,
             )
             shipment.address_line1 = body.line1
             shipment.address_pincode = pin.pincode
@@ -651,14 +928,15 @@ async def ops_manual_tms_action(
             shipment.final_action = "prepaid"
 
         elif body.action == "rto":
-            outbox = await tms.confirm_rto(db, api_key, awb, reason=body.reason or f"Confirmed by {body.agent_name}")
+            outbox = await tms.confirm_rto(db, api_key, awb, reason=body.reason or f"Confirmed by {user.name}")
             shipment.resolution_status = "rto"
             shipment.final_action = "rto"
     except TMSClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     if conv:
-        conv.status = "resolved"
+        if not conv.opted_out:
+            conv.status = "resolved"
         conv.pending_action_json = None
         conv.resolved_at = datetime.now(timezone.utc)
 
@@ -668,22 +946,32 @@ async def ops_manual_tms_action(
             awb=shipment.awb,
             event_type="ops_manual_tms_write",
             actor="ops_human",
-            summary=f"{body.agent_name} executed manual TMS {body.action.replace('_', ' ')}",
-            details_json={"action": body.action, "idempotency_key": outbox.idempotency_key},
+            summary=f"{user.name} executed manual TMS {body.action.replace('_', ' ')}",
+            details_json={
+                "actor_email": user.email,
+                "actor_name": user.name,
+                "action": body.action,
+                "idempotency_key": outbox.idempotency_key,
+            },
         )
     )
     await db.commit()
     return {"status": "ok", "action": body.action, "idempotency_key": outbox.idempotency_key}
 
 
-# --- 5. Reminder Trigger & Outbound Voice Escalation ---
+# --- 5. Reminder Trigger & Simulated Outbound Voice Escalation ---
 
 @router.post("/ops/conversations/{conversation_id}/remind")
 async def trigger_single_reminder(
     conversation_id: str,
     request: Request,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    conv = await _find_ops_conversation(db, conversation_id, _ops_tenant_hash())
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
     orchestrator = request.app.state.orchestrator
     replies = await orchestrator.send_one_reminder(db, conversation_id=conversation_id)
     return {"sent": bool(replies), "messages": [{"text": r} for r in replies]}
@@ -692,15 +980,14 @@ async def trigger_single_reminder(
 @router.post("/ops/conversations/{conversation_id}/voice-call")
 async def trigger_outbound_voice_escalation(
     conversation_id: str,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    conv = (
-        await db.execute(select(Conversation).where(Conversation.id == conversation_id))
-    ).scalar_one_or_none()
+    conv = await _find_ops_conversation(db, conversation_id, _ops_tenant_hash())
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.opted_out:
-        raise HTTPException(status_code=409, detail="Customer has opted out (STOP); voice call blocked")
+        raise HTTPException(status_code=409, detail="Customer has opted out (STOP); voice simulation blocked")
 
     shipment = (await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))).scalar_one()
     lang = conv.detected_language if conv.detected_language in {"en", "hinglish", "hi", "ta"} else "en"
@@ -719,10 +1006,16 @@ async def trigger_outbound_voice_escalation(
         TimelineEvent(
             shipment_id=shipment.id,
             awb=shipment.awb,
-            event_type="voice_call_initiated",
-            actor="ai_agent",
-            summary=f"Initiated outbound AI voice call fallback in {lang} ({bcp47}) for unresponsive customer",
-            details_json={"language": lang, "voice_locale": bcp47, "channel": "outbound_voice_fallback"},
+            event_type="voice_call_simulated",
+            actor="ops_human",
+            summary=f"{user.name} previewed simulated outbound AI voice script in {lang} ({bcp47}; browser TTS only, no PSTN call placed)",
+            details_json={
+                "actor_email": user.email,
+                "language": lang,
+                "voice_locale": bcp47,
+                "channel": "simulated_voice_preview",
+                "simulated": True,
+            },
         )
     )
     await db.commit()
@@ -733,13 +1026,17 @@ async def trigger_outbound_voice_escalation(
         "voice_locale": bcp47,
         "script": script_text,
         "customer_phone_masked": mask_phone_display(shipment.customer_phone),
+        "simulated": True,
     }
 
 
 # --- 6. Brand Configs ---
 
 @router.get("/ops/brands")
-async def list_brand_configs(db: AsyncSession = Depends(get_db)):
+async def list_brand_configs(
+    user: OpsUser = Depends(require_ops_auth),
+    db: AsyncSession = Depends(get_db),
+):
     rows = (await db.execute(select(BrandConfig).order_by(BrandConfig.brand_name.asc()))).scalars().all()
     return {
         "items": [
@@ -759,6 +1056,7 @@ async def list_brand_configs(db: AsyncSession = Depends(get_db)):
 async def update_brand_config(
     brand_name: str,
     body: BrandConfigUpdateReq,
+    user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
     cfg = (
@@ -784,10 +1082,14 @@ async def update_brand_config(
     }
 
 
-# --- 7. On-Demand TMS Poll & Webhook Ingestion ---
+# --- 7. On-Demand TMS Poll & Header-Authenticated Webhook Ingestion ---
 
 @router.post("/ops/sync-now")
-async def ops_sync_now(body: SyncNowReq, request: Request):
+async def ops_sync_now(
+    body: SyncNowReq,
+    request: Request,
+    user: OpsUser = Depends(require_ops_auth),
+):
     settings = get_settings()
     if not settings.tms_api_key:
         raise HTTPException(status_code=400, detail="TMS_API_KEY not configured")
@@ -807,22 +1109,48 @@ async def tms_webhook_receiver(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    """Header-only X-Webhook-Secret validation (AUD-36) with strict payload validation (AUD-04)."""
     settings = get_settings()
     expected_secret = (settings.tms_webhook_secret or "").strip()
-    provided_secret = (
-        request.headers.get("X-Webhook-Secret")
-        or request.query_params.get("token")
-        or ""
-    ).strip()
+    provided_secret = (request.headers.get("X-Webhook-Secret") or "").strip()
     if not expected_secret or not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
-        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Webhook-Secret header")
 
     ndr = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     if not isinstance(ndr, dict) or not ndr.get("awb"):
         return {"status": "ignored"}
+
+    # Validate field shapes so malformed webhooks return 422 instead of 500 (AUD-04)
+    if "customer" in ndr and ndr["customer"] is not None and not isinstance(ndr["customer"], dict):
+        raise HTTPException(status_code=422, detail="'customer' must be an object")
+    if "address" in ndr and ndr["address"] is not None and not isinstance(ndr["address"], dict):
+        raise HTTPException(status_code=422, detail="'address' must be an object")
+    if "cod_amount" in ndr and ndr["cod_amount"] is not None:
+        try:
+            int(float(ndr["cod_amount"]))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="'cod_amount' must be numeric") from exc
+    if "attempt_no" in ndr and ndr["attempt_no"] is not None:
+        try:
+            int(ndr["attempt_no"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="'attempt_no' must be an integer") from exc
+    if "attempted_at" in ndr and ndr["attempted_at"] is not None:
+        if not isinstance(ndr["attempted_at"], str):
+            raise HTTPException(status_code=422, detail="'attempted_at' must be an ISO-8601 string")
+        try:
+            datetime.fromisoformat(ndr["attempted_at"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid ISO-8601 'attempted_at'") from exc
+
     orchestrator = request.app.state.orchestrator
-    shipment = await orchestrator.upsert_shipment_from_ndr(
-        db, settings.tms_api_key or "webhook-default", ndr
-    )
-    await db.commit()
+    try:
+        shipment = await orchestrator.upsert_shipment_from_ndr(
+            db, settings.tms_api_key or "webhook-default", ndr
+        )
+        await db.commit()
+    except (TypeError, ValueError) as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
+
     return {"status": "ingested", "awb": shipment.awb}

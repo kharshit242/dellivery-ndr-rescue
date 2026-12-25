@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent
 from app.services.llm_client import AgentDecision, LLMClient
+from app.services.outbox_effects import apply_tms_write_outcome
 from app.services.safety import (
     is_opt_out_message,
     mask_for_llm,
@@ -200,11 +202,69 @@ class NDROrchestrator:
             support_contact="support@dellivery.in",
         )
 
+    @staticmethod
+    def _parse_ndr_fields(ndr: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(ndr, dict) or not ndr.get("awb"):
+            raise ValueError("NDR payload missing 'awb'")
+
+        customer = ndr.get("customer")
+        if customer is None:
+            customer = {}
+        elif not isinstance(customer, dict):
+            raise ValueError("'customer' must be an object")
+
+        address = ndr.get("address")
+        if address is None:
+            address = {}
+        elif not isinstance(address, dict):
+            raise ValueError("'address' must be an object")
+
+        attempted_raw = ndr.get("attempted_at")
+        attempted_at: datetime | None = None
+        if attempted_raw is not None:
+            if not isinstance(attempted_raw, str):
+                raise ValueError("'attempted_at' must be an ISO-8601 string")
+            attempted_at = datetime.fromisoformat(attempted_raw.replace("Z", "+00:00"))
+
+        raw_attempt = ndr.get("attempt_no")
+        attempt_no = 1 if raw_attempt is None else int(raw_attempt)
+
+        raw_cod = ndr.get("cod_amount")
+        cod_amount = 0 if raw_cod is None else int(float(raw_cod))
+
+        raw_items = ndr.get("items")
+        items = raw_items if isinstance(raw_items, list) else []
+
+        awb = str(ndr["awb"]).strip()
+        if not awb:
+            raise ValueError("'awb' cannot be empty")
+
+        return {
+            "awb": awb,
+            "ndr_id": str(ndr.get("ndr_id") or f"NDR-{awb}"),
+            "brand": str(ndr.get("brand") or "Dellivery Brand"),
+            "reason_code": str(ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE"),
+            "courier_remark": str(ndr["courier_remark"]) if ndr.get("courier_remark") is not None else None,
+            "attempt_no": attempt_no,
+            "attempted_at": attempted_at,
+            "payment_mode": str(ndr.get("payment_mode") or "COD"),
+            "cod_amount": cod_amount,
+            "customer_name": str(customer.get("name") or "Customer"),
+            "customer_phone": str(customer.get("phone") or ""),
+            "preferred_language": str(customer["preferred_language"]) if customer.get("preferred_language") else None,
+            "address_line1": str(address.get("line1") or ""),
+            "address_city": str(address.get("city") or ""),
+            "address_pincode": str(address.get("pincode") or ""),
+            "items_json": items,
+        }
+
     async def upsert_shipment_from_ndr(
         self, db: AsyncSession, tms_api_key: str, ndr: dict[str, Any]
     ) -> Shipment:
+        parsed = self._parse_ndr_fields(ndr)
         tenant_hash = hash_api_key(tms_api_key)
-        awb = str(ndr["awb"])
+        awb = parsed["awb"]
+
         existing = (
             await db.execute(
                 select(Shipment).where(
@@ -214,35 +274,88 @@ class NDROrchestrator:
         ).scalar_one_or_none()
 
         if existing:
-            return existing
+            is_new_attempt = (
+                parsed["ndr_id"] != existing.ndr_id
+                or parsed["attempt_no"] > existing.attempt_no
+            )
+            if not is_new_attempt:
+                return existing
 
-        customer = ndr.get("customer") or {}
-        address = ndr.get("address") or {}
-        attempted_raw = ndr.get("attempted_at")
-        attempted_at = (
-            datetime.fromisoformat(attempted_raw.replace("Z", "+00:00"))
-            if isinstance(attempted_raw, str)
-            else None
-        )
+            # A subsequent failed delivery arrived for the same AWB: update and reopen unless opted out (AUD-06)
+            existing.ndr_id = parsed["ndr_id"]
+            existing.attempt_no = max(existing.attempt_no, parsed["attempt_no"])
+            existing.reason_code = parsed["reason_code"]
+            existing.courier_remark = parsed["courier_remark"]
+            if parsed["attempted_at"] is not None:
+                existing.attempted_at = parsed["attempted_at"]
+            existing.payment_mode = parsed["payment_mode"]
+            existing.cod_amount = parsed["cod_amount"]
+            if parsed["address_line1"]:
+                existing.address_line1 = parsed["address_line1"]
+            if parsed["address_city"]:
+                existing.address_city = parsed["address_city"]
+            if parsed["address_pincode"]:
+                existing.address_pincode = parsed["address_pincode"]
+            if parsed["items_json"]:
+                existing.items_json = parsed["items_json"]
+
+            any_opted_out = (
+                existing.resolution_status == "opted_out"
+                or (
+                    await db.execute(
+                        select(Conversation.id)
+                        .where(
+                            Conversation.shipment_id == existing.id,
+                            Conversation.opted_out.is_(True),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                is not None
+            )
+
+            if any_opted_out:
+                existing.resolution_status = "opted_out"
+                await self._log_timeline(
+                    db,
+                    existing,
+                    "ndr_received_opted_out",
+                    f"New NDR {existing.ndr_id} ({existing.reason_code}, attempt #{existing.attempt_no}) recorded; outreach blocked due to STOP opt-out",
+                    actor="system",
+                    details={"ndr_id": existing.ndr_id, "reason_code": existing.reason_code, "attempt_no": existing.attempt_no},
+                )
+            else:
+                existing.resolution_status = "active"
+                existing.final_action = None
+                await self._log_timeline(
+                    db,
+                    existing,
+                    "ndr_reopened",
+                    f"Reopened shipment for new NDR {existing.ndr_id} ({existing.reason_code}, attempt #{existing.attempt_no})",
+                    actor="system",
+                    details={"ndr_id": existing.ndr_id, "reason_code": existing.reason_code, "attempt_no": existing.attempt_no},
+                )
+            await db.flush()
+            return existing
 
         shipment = Shipment(
             tenant_key_hash=tenant_hash,
-            ndr_id=str(ndr.get("ndr_id") or f"NDR-{awb}"),
+            ndr_id=parsed["ndr_id"],
             awb=awb,
-            brand=str(ndr.get("brand") or "Dellivery Brand"),
-            reason_code=str(ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE"),
-            courier_remark=ndr.get("courier_remark"),
-            attempt_no=int(ndr.get("attempt_no") or 1),
-            attempted_at=attempted_at,
-            payment_mode=str(ndr.get("payment_mode") or "COD"),
-            cod_amount=int(ndr.get("cod_amount") or 0),
-            customer_name=str(customer.get("name") or "Customer"),
-            customer_phone=str(customer.get("phone") or ""),
-            preferred_language=customer.get("preferred_language"),
-            address_line1=str(address.get("line1") or ""),
-            address_city=str(address.get("city") or ""),
-            address_pincode=str(address.get("pincode") or ""),
-            items_json=ndr.get("items") or [],
+            brand=parsed["brand"],
+            reason_code=parsed["reason_code"],
+            courier_remark=parsed["courier_remark"],
+            attempt_no=parsed["attempt_no"],
+            attempted_at=parsed["attempted_at"],
+            payment_mode=parsed["payment_mode"],
+            cod_amount=parsed["cod_amount"],
+            customer_name=parsed["customer_name"],
+            customer_phone=parsed["customer_phone"],
+            preferred_language=parsed["preferred_language"],
+            address_line1=parsed["address_line1"],
+            address_city=parsed["address_city"],
+            address_pincode=parsed["address_pincode"],
+            items_json=parsed["items_json"],
             resolution_status="active",
         )
         db.add(shipment)
@@ -295,23 +408,41 @@ class NDROrchestrator:
         return text, lang
 
     def _get_start_lock(self, tenant_hash: str, awb: str) -> asyncio.Lock:
-        locks: dict[tuple[str, str], asyncio.Lock] = getattr(self, "_start_locks", None)
+        locks: OrderedDict[tuple[str, str], asyncio.Lock] | None = getattr(self, "_start_locks", None)
         if locks is None:
-            locks = {}
+            locks = OrderedDict()
             self._start_locks = locks
         key = (tenant_hash, awb)
-        if key not in locks:
-            locks[key] = asyncio.Lock()
-        return locks[key]
+        lock = locks.get(key)
+        if lock is not None:
+            locks.move_to_end(key)
+            return lock
+        if len(locks) >= 2048:
+            for k, lk in list(locks.items()):
+                if not lk.locked():
+                    locks.pop(k, None)
+                    break
+        lock = asyncio.Lock()
+        locks[key] = lock
+        return lock
 
     def _get_reminder_lock(self, conversation_id: str) -> asyncio.Lock:
-        locks: dict[str, asyncio.Lock] = getattr(self, "_reminder_locks", None)
+        locks: OrderedDict[str, asyncio.Lock] | None = getattr(self, "_reminder_locks", None)
         if locks is None:
-            locks = {}
+            locks = OrderedDict()
             self._reminder_locks = locks
-        if conversation_id not in locks:
-            locks[conversation_id] = asyncio.Lock()
-        return locks[conversation_id]
+        lock = locks.get(conversation_id)
+        if lock is not None:
+            locks.move_to_end(conversation_id)
+            return lock
+        if len(locks) >= 2048:
+            for k, lk in list(locks.items()):
+                if not lk.locked():
+                    locks.pop(k, None)
+                    break
+        lock = asyncio.Lock()
+        locks[conversation_id] = lock
+        return lock
 
     async def start_conversation(
         self, db: AsyncSession, *, awb: str, tms_api_key: str
@@ -562,10 +693,11 @@ class NDROrchestrator:
         await self._log_timeline(
             db, shipment, "customer_replied", f"Customer replied ({lang})", actor="customer"
         )
+        # Commit inbound customer message immediately so LLM/TMS outages never lose it or hold DB locks (AUD-08, AUD-21)
+        await db.commit()
 
-        # 1. Hard Opt-Out Lock: already opted out -> never message again
-        if conv.opted_out:
-            await db.commit()
+        # 1. Hard Opt-Out & Closed-Abuse Lock: never send automated replies again (AUD-15)
+        if conv.opted_out or conv.status == "closed_abuse":
             return []
 
         # 2. Pre-LLM Deterministic STOP Interceptor (M6)
@@ -574,7 +706,6 @@ class NDROrchestrator:
 
         # 3. Human Takeover Mode: pause AI so ops rep replies manually
         if conv.mode == "human":
-            await db.commit()
             return []
 
         # 4. Fast-Path Turn-2 Confirmation (deterministic + zero LLM latency/cost)
@@ -659,12 +790,44 @@ class NDROrchestrator:
             ensure_ascii=False,
         )
 
-        decision, llm_meta = await self.llm.decide(
-            db,
-            conversation_id=conv.id,
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        )
+        try:
+            decision, llm_meta = await self.llm.decide(
+                db,
+                conversation_id=conv.id,
+                system_prompt=SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+            )
+        except Exception as exc:
+            logger.error("All LLM providers failed for conv=%s: %s", conv.id, exc)
+            fallback_reply = {
+                "en": f"I'm having trouble connecting right now, so I've flagged your message for our {shipment.brand} delivery support team. An agent will follow up shortly.",
+                "hinglish": f"Abhi technical issue aa raha hai, isliye maine aapka message hamari {shipment.brand} support team ko forward kar diya hai. Hamari team jald hi aapse sampark karegi.",
+                "hi": f"अभी तकनीकी समस्या आ रही है, इसलिए मैंने आपका संदेश हमारी {shipment.brand} सहायता टीम को भेज दिया है। हमारी टीम जल्द ही आपसे संपर्क करेगी।",
+                "ta": f"தற்போது தொழில்நுட்ப சிக்கல் உள்ளது, எனவே உங்கள் செய்தியை எங்கள் {shipment.brand} ஆதரவுக் குழுவுக்கு அனுப்பியுள்ளோம். விரைவில் எங்கள் குழு தொடர்பு கொள்ளும்.",
+            }[lang]
+            conv.status = "escalated"
+            if shipment.resolution_status not in {"rescued", "rto", "opted_out"}:
+                shipment.resolution_status = "escalated"
+            db.add(
+                Message(
+                    conversation_id=conv.id,
+                    sender="agent",
+                    text=fallback_reply,
+                    redacted_text=fallback_reply,
+                    language=lang,
+                    metadata_json={"intent": "llm_outage_fallback"},
+                )
+            )
+            await self._log_timeline(
+                db,
+                shipment,
+                "llm_outage_escalated",
+                "LLM providers unavailable; sent graceful fallback and escalated to ops desk",
+                actor="system",
+                details={"error": str(exc)[:200]},
+            )
+            await db.commit()
+            return [fallback_reply]
 
         if decision.intent == "opt_out":
             return await self._execute_opt_out(db, conv, shipment, lang)
@@ -712,8 +875,10 @@ class NDROrchestrator:
         conv.status = "opted_out"
         conv.pending_action_json = None
         conv.resolved_at = datetime.now(timezone.utc)
-        shipment.resolution_status = "opted_out"
-        shipment.final_action = "opt_out"
+        if shipment.resolution_status not in {"rescued", "rto"}:
+            shipment.resolution_status = "opted_out"
+        if not shipment.final_action:
+            shipment.final_action = "opt_out"
 
         reply = OPT_OUT_REPLIES.get(lang, OPT_OUT_REPLIES["en"])
         db.add(
@@ -873,7 +1038,17 @@ class NDROrchestrator:
         date_check = validate_reattempt_date(
             day_offset=day_offset,
             explicit_date=None if day_offset is not None else decision.explicit_date,
+            slot=slot,
         )
+
+        if date_check.reason == "slot_already_passed":
+            dates_str = ", ".join(d.strftime("%a %d %b") for d in valid_reattempt_dates())
+            return {
+                "en": f"That {slot} slot for today has already passed. Please choose a later slot today or another date ({dates_str} — no Sundays).",
+                "hinglish": f"Aaj ka {slot} slot nikal chuka hai. Kripya aaj ka agla slot ya koi aur date ({dates_str} — Sunday nahi) batayein.",
+                "hi": f"आज का {slot} समय निकल चुका है। कृपया आज का अगला समय या कोई अन्य तारीख ({dates_str} — रविवार छोड़कर) चुनें।",
+                "ta": f"இன்றைய {slot} நேரம் கடந்துவிட்டது. தயவுசெய்து இன்றைய அடுத்த நேரத்தை அல்லது வேறு தேதியை ({dates_str} — ஞாயிறு தவிர) தேர்வு செய்யவும்.",
+            }[lang]
 
         if not date_check.valid or not slot:
             dates_str = ", ".join(d.strftime("%a %d %b") for d in valid_reattempt_dates())
@@ -1010,6 +1185,7 @@ class NDROrchestrator:
         await self._log_timeline(
             db, shipment, "tms_write_attempted", f"Writing confirmed {action} to TMS", actor="ai_agent"
         )
+        await db.commit()
 
         if action == "reattempt":
             outbox = await self.tms.schedule_reattempt(
@@ -1074,9 +1250,12 @@ class NDROrchestrator:
         else:
             raise ValueError(f"Unsupported pending action: {action}")
 
-        conv.status = "resolved"
-        conv.pending_action_json = None
-        conv.resolved_at = datetime.now(timezone.utc)
+        apply_tms_write_outcome(
+            shipment=shipment,
+            conv=conv,
+            action_type=action,
+            payload=pending,
+        )
         await self._log_timeline(
             db,
             shipment,

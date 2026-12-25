@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator
@@ -18,10 +19,13 @@ from app.db.models import TmsOutbox
 
 logger = logging.getLogger("dellivery.tms_client")
 
+DELIVERY_ACTION_TYPES = ("reattempt", "address_update", "prepaid", "rto")
+
 
 @dataclass(frozen=True)
 class TMSEndpoints:
     """Live Dellivery TMS sandbox contract paths and auth mode."""
+
     auth_header: str = "Authorization"
     list_ndrs: str = "/v1/ndr"
     get_shipment: str = "/v1/shipments/{awb}"
@@ -36,10 +40,17 @@ class TMSEndpoints:
 
 
 class TMSClientError(Exception):
-    def __init__(self, message: str, status_code: int | None = None, payload: Any = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        payload: Any = None,
+        attempts_used: int = 1,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.payload = payload
+        self.attempts_used = max(1, attempts_used)
 
 
 def hash_api_key(api_key: str) -> str:
@@ -60,7 +71,7 @@ def make_idempotency_key(
 ) -> str:
     """
     Deterministic key so crashed/dropped-response retries ALWAYS reuse the identical header,
-    while deliberate payload transitions (e.g. morning -> evening -> morning) get a fresh versioned key.
+    while deliberate payload or cross-action transitions get a fresh versioned key.
     """
     canonical = canonical_json(payload)
     suffix = f":v{version}" if version is not None and version > 1 else ""
@@ -87,6 +98,9 @@ class _TokenBucket:
         self.blocked_until = 0.0
         self._lock = asyncio.Lock()
 
+    def is_idle(self) -> bool:
+        return not self._lock.locked() and time.monotonic() >= self.blocked_until
+
     async def acquire(self) -> None:
         while True:
             async with self._lock:
@@ -112,17 +126,29 @@ class _TokenBucket:
 
 
 class PerKeyRateLimiter:
-    """Maintains isolated <=25 RPM buckets per tms_api_key (safe for multi-tenant eval hooks)."""
+    """Maintains bounded isolated <=25 RPM buckets per tms_api_key (safe for multi-tenant eval hooks)."""
 
-    def __init__(self, rate_per_minute: float = 24.0):
+    def __init__(self, rate_per_minute: float = 24.0, max_buckets: int = 2048):
         self.rate_per_minute = rate_per_minute
-        self._buckets: dict[str, _TokenBucket] = {}
+        self.max_buckets = max_buckets
+        self._buckets: OrderedDict[str, _TokenBucket] = OrderedDict()
 
     def _bucket(self, api_key: str) -> _TokenBucket:
         key_hash = hash_api_key(api_key)
-        if key_hash not in self._buckets:
-            self._buckets[key_hash] = _TokenBucket(rate_per_minute=self.rate_per_minute)
-        return self._buckets[key_hash]
+        bucket = self._buckets.get(key_hash)
+        if bucket is not None:
+            self._buckets.move_to_end(key_hash)
+            return bucket
+
+        if len(self._buckets) >= self.max_buckets:
+            for k, b in list(self._buckets.items()):
+                if b.is_idle():
+                    self._buckets.pop(k, None)
+                    break
+
+        bucket = _TokenBucket(rate_per_minute=self.rate_per_minute)
+        self._buckets[key_hash] = bucket
+        return bucket
 
     async def acquire(self, api_key: str) -> None:
         await self._bucket(api_key).acquire()
@@ -134,10 +160,10 @@ class PerKeyRateLimiter:
 class TMSClient:
     """
     Resilient async client for the Dellivery Mock TMS Sandbox:
-      - Per-API-key token bucket (default 24 RPM, strictly under 30 RPM limit)
-      - Exponential backoff + jitter on 5xx, 429 (honoring Retry-After), non-JSON 2xx, and dropped responses/timeouts
-      - Paginated NDR ingestion (50/page) deduplicated by ndr_id and tolerant of malformed items
-      - Crash-safe persistent Idempotency-Key outbox for all write-backs (supporting mind-change transitions)
+      - Per-API-key bounded token bucket (default 24 RPM, strictly under 30 RPM limit)
+      - Exponential backoff + jitter on 5xx, 429 (honoring Retry-After), non-JSON 2xx, and dropped responses
+      - Multi-page NDR ingestion (50/page) deduplicated by ndr_id and tolerant of malformed items
+      - Crash-safe persistent Idempotency-Key outbox with cross-action versioning & stale-write superseding
     """
 
     def __init__(
@@ -202,10 +228,18 @@ class TMSClient:
                 last_exc = exc
                 logger.warning(
                     "TMS transport/dropped-response error (%s %s, attempt %d/%d, idem=%s): %s",
-                    method, path, attempt, self.max_retries, idempotency_key, type(exc).__name__,
+                    method,
+                    path,
+                    attempt,
+                    self.max_retries,
+                    idempotency_key,
+                    type(exc).__name__,
                 )
                 if attempt == self.max_retries:
-                    raise TMSClientError(f"TMS transport error after {attempt} attempts: {exc}") from exc
+                    raise TMSClientError(
+                        f"TMS transport error after {attempt} attempts: {exc}",
+                        attempts_used=attempt,
+                    ) from exc
                 await self._sleep_backoff(attempt)
                 continue
 
@@ -214,19 +248,29 @@ class TMSClient:
                 await self.rate_limiter.penalize(api_key, retry_after)
                 logger.warning("TMS 429 rate-limited (%s %s); sleeping %.2fs", method, path, retry_after)
                 if attempt == self.max_retries:
-                    raise TMSClientError("TMS rate limit exceeded after retries", status_code=429)
+                    raise TMSClientError(
+                        "TMS rate limit exceeded after retries",
+                        status_code=429,
+                        attempts_used=attempt,
+                    )
                 continue
 
             if resp.status_code >= 500:
                 logger.warning(
                     "TMS %d error (%s %s, attempt %d/%d, idem=%s)",
-                    resp.status_code, method, path, attempt, self.max_retries, idempotency_key,
+                    resp.status_code,
+                    method,
+                    path,
+                    attempt,
+                    self.max_retries,
+                    idempotency_key,
                 )
                 if attempt == self.max_retries:
                     raise TMSClientError(
                         f"TMS returned {resp.status_code} after {attempt} attempts",
                         status_code=resp.status_code,
                         payload=self._safe_json(resp),
+                        attempts_used=attempt,
                     )
                 await self._sleep_backoff(attempt)
                 continue
@@ -236,9 +280,9 @@ class TMSClient:
                     f"TMS client error {resp.status_code} on {method} {path}",
                     status_code=resp.status_code,
                     payload=self._safe_json(resp),
+                    attempts_used=attempt,
                 )
 
-            # Strict JSON parsing on 2xx responses (rejects proxy/CDN HTML error pages)
             if resp.status_code == 204:
                 return resp.status_code, {}, attempt
 
@@ -248,13 +292,19 @@ class TMSClient:
                 last_exc = exc
                 logger.warning(
                     "TMS returned non-JSON %d body (%s %s, attempt %d/%d, idem=%s)",
-                    resp.status_code, method, path, attempt, self.max_retries, idempotency_key,
+                    resp.status_code,
+                    method,
+                    path,
+                    attempt,
+                    self.max_retries,
+                    idempotency_key,
                 )
                 if attempt == self.max_retries:
                     raise TMSClientError(
                         f"TMS returned non-JSON {resp.status_code} response after {attempt} attempts",
                         status_code=502,
                         payload={"raw": resp.text[:300]},
+                        attempts_used=attempt,
                     ) from exc
                 await self._sleep_backoff(attempt)
                 continue
@@ -262,7 +312,7 @@ class TMSClient:
             data = parsed if isinstance(parsed, dict) else {"data": parsed}
             return resp.status_code, data, attempt
 
-        raise TMSClientError(f"TMS request exhausted retries: {last_exc}")
+        raise TMSClientError(f"TMS request exhausted retries: {last_exc}", attempts_used=self.max_retries)
 
     async def _sleep_backoff(self, attempt: int) -> None:
         base = min(0.5 * (2 ** (attempt - 1)), 8.0)
@@ -289,47 +339,75 @@ class TMSClient:
 
     # --- Read Operations ---
 
+    async def list_ndrs_page(
+        self,
+        api_key: str,
+        *,
+        status: str = "open",
+        page: int = 1,
+        per_page: int = 50,
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        """Fetches a single NDR page, skipping malformed non-dict items, and returns (items, next_page)."""
+        params: dict[str, Any] = {"status": status, "page": page, "per_page": per_page}
+        _, body, _ = await self._request_with_retry("GET", self.endpoints.list_ndrs, api_key, params=params)
+        raw_items = body.get("items") or body.get("data") or body.get("ndrs") or []
+        if not isinstance(raw_items, list):
+            logger.warning("TMS /v1/ndr page=%d returned non-list items (%s)", page, type(raw_items).__name__)
+            return [], None
+
+        valid_items: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                logger.warning("Skipping malformed non-dict NDR item on page=%d: %r", page, item)
+                continue
+            if not (item.get("ndr_id") or item.get("awb")):
+                logger.warning("Skipping NDR item missing both ndr_id and awb on page=%d", page)
+                continue
+            valid_items.append(item)
+
+        raw_next = body.get("next_page")
+        next_page: int | None = None
+        if raw_next is not None:
+            try:
+                parsed_next = int(raw_next)
+                next_page = parsed_next if parsed_next > page else page + 1
+            except (TypeError, ValueError):
+                next_page = None
+        return valid_items, next_page
+
     async def iter_ndrs(
         self,
         api_key: str,
         *,
         status: str = "open",
         per_page: int = 50,
+        start_page: int = 1,
         max_pages: int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Paginated 50/page NDR reader deduplicated by ndr_id and tolerant of malformed items."""
         seen: set[str] = set()
-        page = 1
+        page = max(1, start_page)
+        pages_fetched = 0
 
         while True:
-            if max_pages is not None and page > max_pages:
+            if max_pages is not None and pages_fetched >= max_pages:
                 break
-            params: dict[str, Any] = {"status": status, "page": page, "per_page": per_page}
-            _, body, _ = await self._request_with_retry("GET", self.endpoints.list_ndrs, api_key, params=params)
-            items = body.get("items") or body.get("data") or body.get("ndrs") or []
-            if not isinstance(items, list):
-                logger.warning("TMS /v1/ndr page=%d returned non-list items (%s); stopping", page, type(items).__name__)
-                break
+            items, next_page = await self.list_ndrs_page(
+                api_key, status=status, page=page, per_page=per_page
+            )
+            pages_fetched += 1
             if not items:
                 break
 
             for item in items:
-                if not isinstance(item, dict):
-                    logger.warning("Skipping malformed non-dict NDR item on page=%d: %r", page, item)
-                    continue
-                raw_id = item.get("ndr_id") or item.get("awb")
-                if not raw_id:
-                    logger.warning("Skipping NDR item missing both ndr_id and awb on page=%d", page)
-                    continue
-                ndr_id = str(raw_id)
+                ndr_id = str(item.get("ndr_id") or item.get("awb"))
                 if ndr_id not in seen:
                     seen.add(ndr_id)
                     yield item
 
-            next_page = body.get("next_page")
             if next_page is None:
                 break
-            page = int(next_page) if isinstance(next_page, int) and next_page > page else page + 1
+            page = next_page
 
     async def get_ndr_by_awb(self, api_key: str, awb: str) -> dict[str, Any] | None:
         _, body, _ = await self._request_with_retry(
@@ -380,7 +458,7 @@ class TMSClient:
         )
         return body
 
-    # --- Crash-Safe Idempotent Write-Back Engine ---
+    # --- Crash-Safe Idempotent Write-Back Engine (AUD-02, AUD-03, AUD-37) ---
 
     async def execute_idempotent_write(
         self,
@@ -395,40 +473,59 @@ class TMSClient:
     ) -> TmsOutbox:
         """
         Persists Idempotency-Key in `tms_outbox` BEFORE hitting the TMS.
-        - If the latest outbox row for (tenant, awb, action_type) has the same payload and succeeded,
-          short-circuits with zero extra HTTP calls (dedupes double confirmation).
-        - If the latest row has the same payload and is pending/failed, reuses its exact persisted
-          Idempotency-Key (crash/dropped-response recovery).
-        - If the payload changed (including reverting morning -> evening -> morning), creates a
-          versioned Idempotency-Key so the updated choice is delivered to TMS.
+        - Compares against the latest active delivery write of ANY delivery action type (AUD-03),
+          so `reattempt -> rto -> reattempt` always sends a fresh versioned write to TMS.
+        - Marks older pending/failed delivery writes as `superseded` when a newer intent is confirmed (AUD-02),
+          so background retries never replay an obsolete write after customer cancellation.
+        - Reuses the exact persisted Idempotency-Key for retries of the same pending/failed intent.
         """
         tenant_hash = hash_api_key(api_key)
         target_canonical = canonical_json(payload)
+        is_delivery_action = action_type in DELIVERY_ACTION_TYPES
 
-        prior_rows = (
-            await db.execute(
-                select(TmsOutbox)
-                .where(
-                    TmsOutbox.tenant_key_hash == tenant_hash,
-                    TmsOutbox.awb == awb,
-                    TmsOutbox.action_type == action_type,
-                )
-                .order_by(TmsOutbox.created_at.desc(), TmsOutbox.id.desc())
+        stmt = (
+            select(TmsOutbox)
+            .where(
+                TmsOutbox.tenant_key_hash == tenant_hash,
+                TmsOutbox.awb == awb,
             )
-        ).scalars().all()
+            .order_by(TmsOutbox.created_at.desc(), TmsOutbox.id.desc())
+        )
+        if is_delivery_action:
+            stmt = stmt.where(TmsOutbox.action_type.in_(DELIVERY_ACTION_TYPES))
+        else:
+            stmt = stmt.where(TmsOutbox.action_type == action_type)
 
-        latest = prior_rows[0] if prior_rows else None
-        latest_canonical = canonical_json(latest.request_payload) if latest and isinstance(latest.request_payload, dict) else None
+        prior_rows = (await db.execute(stmt)).scalars().all()
+        latest_active = next(
+            (r for r in prior_rows if r.status not in {"superseded", "rejected"}),
+            None,
+        )
+        latest_canonical = (
+            canonical_json(latest_active.request_payload)
+            if latest_active is not None and isinstance(latest_active.request_payload, dict)
+            else None
+        )
 
-        if latest is not None and latest_canonical == target_canonical:
-            if latest.status == "succeeded":
+        if (
+            latest_active is not None
+            and latest_active.action_type == action_type
+            and latest_canonical == target_canonical
+        ):
+            if latest_active.status == "succeeded":
                 logger.info(
                     "Idempotent short-circuit for awb=%s action=%s key=%s",
-                    awb, action_type, latest.idempotency_key,
+                    awb,
+                    action_type,
+                    latest_active.idempotency_key,
                 )
-                return latest
-            record = latest
+                return latest_active
+            record = latest_active
         else:
+            for row in prior_rows:
+                if row.status in {"pending", "failed"}:
+                    row.status = "superseded"
+
             existing_keys = {r.idempotency_key for r in prior_rows}
             version = len(prior_rows) + 1
             idem_key = make_idempotency_key(
@@ -440,7 +537,8 @@ class TMSClient:
                     tenant_hash, awb, action_type, payload, version=version
                 )
 
-            ts = _next_monotonic_utc(latest.created_at if latest else None)
+            latest_ts = prior_rows[0].created_at if prior_rows else None
+            ts = _next_monotonic_utc(latest_ts)
             record = TmsOutbox(
                 idempotency_key=idem_key,
                 tenant_key_hash=tenant_hash,
@@ -485,10 +583,13 @@ class TMSClient:
             await db.refresh(record)
             return record
         except TMSClientError as exc:
-            record.attempts += 1
+            record.attempts += exc.attempts_used
             record.last_http_status = exc.status_code
             record.last_error = str(exc)
-            record.status = "failed"
+            if exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code != 429:
+                record.status = "rejected"
+            else:
+                record.status = "failed"
             await db.commit()
             await db.refresh(record)
             raise

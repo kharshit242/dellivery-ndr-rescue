@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db.models import Conversation, Message, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import AsyncSessionLocal
 from app.services.orchestrator import NDROrchestrator
+from app.services.safety import redact_for_logs
 from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 
 logger = logging.getLogger("dellivery.poller")
@@ -46,7 +47,13 @@ async def sync_open_ndrs(
                     )
                 ).scalar_one_or_none()
                 if existing_conv is None and shipment.resolution_status != "opted_out":
-                    opening_text, lang = orchestrator.build_opening_message(shipment)
+                    brand_cfg = await orchestrator._get_brand_config(db, shipment.brand)
+                    opening_text, lang = orchestrator.build_opening_message(shipment, brand_cfg)
+                    extra_pii = [
+                        shipment.customer_phone,
+                        shipment.customer_name,
+                        shipment.address_line1,
+                    ]
                     conv = Conversation(
                         shipment_id=shipment.id,
                         awb=shipment.awb,
@@ -63,7 +70,7 @@ async def sync_open_ndrs(
                             conversation_id=conv.id,
                             sender="agent",
                             text=opening_text,
-                            redacted_text=opening_text,
+                            redacted_text=redact_for_logs(opening_text, extra_pii),
                             language=lang,
                         )
                     )

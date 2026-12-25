@@ -6,6 +6,8 @@ export interface OpsMetrics {
   pending_conversations?: number;
   resolved: number;
   rescued: number;
+  rescued_booked?: number;
+  rescue_rate_incl_escalated_pct?: number;
   rto: number;
   escalated: number;
   opted_out: number;
@@ -120,6 +122,7 @@ export interface ShipmentDetail {
     reminder_sent_at: string | null;
     pending_action: Record<string, unknown> | null;
     resolved_at: string | null;
+    chat_token?: string;
   } | null;
   messages: ChatMessage[];
   timeline: TimelineItem[];
@@ -290,8 +293,20 @@ export function humanizeTimelineEvent(ev: TimelineItem): {
       return { title: "Policy Guard Triggered", summary: cleanSummary, tone: "amber" };
     case "opted_out":
       return { title: "Customer Opted Out (STOP)", summary: cleanSummary, tone: "rose" };
+    case "voice_call_simulated":
+      return { title: "Simulated Voice Script (Browser TTS)", summary: cleanSummary, tone: "violet" };
     case "voice_call_initiated":
-      return { title: "Outbound AI Voice Call", summary: cleanSummary, tone: "violet" };
+      return { title: "Simulated Voice Call Preview", summary: cleanSummary, tone: "violet" };
+    case "ops_human_replied":
+      return { title: "Human Ops Replied", summary: cleanSummary, tone: "amber" };
+    case "opt_out_reversed":
+      return { title: "Opt-Out Reversed (Audited)", summary: cleanSummary, tone: "amber" };
+    case "ndr_reopened":
+      return { title: "New Attempt — Shipment Reopened", summary: cleanSummary, tone: "sky" };
+    case "tms_write_retry_succeeded":
+      return { title: "TMS Auto-Retry Succeeded", summary: cleanSummary, tone: "emerald" };
+    case "llm_outage_escalated":
+      return { title: "AI Outage — Escalated to Ops", summary: cleanSummary, tone: "rose" };
     case "pii_phone_revealed":
       return { title: "PII Phone Revealed (Audit)", summary: cleanSummary, tone: "amber" };
     default:
@@ -303,56 +318,251 @@ export function humanizeTimelineEvent(ev: TimelineItem): {
   }
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
-    cache: "no-store",
-  });
+export interface OpsUser {
+  email: string;
+  name: string;
+  role: string;
+}
+
+export interface EvalReport {
+  available?: boolean;
+  model?: string;
+  provider?: string;
+  total_conversations?: number;
+  passed?: number;
+  accuracy_pct?: number;
+  rescued_shipments?: number;
+  pii_leaks?: number;
+  promise_violations?: number;
+  cost_per_rescued_shipment_inr?: number;
+  llm_only_cost_per_rescued_inr?: number;
+  by_language?: Record<string, { passed: number; total: number; accuracy_pct: number }>;
+}
+
+const OPS_TOKEN_KEY = "dellivery_ops_token";
+const OPS_USER_KEY = "dellivery_ops_user";
+const CHAT_TOKENS_KEY = "dellivery_chat_tokens";
+
+export const OPS_AUTH_EXPIRED_EVENT = "dellivery:ops-auth-expired";
+
+export function getOpsToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(OPS_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getOpsUser(): OpsUser | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(OPS_USER_KEY);
+    return raw ? (JSON.parse(raw) as OpsUser) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setOpsSession(token: string, user: OpsUser): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(OPS_TOKEN_KEY, token);
+    window.sessionStorage.setItem(OPS_USER_KEY, JSON.stringify(user));
+  } catch {}
+}
+
+export function clearOpsSession(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(OPS_TOKEN_KEY);
+    window.sessionStorage.removeItem(OPS_USER_KEY);
+  } catch {}
+}
+
+export function saveChatToken(convId: string, token: string): void {
+  if (typeof window === "undefined" || !convId || !token) return;
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_TOKENS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    map[convId] = token;
+    window.sessionStorage.setItem(CHAT_TOKENS_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+export function getChatToken(convId: string): string | null {
+  if (typeof window === "undefined" || !convId) return null;
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_TOKENS_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, string>;
+    return map[convId] || null;
+  } catch {
+    return null;
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export function parseApiErrorMessage(status: number, rawBody: string): string {
+  const trimmed = (rawBody || "").trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { detail?: unknown; message?: string };
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        return parsed.detail.trim();
+      }
+      if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+        const first = parsed.detail[0] as { msg?: string; loc?: unknown[] };
+        if (first?.msg) {
+          const field = Array.isArray(first.loc) ? String(first.loc[first.loc.length - 1] ?? "") : "";
+          return field ? `${field}: ${first.msg}` : first.msg;
+        }
+      }
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      // Fall through to plain text if short and non-HTML
+      if (!trimmed.startsWith("<") && trimmed.length <= 200) {
+        return trimmed;
+      }
+    }
+  }
+  if (status === 401) return "Session expired or authentication required. Please sign in.";
+  if (status === 403) return "This action is not permitted by policy.";
+  if (status === 404) return "Requested record was not found.";
+  if (status === 413) return "Request payload is too large.";
+  if (status === 429) return "Too many requests. Please wait a moment and try again.";
+  if (status >= 500) return "Service is temporarily unavailable. Please try again shortly.";
+  return `Request failed (HTTP ${status}).`;
+}
+
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit & { chatToken?: string | null; skipAuthHeader?: boolean }
+): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+
+  if (!init?.skipAuthHeader) {
+    const opsToken = getOpsToken();
+    if (opsToken && !headers.Authorization) {
+      headers.Authorization = `Bearer ${opsToken}`;
+    }
+  }
+  if (init?.chatToken) {
+    headers["X-Chat-Token"] = init.chatToken;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      headers,
+      cache: "no-store",
+    });
+  } catch {
+    throw new ApiError(0, "Unable to reach the server. Check your connection and retry.");
+  }
+
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`API ${res.status}: ${text}`);
+    if (res.status === 401 && path.startsWith("/api/ops/") && path !== "/api/ops/auth/login") {
+      clearOpsSession();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(OPS_AUTH_EXPIRED_EVENT));
+      }
+    }
+    throw new ApiError(res.status, parseApiErrorMessage(res.status, text));
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  login: async (email: string, password: string) => {
+    const res = await apiFetch<{
+      access_token: string;
+      token_type: string;
+      expires_in: number;
+      user: OpsUser;
+    }>("/api/ops/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+      skipAuthHeader: true,
+    });
+    setOpsSession(res.access_token, res.user);
+    return res;
+  },
+
+  getMe: () => apiFetch<OpsUser>("/api/ops/auth/me"),
+
   getMetrics: () => apiFetch<OpsMetrics>("/api/ops/metrics"),
+
+  getEvalReport: () => apiFetch<EvalReport>("/api/ops/eval-report"),
 
   listShipments: (params: Record<string, string>) => {
     const qs = new URLSearchParams(
       Object.entries(params).filter(([, v]) => v && v !== "all")
     ).toString();
-    return apiFetch<{ items: ShipmentSummary[]; count: number; total_matching?: number }>(
-      `/api/ops/shipments${qs ? `?${qs}` : ""}`
-    );
+    return apiFetch<{
+      items: ShipmentSummary[];
+      count: number;
+      total_matching?: number;
+      offset?: number;
+      limit?: number;
+    }>(`/api/ops/shipments${qs ? `?${qs}` : ""}`);
   },
 
-  getShipmentDetail: (awb: string, revealPhone = false) =>
-    apiFetch<ShipmentDetail>(
-      `/api/ops/shipments/${encodeURIComponent(awb)}?reveal_phone=${revealPhone}`
+  getShipmentDetail: async (awb: string) => {
+    const res = await apiFetch<ShipmentDetail>(`/api/ops/shipments/${encodeURIComponent(awb)}`);
+    if (res.conversation?.id && res.conversation?.chat_token) {
+      saveChatToken(res.conversation.id, res.conversation.chat_token);
+    }
+    return res;
+  },
+
+  revealPhone: (awb: string) =>
+    apiFetch<{ awb: string; customer_phone: string; phone_masked: boolean; revealed_by: string }>(
+      `/api/ops/shipments/${encodeURIComponent(awb)}/reveal-phone`,
+      { method: "POST" }
     ),
 
   syncNow: (maxPages = 1, autoStart = false) =>
-    apiFetch<{ status: string; ingested: number; started: number }>("/api/ops/sync-now", {
-      method: "POST",
-      body: JSON.stringify({ max_pages: maxPages, auto_start_conversations: autoStart }),
-    }),
-
-  toggleTakeover: (convId: string, mode: "ai" | "human", agentName = "Fatima (NDR Desk)") =>
-    apiFetch<{ conversation_id: string; mode: "ai" | "human" }>(
-      `/api/ops/conversations/${convId}/takeover`,
-      { method: "POST", body: JSON.stringify({ mode, agent_name: agentName }) }
+    apiFetch<{ status: string; ingested: number; skipped?: number; started: number }>(
+      "/api/ops/sync-now",
+      {
+        method: "POST",
+        body: JSON.stringify({ max_pages: maxPages, auto_start_conversations: autoStart }),
+      }
     ),
 
-  sendHumanReply: (convId: string, text: string, agentName = "Fatima (NDR Desk)") =>
+  toggleTakeover: (convId: string, mode: "ai" | "human") =>
+    apiFetch<{ conversation_id: string; mode: "ai" | "human" }>(
+      `/api/ops/conversations/${convId}/takeover`,
+      { method: "POST", body: JSON.stringify({ mode }) }
+    ),
+
+  sendHumanReply: (convId: string, text: string) =>
     apiFetch<ChatMessage>(`/api/ops/conversations/${convId}/reply`, {
       method: "POST",
-      body: JSON.stringify({ text, agent_name: agentName }),
+      body: JSON.stringify({ text }),
     }),
+
+  undoOptOut: (convId: string, reason: string) =>
+    apiFetch<{ conversation_id: string; opted_out: boolean; status: string }>(
+      `/api/ops/conversations/${convId}/undo-opt-out`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
 
   sendReminder: (convId: string) =>
     apiFetch<{ sent: boolean; messages: { text: string }[] }>(
@@ -361,9 +571,10 @@ export const api = {
     ),
 
   triggerVoiceCall: (convId: string) =>
-    apiFetch<VoiceCallResponse>(`/api/ops/conversations/${convId}/voice-call`, {
-      method: "POST",
-    }),
+    apiFetch<VoiceCallResponse & { simulated?: boolean }>(
+      `/api/ops/conversations/${convId}/voice-call`,
+      { method: "POST" }
+    ),
 
   manualTmsAction: (awb: string, payload: Record<string, unknown>) =>
     apiFetch<{ status: string; action: string; idempotency_key: string }>(
@@ -379,24 +590,38 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  createSandboxNdrChat: (reasonCode: string, language: string, customerName: string) =>
-    apiFetch<{ awb: string; conversation_id: string; messages: { text: string }[] }>(
-      "/api/chat/sandbox-ndr",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          reason_code: reasonCode,
-          language,
-          customer_name: customerName,
-        }),
-      }
-    ),
+  createSandboxNdrChat: async (reasonCode: string, language: string, customerName: string) => {
+    const res = await apiFetch<{
+      awb: string;
+      conversation_id: string;
+      chat_token: string;
+      messages: { text: string }[];
+    }>("/api/chat/sandbox-ndr", {
+      method: "POST",
+      body: JSON.stringify({
+        reason_code: reasonCode,
+        language,
+        customer_name: customerName,
+      }),
+    });
+    if (res.conversation_id && res.chat_token) {
+      saveChatToken(res.conversation_id, res.chat_token);
+    }
+    return res;
+  },
 
-  startChatForAwb: (awb: string) =>
-    apiFetch<{ awb: string; conversation_id: string; resumed: boolean }>(
-      `/api/chat/start/${encodeURIComponent(awb)}`,
-      { method: "POST" }
-    ),
+  startChatForAwb: async (awb: string) => {
+    const res = await apiFetch<{
+      awb: string;
+      conversation_id: string;
+      chat_token?: string;
+      resumed: boolean;
+    }>(`/api/chat/start/${encodeURIComponent(awb)}`, { method: "POST" });
+    if (res.conversation_id && res.chat_token) {
+      saveChatToken(res.conversation_id, res.chat_token);
+    }
+    return res;
+  },
 
   getChatThread: (convId: string) =>
     apiFetch<{
@@ -411,11 +636,12 @@ export const api = {
       detected_language: string;
       opted_out: boolean;
       messages: ChatMessage[];
-    }>(`/api/chat/${convId}`),
+    }>(`/api/chat/${convId}`, { chatToken: getChatToken(convId) }),
 
   sendCustomerMessage: (convId: string, text: string) =>
     apiFetch<{ messages: { text: string }[] }>(`/api/chat/${convId}/messages`, {
       method: "POST",
       body: JSON.stringify({ text }),
+      chatToken: getChatToken(convId),
     }),
 };

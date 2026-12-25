@@ -73,6 +73,35 @@ function getTimelineDotColor(
   return DOT_COLORS[tone];
 }
 
+function getDefaultIstReattemptDate(): string {
+  const now = new Date();
+  for (let offset = 1; offset <= 3; offset++) {
+    const candidate = new Date(now.getTime() + offset * 86400000);
+    const weekday = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Kolkata",
+      weekday: "short",
+    }).format(candidate);
+    if (weekday !== "Sun") {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(candidate);
+    }
+  }
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(now.getTime() + 86400000));
+}
+
+const PAGE_SIZE = 50;
+const LOAD_MORE_STEP = 100;
+const PHONE_REVEAL_TTL_MS = 60_000;
+
 interface Props {
   onOpenCustomerChat: (convId: string, awb: string) => void;
 }
@@ -81,9 +110,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const [metrics, setMetrics] = useState<OpsMetrics | null>(null);
   const [shipments, setShipments] = useState<ShipmentSummary[]>([]);
   const [totalMatching, setTotalMatching] = useState(0);
-  const [queueLimit, setQueueLimit] = useState(50);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [staleData, setStaleData] = useState(false);
 
-  const [selectedAwb, setSelectedAwb] = useState<string | null>(null);
+  const [selectedAwb, setSelectedAwb] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("awb");
+  });
   const [detail, setDetail] = useState<ShipmentDetail | null>(null);
   const [rightTab, setRightTab] = useState<"timeline" | "details" | "action" | "outbox">("timeline");
 
@@ -92,6 +127,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const [reasonFilter, setReasonFilter] = useState("all");
   const [langFilter, setLangFilter] = useState("all");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
 
   const [syncing, setSyncing] = useState(false);
@@ -101,92 +137,176 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const [chatInput, setChatInput] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
   const sendingRef = useRef(false);
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const prevMsgCountRef = useRef(0);
+  const prevDetailAwbRef = useRef<string | null>(null);
+  const forceScrollNextRef = useRef(false);
+  const loadedCountRef = useRef(PAGE_SIZE);
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Sticky per-shipment phone reveal (60s TTL across 6s polls — AUD-25)
+  const [revealedPhones, setRevealedPhones] = useState<Record<string, string>>({});
+  const revealTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const tempSeqRef = useRef(0);
+  const [revealingPhone, setRevealingPhone] = useState(false);
 
   const [voiceCall, setVoiceCall] = useState<VoiceCallResponse | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Manual TMS override state
+  // Manual TMS override state (IST-safe default date — AUD-32)
   const [manualAction, setManualAction] = useState<"reattempt" | "address_update" | "prepaid" | "rto">("reattempt");
-  const [manualDate, setManualDate] = useState(() => {
-    const d = new Date(Date.now() + 86400000);
-    if (d.getDay() === 0) d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  });
+  const [manualDate, setManualDate] = useState<string>(getDefaultIstReattemptDate);
   const [manualSlot, setManualSlot] = useState<"morning" | "afternoon" | "evening">("evening");
   const [manualLine1, setManualLine1] = useState("");
   const [manualLandmark, setManualLandmark] = useState("");
   const [manualPincode, setManualPincode] = useState("");
+  const [manualError, setManualError] = useState<string | null>(null);
   const [confirmRtoArmed, setConfirmRtoArmed] = useState(false);
   const [manualSubmitting, setManualSubmitting] = useState(false);
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3800);
+    setTimeout(() => setToast(null), 4000);
   }, []);
 
-  const loadListAndMetrics = useCallback(async () => {
-    const [m, list] = await Promise.all([
-      api.getMetrics(),
-      api.listShipments({
-        status: statusFilter,
-        contact_state: contactFilter,
-        reason_code: reasonFilter,
-        language: langFilter,
-        q: search,
-        limit: String(queueLimit),
-      }),
-    ]);
-    setMetrics(m);
-    setShipments(list.items);
-    setTotalMatching(list.total_matching ?? list.count);
-    setSelectedAwb((prev) => prev ?? (list.items.length > 0 ? list.items[0].awb : null));
-  }, [statusFilter, contactFilter, reasonFilter, langFilter, search, queueLimit]);
+  // Debounce search by 300ms so typing doesn't spam API calls (AUD-30)
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(t);
+  }, [search]);
 
-  const loadDetail = useCallback(async (awb: string, revealPhone = false, force = false) => {
+  const loadMetrics = useCallback(async () => {
+    try {
+      const m = await api.getMetrics();
+      setMetrics(m);
+      setStaleData(false);
+    } catch (err) {
+      setStaleData(true);
+      setApiError(err instanceof Error ? err.message : "Failed to load KPI metrics.");
+    }
+  }, []);
+
+  const loadQueue = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const limitToFetch = Math.min(Math.max(PAGE_SIZE, loadedCountRef.current), 500);
+      try {
+        const list = await api.listShipments({
+          status: statusFilter,
+          contact_state: contactFilter,
+          reason_code: reasonFilter,
+          language: langFilter,
+          q: debouncedSearch,
+          limit: String(limitToFetch),
+          offset: "0",
+        });
+        setShipments((prev) => {
+          if (opts?.silent && prev.length > limitToFetch) {
+            const refreshedByAwb = new Map(list.items.map((x) => [x.awb, x]));
+            const tail = prev.slice(limitToFetch).filter((x) => !refreshedByAwb.has(x.awb));
+            return [...list.items, ...tail];
+          }
+          return list.items;
+        });
+        setTotalMatching(list.total_matching ?? list.count);
+        setSelectedAwb((prev) => prev ?? (list.items.length > 0 ? list.items[0].awb : null));
+        setApiError(null);
+        setStaleData(false);
+      } catch (err) {
+        setStaleData(true);
+        setApiError(err instanceof Error ? err.message : "Failed to load shipment queue.");
+      } finally {
+        setInitialLoading(false);
+      }
+    },
+    [statusFilter, contactFilter, reasonFilter, langFilter, debouncedSearch]
+  );
+
+  const loadListAndMetrics = useCallback(async () => {
+    await Promise.all([loadMetrics(), loadQueue({ silent: true })]);
+  }, [loadMetrics, loadQueue]);
+
+  const loadDetail = useCallback(async (awb: string, force = false) => {
     if (!force && sendingRef.current) return;
-    const d = await api.getShipmentDetail(awb, revealPhone);
-    if (!force && sendingRef.current) return;
-    setDetail(d);
+    try {
+      const d = await api.getShipmentDetail(awb);
+      if (!force && sendingRef.current) return;
+      setDetail(d);
+    } catch (err) {
+      if (force) {
+        setApiError(err instanceof Error ? err.message : `Failed to load shipment ${awb}.`);
+      }
+    }
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      api.getMetrics(),
-      api.listShipments({
+    api
+      .getMetrics()
+      .then((m) => {
+        if (!cancelled) {
+          setMetrics(m);
+          setStaleData(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setStaleData(true);
+          setApiError(err instanceof Error ? err.message : "Failed to load KPI metrics.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    loadedCountRef.current = PAGE_SIZE;
+    let cancelled = false;
+    api
+      .listShipments({
         status: statusFilter,
         contact_state: contactFilter,
         reason_code: reasonFilter,
         language: langFilter,
-        q: search,
-        limit: String(queueLimit),
-      }),
-    ])
-      .then(([m, list]) => {
+        q: debouncedSearch,
+        limit: String(PAGE_SIZE),
+        offset: "0",
+      })
+      .then((list) => {
         if (cancelled) return;
-        setMetrics(m);
         setShipments(list.items);
         setTotalMatching(list.total_matching ?? list.count);
         setSelectedAwb((prev) => prev ?? (list.items.length > 0 ? list.items[0].awb : null));
+        setApiError(null);
+        setStaleData(false);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (cancelled) return;
+        setStaleData(true);
+        setApiError(err instanceof Error ? err.message : "Failed to load shipment queue.");
+      })
+      .finally(() => {
+        if (!cancelled) setInitialLoading(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [statusFilter, contactFilter, reasonFilter, langFilter, search, queueLimit]);
+  }, [statusFilter, contactFilter, reasonFilter, langFilter, debouncedSearch]);
 
   useEffect(() => {
     if (!selectedAwb) return;
     let cancelled = false;
     api
-      .getShipmentDetail(selectedAwb, false)
+      .getShipmentDetail(selectedAwb)
       .then((d) => {
         if (!cancelled) setDetail(d);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setApiError(err instanceof Error ? err.message : `Failed to load shipment ${selectedAwb}.`);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -194,19 +314,40 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
 
   useEffect(() => {
     const t = setInterval(() => {
-      loadListAndMetrics().catch(() => {});
+      loadListAndMetrics();
       if (selectedAwb && !sendingRef.current) {
-        loadDetail(selectedAwb, false, false).catch(() => {});
+        loadDetail(selectedAwb, false);
       }
     }, 6000);
     return () => clearInterval(t);
   }, [loadListAndMetrics, loadDetail, selectedAwb]);
 
+  // Smart container-only scroll (never hijacks mobile viewport — AUD-24)
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [detail?.messages.length, sendingReply]);
+    const el = chatScrollRef.current;
+    const awb = detail?.shipment.awb ?? null;
+    const msgCount = detail?.messages.length ?? 0;
+    const awbChanged = prevDetailAwbRef.current !== awb;
+    const msgAdded = msgCount > prevMsgCountRef.current;
 
-  // Close popovers on outside click
+    prevDetailAwbRef.current = awb;
+    prevMsgCountRef.current = msgCount;
+
+    if (!el) return;
+    if (awbChanged || forceScrollNextRef.current) {
+      forceScrollNextRef.current = false;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (msgAdded) {
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (dist < 140) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }, [detail?.shipment.awb, detail?.messages.length]);
+
+  // Close popovers on outside click or Escape key (AUD-34)
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -217,21 +358,102 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         setMoreMenuOpen(false);
       }
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setFilterOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
     document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClick);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
+  // Reset all per-shipment drafts on selection to prevent wrong-customer actions (AUD-12, AUD-31)
   const handleSelectShipment = (awb: string) => {
+    if (awb !== selectedAwb) {
+      setChatInput("");
+      setManualLine1("");
+      setManualLandmark("");
+      setManualPincode("");
+      setManualError(null);
+      setManualDate(getDefaultIstReattemptDate());
+    }
     setSelectedAwb(awb);
     setVoiceCall(null);
     setConfirmRtoArmed(false);
     setMoreMenuOpen(false);
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      params.set("tab", "ops");
+      params.set("awb", awb);
+      window.history.replaceState({}, "", `${window.location.pathname}?${params.toString()}`);
+    }
+  };
+
+  // Offset-based pagination so queues past 500 shipments load cleanly (AUD-17)
+  const handleLoadMore = async () => {
+    if (loadingMore || shipments.length >= totalMatching) return;
+    setLoadingMore(true);
+    setApiError(null);
+    try {
+      const list = await api.listShipments({
+        status: statusFilter,
+        contact_state: contactFilter,
+        reason_code: reasonFilter,
+        language: langFilter,
+        q: debouncedSearch,
+        limit: String(LOAD_MORE_STEP),
+        offset: String(shipments.length),
+      });
+      setShipments((prev) => {
+        const seen = new Set(prev.map((x) => x.awb));
+        const merged = [...prev, ...list.items.filter((x) => !seen.has(x.awb))];
+        loadedCountRef.current = merged.length;
+        return merged;
+      });
+      setTotalMatching(list.total_matching ?? totalMatching);
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : "Failed to load more shipments.");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const handleRevealPhone = async (awb: string) => {
+    if (revealingPhone) return;
+    setRevealingPhone(true);
+    try {
+      const res = await api.revealPhone(awb);
+      if (revealTimersRef.current[awb]) {
+        clearTimeout(revealTimersRef.current[awb]);
+      }
+      setRevealedPhones((prev) => ({ ...prev, [awb]: res.customer_phone }));
+      revealTimersRef.current[awb] = setTimeout(() => {
+        setRevealedPhones((prev) => {
+          if (!(awb in prev)) return prev;
+          const next = { ...prev };
+          delete next[awb];
+          return next;
+        });
+        delete revealTimersRef.current[awb];
+      }, PHONE_REVEAL_TTL_MS);
+      flash("Phone revealed for 60s (audit logged)");
+      await loadDetail(awb, true);
+    } catch (e) {
+      flash(e instanceof Error ? e.message : "Could not reveal phone number.");
+    } finally {
+      setRevealingPhone(false);
+    }
   };
 
   const handleSyncNow = async () => {
     setSyncing(true);
     try {
-      const res = await api.syncNow(1, false);
+      const res = await api.syncNow(2, false);
       setLastSyncedAt(new Date().toISOString());
       flash(`Pulled ${res.ingested} latest NDRs from TMS sandbox`);
       await loadListAndMetrics();
@@ -247,7 +469,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       await api.startChatForAwb(awb);
       flash(`AI WhatsApp outreach started for ${awb}`);
       await loadListAndMetrics();
-      await loadDetail(awb, false, true);
+      await loadDetail(awb, true);
     } catch (e) {
       flash(e instanceof Error ? e.message : "Could not start outreach");
     }
@@ -256,14 +478,18 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const handleTakeoverToggle = async () => {
     if (!detail?.conversation) return;
     const nextMode = detail.conversation.mode === "ai" ? "human" : "ai";
-    await api.toggleTakeover(detail.conversation.id, nextMode);
-    flash(
-      nextMode === "human"
-        ? "Human Ops took over · AI auto-replies paused"
-        : "Handed back to Dellivery AI · auto-replies resumed"
-    );
-    await loadDetail(detail.shipment.awb, false, true);
-    await loadListAndMetrics();
+    try {
+      await api.toggleTakeover(detail.conversation.id, nextMode);
+      flash(
+        nextMode === "human"
+          ? "Human Ops took over · AI auto-replies paused"
+          : "Handed back to Dellivery AI · auto-replies resumed"
+      );
+      await loadDetail(detail.shipment.awb, true);
+      await loadListAndMetrics();
+    } catch (e) {
+      flash(e instanceof Error ? e.message : "Could not change takeover mode.");
+    }
   };
 
   const handleHumanReply = async () => {
@@ -272,7 +498,8 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
 
     const convId = detail.conversation.id;
     const awb = detail.shipment.awb;
-    const tempId = `temp-${Date.now()}`;
+    tempSeqRef.current += 1;
+    const tempId = `temp-${tempSeqRef.current}`;
     const optimistic: ChatMessage = {
       id: tempId,
       sender: "human_ops",
@@ -281,13 +508,14 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     };
 
     sendingRef.current = true;
+    forceScrollNextRef.current = true;
     setSendingReply(true);
     setChatInput("");
     setDetail((prev) => (prev ? { ...prev, messages: [...prev.messages, optimistic] } : prev));
 
     try {
       await api.sendHumanReply(convId, trimmed);
-      await loadDetail(awb, false, true);
+      await loadDetail(awb, true);
       await loadListAndMetrics();
     } catch (e) {
       setDetail((prev) =>
@@ -304,14 +532,36 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const handleReminder = async () => {
     if (!detail?.conversation) return;
     setMoreMenuOpen(false);
-    const res = await api.sendReminder(detail.conversation.id);
-    flash(
-      res.sent
-        ? "Sent 1 polite reminder (1/1 cap used)"
-        : "Reminder cap (1/1) reached · escalated to Ops desk"
+    try {
+      const res = await api.sendReminder(detail.conversation.id);
+      flash(
+        res.sent
+          ? "Sent 1 polite reminder (1/1 cap used)"
+          : "Reminder cap (1/1) reached · escalated to Ops desk"
+      );
+      await loadDetail(detail.shipment.awb, true);
+      await loadListAndMetrics();
+    } catch (e) {
+      flash(e instanceof Error ? e.message : "Failed to send reminder.");
+    }
+  };
+
+  const handleUndoOptOut = async () => {
+    if (!detail?.conversation) return;
+    setMoreMenuOpen(false);
+    const reason = window.prompt(
+      "Enter audited reason for reversing STOP opt-out (customer must have explicitly re-consented):",
+      "Customer confirmed re-consent on support call"
     );
-    await loadDetail(detail.shipment.awb, false, true);
-    await loadListAndMetrics();
+    if (!reason || reason.trim().length < 3) return;
+    try {
+      await api.undoOptOut(detail.conversation.id, reason.trim());
+      flash("Opt-out reversed (audit logged)");
+      await loadDetail(detail.shipment.awb, true);
+      await loadListAndMetrics();
+    } catch (e) {
+      flash(e instanceof Error ? e.message : "Could not reverse opt-out.");
+    }
   };
 
   const handleVoiceCall = async () => {
@@ -319,7 +569,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     try {
       const res = await api.triggerVoiceCall(detail.conversation.id);
       setVoiceCall(res);
-      flash(`Outbound AI Voice Call initiated (${res.voice_locale})`);
+      flash(`Playing simulated voice script (${res.voice_locale} · browser TTS only, no call placed)`);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(res.script);
@@ -327,18 +577,31 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         utter.rate = 0.96;
         window.speechSynthesis.speak(utter);
       }
-      await loadDetail(detail.shipment.awb, false, true);
+      await loadDetail(detail.shipment.awb, true);
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Voice escalation blocked");
+      flash(e instanceof Error ? e.message : "Voice preview blocked");
     }
   };
 
   const handleManualAction = async () => {
     if (!detail) return;
-    if (manualAction === "rto" && !confirmRtoArmed) {
+    setManualError(null);
+
+    if (manualAction === "reattempt") {
+      if (!manualDate) {
+        setManualError("Please choose a re-attempt date.");
+        return;
+      }
+    } else if (manualAction === "address_update") {
+      if (!manualLine1.trim() || !manualLandmark.trim() || !/^[1-9]\d{5}$/.test(manualPincode.trim())) {
+        setManualError("Please enter house/street address, nearby landmark, and a valid 6-digit pincode.");
+        return;
+      }
+    } else if (manualAction === "rto" && !confirmRtoArmed) {
       setConfirmRtoArmed(true);
       return;
     }
+
     setManualSubmitting(true);
     try {
       const payload: Record<string, unknown> = { action: manualAction };
@@ -346,20 +609,28 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         payload.date = manualDate;
         payload.slot = manualSlot;
       } else if (manualAction === "address_update") {
-        payload.line1 = manualLine1;
-        payload.landmark = manualLandmark;
-        payload.pincode = manualPincode;
+        payload.line1 = manualLine1.trim();
+        payload.landmark = manualLandmark.trim();
+        payload.pincode = manualPincode.trim();
         payload.city = detail.shipment.address.city;
       } else if (manualAction === "rto") {
         payload.reason = "Confirmed by NDR ops agent";
       }
       const res = await api.manualTmsAction(detail.shipment.awb, payload);
       setConfirmRtoArmed(false);
+      setManualError(null);
+      if (manualAction === "address_update") {
+        setManualLine1("");
+        setManualLandmark("");
+        setManualPincode("");
+      }
       flash(`TMS ${formatActionLabel(res.action)} saved (Key: ${res.idempotency_key.slice(0, 12)}…)`);
-      await loadDetail(detail.shipment.awb, false, true);
+      await loadDetail(detail.shipment.awb, true);
       await loadListAndMetrics();
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Manual TMS action failed");
+      const msg = e instanceof Error ? e.message : "Manual TMS action failed.";
+      setManualError(msg);
+      flash(msg);
     } finally {
       setManualSubmitting(false);
     }
@@ -636,6 +907,28 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       </div>
 
       {/* 3-Pane Full-Height Workspace */}
+      {apiError && (
+        <div
+          role="alert"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[rgba(244,63,94,0.35)] bg-[rgba(244,63,94,0.12)] px-4 py-2 text-xs text-[#FDA4AF]"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {apiError}
+              {staleData && shipments.length > 0 ? " (Showing cached data)" : ""}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadListAndMetrics()}
+            className="rounded border border-[rgba(244,63,94,0.4)] px-2.5 py-0.5 text-[11px] font-semibold text-[#FAFAFA] hover:bg-[rgba(244,63,94,0.2)] min-h-[26px]"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <div className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col lg:flex-row">
         {/* LEFT PANE: Compact Queue Sidebar (w-[264px]) */}
         <aside className="flex flex-col border-b border-[#27272A] lg:w-[264px] lg:shrink-0 lg:border-b-0 lg:border-r lg:border-[#27272A] bg-[#09090B] min-h-[340px] lg:min-h-0">
@@ -643,12 +936,12 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           <div className="relative shrink-0 border-b border-[#27272A] p-2.5" ref={filterPopoverRef}>
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#71717A]" />
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#A1A1AA]" />
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search AWB, brand…"
-                  className="w-full rounded-md border border-[#27272A] bg-[#18181B] py-1.5 pl-8 pr-2.5 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
+                  aria-label="Search shipments by AWB, brand, or customer" placeholder="Search AWB, brand…"
+                  className="w-full rounded-md border border-[#27272A] bg-[#18181B] py-1.5 pl-8 pr-2.5 text-xs text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#14B8A6] focus:outline-none"
                 />
               </div>
 
@@ -716,7 +1009,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </div>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-[#71717A]">Outreach</span>
+                  <span className="text-[11px] text-[#A1A1AA]">Outreach</span>
                   <select
                     value={contactFilter}
                     onChange={(e) => setContactFilter(e.target.value)}
@@ -729,7 +1022,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-[#71717A]">Status</span>
+                  <span className="text-[11px] text-[#A1A1AA]">Status</span>
                   <select
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value)}
@@ -746,7 +1039,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-[#71717A]">Reason</span>
+                  <span className="text-[11px] text-[#A1A1AA]">Reason</span>
                   <select
                     value={reasonFilter}
                     onChange={(e) => setReasonFilter(e.target.value)}
@@ -762,7 +1055,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-[#71717A]">Language</span>
+                  <span className="text-[11px] text-[#A1A1AA]">Language</span>
                   <select
                     value={langFilter}
                     onChange={(e) => setLangFilter(e.target.value)}
@@ -782,8 +1075,8 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           {/* Queue Cards */}
           <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#1F1F23]">
             {shipments.length === 0 && (
-              <div className="p-5 text-center text-xs text-[#71717A]">
-                No shipments match. Click the Sync icon above or clear filters.
+              <div className="p-5 text-center text-xs text-[#A1A1AA]">
+                {initialLoading ? "Loading shipments…" : apiError ? "Unable to load shipments. Click Retry above." : "No shipments match. Click the Sync icon above or clear filters."}
               </div>
             )}
 
@@ -848,9 +1141,9 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                   </div>
 
                   <div className="mt-1 flex items-center justify-between gap-1.5 text-[10px]">
-                    <span className="truncate text-[#71717A] tabular-nums">{secondaryMeta}</span>
+                    <span className="truncate text-[#A1A1AA] tabular-nums">{secondaryMeta}</span>
                     {s.last_message_at && (
-                      <span className="shrink-0 text-[#71717A] tabular-nums">
+                      <span className="shrink-0 text-[#A1A1AA] tabular-nums">
                         {formatRelativeTime(s.last_message_at)}
                       </span>
                     )}
@@ -861,17 +1154,18 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           </div>
 
           {/* Queue Footer */}
-          <div className="shrink-0 flex items-center justify-between border-t border-[#27272A] bg-[#09090B] px-3 py-2 text-[10px] font-medium text-[#71717A] tabular-nums">
+          <div className="shrink-0 flex items-center justify-between border-t border-[#27272A] bg-[#09090B] px-3 py-2 text-[10px] font-medium text-[#A1A1AA] tabular-nums">
             <span>
               SHOWING {shipments.length} OF {totalMatching}
             </span>
             {shipments.length < totalMatching && (
               <button
                 type="button"
-                onClick={() => setQueueLimit((n) => n + 100)}
-                className="rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10px] font-semibold text-[#F4F4F5] hover:bg-[#27272A] transition"
+                onClick={handleLoadMore}
+                disabled={loadingMore}
+                className="rounded border border-[#27272A] bg-[#18181B] px-2.5 py-1 text-[10px] font-semibold text-[#F4F4F5] hover:bg-[#27272A] disabled:opacity-50 transition min-h-[28px]"
               >
-                Load All
+                {loadingMore ? "Loading…" : `Load More (+${Math.min(LOAD_MORE_STEP, totalMatching - shipments.length)})`}
               </button>
             )}
           </div>
@@ -880,7 +1174,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         {/* CENTER PANE: Conversation Stream (flex-1 min-w-0) */}
         <section className="flex flex-1 min-w-0 flex-col bg-[#111216] min-h-[480px] lg:min-h-0">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-8 text-xs text-[#71717A]">
+            <div className="flex flex-1 items-center justify-center p-8 text-xs text-[#A1A1AA]">
               Select a shipment from the queue to inspect conversation and take action.
             </div>
           ) : (
@@ -951,17 +1245,13 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         type="button"
                         onClick={handleVoiceCall}
                         disabled={isOptedOut}
-                        title={
-                          voiceRecommended
-                            ? "Recommended fallback: initiate outbound multilingual AI voice call"
-                            : "Outbound AI voice call fallback (primarily for unresponsive customers)"
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] disabled:opacity-40 transition"
+                        title="Preview simulated outbound voice script via browser TTS (no real phone call is placed)"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] disabled:opacity-40 transition min-h-[28px]"
                       >
                         <PhoneCall
                           className={`h-3.5 w-3.5 ${voiceRecommended ? "text-[#14B8A6]" : "text-[#A1A1AA]"}`}
                         />{" "}
-                        Voice Call
+                        Voice Preview
                       </button>
 
                       {/* Overflow Menu (Remind/Escalate + Test in Simulator) */}
@@ -974,6 +1264,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </button>
+                            {isOptedOut && (
+                              <button
+                                type="button"
+                                onClick={handleUndoOptOut}
+                                className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#FBBF24] hover:bg-[#27272A]"
+                              >
+                                <span>Reverse Opt-Out (Audited)</span>
+                              </button>
+                            )}
 
                         {moreMenuOpen && (
                           <div className="absolute right-0 top-9 z-40 w-52 rounded-lg border border-[#27272A] bg-[#18181B] p-1 shadow-2xl text-xs">
@@ -981,7 +1280,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                               type="button"
                               onClick={handleReminder}
                               disabled={isEscalated || isTerminalChat}
-                              className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#F4F4F5] hover:bg-[#27272A] disabled:cursor-not-allowed disabled:text-[#71717A] disabled:hover:bg-transparent"
+                              className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#F4F4F5] hover:bg-[#27272A] disabled:cursor-not-allowed disabled:text-[#A1A1AA] disabled:hover:bg-transparent"
                             >
                               <span className="inline-flex items-center gap-2">
                                 <Bell className="h-3.5 w-3.5 text-[#A1A1AA]" />
@@ -1034,7 +1333,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-[#FAFAFA] tabular-nums">
                       <Volume2 className="h-3.5 w-3.5 text-[#14B8A6]" />
-                      Outbound AI Voice Call ({voiceCall.voice_locale}) → {voiceCall.customer_phone_masked}
+                      Simulated Voice Script (Browser TTS) ({voiceCall.voice_locale}) → {voiceCall.customer_phone_masked}
                     </span>
                     <button
                       type="button"
@@ -1049,7 +1348,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               )}
 
               {/* Scrollable Transcript (Maximized Breathing Room) */}
-              <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
+              <div ref={chatScrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
                 {chatFeed.length === 0 && (
                   <div className="mx-auto mt-12 max-w-sm rounded-lg border border-[#27272A] bg-[#18181B] p-4 text-center text-xs text-[#A1A1AA]">
                     No chat messages yet. Click <strong className="text-[#FAFAFA]">Start AI Outreach</strong> above to initiate contact.
@@ -1107,7 +1406,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           </span>
                           <span
                             className={`font-normal normal-case tabular-nums ${
-                              isHuman ? "text-[#A1A1AA]" : "text-[#71717A]"
+                              isHuman ? "text-[#A1A1AA]" : "text-[#A1A1AA]"
                             }`}
                           >
                             {formatISTTime(m.created_at)}
@@ -1122,7 +1421,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 {sendingReply && (
                   <div className="text-[11px] italic text-[#A1A1AA]">Sending Human Ops reply…</div>
                 )}
-                <div ref={chatEndRef} />
+                
               </div>
 
               {/* Single-Row Sticky Bottom Human Ops Composer */}
@@ -1145,8 +1444,8 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           }
                         }}
                         title="Sending a manual reply pauses AI auto-replies automatically"
-                        placeholder="Type reply as Human Ops (sending pauses AI automatically)…"
-                        className="flex-1 rounded-lg border border-[#27272A] bg-[#18181B] px-3.5 py-2 text-xs text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#3F3F46] focus:outline-none"
+                        aria-label="Type reply as Human Ops" placeholder="Type reply as Human Ops (sending pauses AI automatically)…"
+                        className="flex-1 rounded-lg border border-[#27272A] bg-[#18181B] px-3.5 py-2 text-xs text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#3F3F46] focus:outline-none"
                       />
                       <button
                         type="button"
@@ -1154,7 +1453,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         disabled={sendingReply || !chatInput.trim()}
                         className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
                           sendingReply || !chatInput.trim()
-                            ? "cursor-not-allowed border border-[#27272A] bg-[#18181B] text-[#71717A]"
+                            ? "cursor-not-allowed border border-[#27272A] bg-[#18181B] text-[#A1A1AA]"
                             : "bg-[#FAFAFA] text-[#09090B] hover:bg-[#E4E4E7]"
                         }`}
                       >
@@ -1171,7 +1470,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         {/* RIGHT PANE: Full-Height 4-Tab Panel (w-[320px]) */}
         <aside className="flex flex-col border-t border-[#27272A] lg:w-[320px] lg:shrink-0 lg:border-t-0 lg:border-l lg:border-[#27272A] bg-[#09090B] min-h-[380px] lg:min-h-0">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-6 text-xs text-[#71717A]">
+            <div className="flex flex-1 items-center justify-center p-6 text-xs text-[#A1A1AA]">
               Select a shipment to inspect details.
             </div>
           ) : (
@@ -1218,7 +1517,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           />
                           <div className="flex items-baseline justify-between gap-2">
                             <span className="font-semibold text-[#FAFAFA]">{h.title}</span>
-                            <span className="shrink-0 text-[10px] text-[#71717A] tabular-nums">
+                            <span className="shrink-0 text-[10px] text-[#A1A1AA] tabular-nums">
                               {formatISTTime(ev.created_at)}
                             </span>
                           </div>
@@ -1251,18 +1550,41 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     <DetailRow label="Customer" value={detail.shipment.customer_name} />
 
                     <div className="flex items-center justify-between gap-2">
-                      <dt className="text-[#71717A]">Phone</dt>
+                      <dt className="text-[#A1A1AA]">Phone</dt>
                       <dd className="flex items-center gap-1.5 font-mono text-[#F4F4F5] tabular-nums">
-                        <span>{detail.shipment.customer_phone}</span>
-                        {detail.shipment.phone_masked && (
-                          <button
-                            type="button"
-                            onClick={() => loadDetail(detail.shipment.awb, true, true)}
-                            className="inline-flex items-center gap-0.5 rounded border border-[#27272A] bg-[#27272A] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#F4F4F5] hover:bg-[#3F3F46] transition"
-                          >
-                            <Eye className="h-2.5 w-2.5" /> Reveal
-                          </button>
-                        )}
+                        {(() => {
+                          const rev = revealedPhones[detail.shipment.awb];
+                          const isRevealed = Boolean(rev);
+                          return (
+                            <>
+                              <span>{isRevealed ? rev : detail.shipment.customer_phone}</span>
+                              {!isRevealed ? (
+                                <button
+                                  type="button"
+                                  disabled={revealingPhone}
+                                  onClick={() => handleRevealPhone(detail.shipment.awb)}
+                                  className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#27272A] px-2 py-1 font-sans text-[10px] font-medium text-[#F4F4F5] hover:bg-[#3F3F46] disabled:opacity-50 transition min-h-[26px]"
+                                >
+                                  <Eye className="h-3 w-3" /> {revealingPhone ? "…" : "Reveal"}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRevealedPhones((prev) => {
+                                      const next = { ...prev };
+                                      delete next[detail.shipment.awb];
+                                      return next;
+                                    })
+                                  }
+                                  className="inline-flex items-center rounded border border-[#27272A] bg-[#18181B] px-2 py-1 font-sans text-[10px] font-medium text-[#A1A1AA] hover:text-[#FAFAFA] transition min-h-[26px]"
+                                >
+                                  Hide
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
                       </dd>
                     </div>
 
@@ -1281,14 +1603,14 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     />
 
                     <div className="border-t border-[#1F1F23] pt-2">
-                      <dt className="text-[#71717A] mb-0.5">Courier Remark</dt>
+                      <dt className="text-[#A1A1AA] mb-0.5">Courier Remark</dt>
                       <dd className="text-[#F4F4F5] leading-relaxed">
                         {detail.shipment.courier_remark || "—"}
                       </dd>
                     </div>
 
                     <div className="border-t border-[#1F1F23] pt-2">
-                      <dt className="text-[#71717A] mb-0.5">Address</dt>
+                      <dt className="text-[#A1A1AA] mb-0.5">Address</dt>
                       <dd className="text-[#F4F4F5] leading-relaxed">
                         {detail.shipment.address.line1}, {detail.shipment.address.city} -{" "}
                         <span className="tabular-nums">{detail.shipment.address.pincode}</span>
@@ -1298,7 +1620,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
 
                   {detail.brand_config && (
                     <div className="rounded-lg border border-[#27272A] bg-[#18181B] p-3 space-y-2">
-                      <div className="text-[11px] text-[#71717A]">
+                      <div className="text-[11px] text-[#A1A1AA]">
                         Brand Tone:{" "}
                         <strong className="font-semibold text-[#FAFAFA]">
                           {formatTone(detail.brand_config.tone)}
@@ -1372,7 +1694,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           <option value="evening">Evening</option>
                         </select>
                       </div>
-                      <p className="text-[11px] text-[#71717A]">
+                      <p className="text-[11px] text-[#A1A1AA]">
                         Today to +3 days, Mon–Sat only (Sundays are blocked).
                       </p>
                     </div>
@@ -1383,24 +1705,24 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                       <input
                         value={manualLine1}
                         onChange={(e) => setManualLine1(e.target.value)}
-                        placeholder="Flat / House No., Building, Street…"
-                        className="w-full rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
+                        aria-label="House number and street address" placeholder="Flat / House No., Building, Street…"
+                        className="w-full rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#14B8A6] focus:outline-none"
                       />
                       <div className="flex gap-2">
                         <input
                           value={manualLandmark}
                           onChange={(e) => setManualLandmark(e.target.value)}
-                          placeholder="Nearby landmark"
-                          className="flex-1 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#14B8A6] focus:outline-none"
+                          aria-label="Nearby landmark" placeholder="Nearby landmark"
+                          className="flex-1 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#14B8A6] focus:outline-none"
                         />
                         <input
                           value={manualPincode}
                           onChange={(e) => setManualPincode(e.target.value)}
-                          placeholder="6-digit pin"
-                          className="w-24 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#71717A] tabular-nums focus:border-[#14B8A6] focus:outline-none"
+                          aria-label="6-digit pincode" maxLength={6} placeholder="6-digit pin"
+                          className="w-24 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] placeholder:text-[#A1A1AA] tabular-nums focus:border-[#14B8A6] focus:outline-none"
                         />
                       </div>
-                      <p className="text-[11px] text-[#71717A]">
+                      <p className="text-[11px] text-[#A1A1AA]">
                         Verified against live TMS pincode serviceability before saving.
                       </p>
                     </div>
@@ -1421,6 +1743,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     </div>
                   )}
 
+                  {manualError && (
+                    <div
+                      role="alert"
+                      className="rounded-md border border-[rgba(244,63,94,0.35)] bg-[rgba(244,63,94,0.12)] px-2.5 py-2 text-[11px] text-[#FDA4AF]"
+                    >
+                      {manualError}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleManualAction}
@@ -1434,7 +1765,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     {manualSubmitting ? "Updating TMS…" : manualCtaText[manualAction]}
                   </button>
 
-                  <div className="flex items-center justify-center gap-1 text-[10px] text-[#71717A]">
+                  <div className="flex items-center justify-center gap-1 text-[10px] text-[#A1A1AA]">
                     <ShieldCheck className="h-3 w-3 text-[#10B981]" />
                     Protected by Idempotency-Key
                   </div>
@@ -1445,7 +1776,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               {rightTab === "outbox" && (
                 <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs space-y-2">
                   {detail.tms_outbox.length === 0 ? (
-                    <div className="py-10 text-center text-[#71717A]">
+                    <div className="py-10 text-center text-[#A1A1AA]">
                       No TMS write-backs recorded for this shipment yet.
                     </div>
                   ) : (
@@ -1471,7 +1802,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         <div className="truncate font-mono text-[10px] text-[#A1A1AA]">
                           {o.idempotency_key}
                         </div>
-                        <div className="flex items-center justify-between text-[10px] text-[#71717A] tabular-nums">
+                        <div className="flex items-center justify-between text-[10px] text-[#A1A1AA] tabular-nums">
                           <span>HTTP {o.last_http_status ?? "—"}</span>
                           <span>{formatISTTime(o.created_at)}</span>
                         </div>
@@ -1507,7 +1838,7 @@ function RibbonMetric({
 }) {
   const inner = (
     <span className="inline-flex items-center gap-1.5">
-      <span className="text-[11px] text-[#71717A]">{label}</span>
+      <span className="text-[11px] text-[#A1A1AA]">{label}</span>
       <span className={`font-semibold tabular-nums ${valueClass}`}>{value}</span>
       {badge && (
         <span className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[9px] font-medium text-[#A1A1AA]">
@@ -1559,7 +1890,7 @@ function RightTabButton({
       className={`inline-flex items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 text-[11px] font-medium transition whitespace-nowrap ${
         active
           ? "border-[#14B8A6] text-[#FAFAFA]"
-          : "border-transparent text-[#71717A] hover:text-[#A1A1AA]"
+          : "border-transparent text-[#A1A1AA] hover:text-[#A1A1AA]"
       }`}
     >
       <span>{label}</span>
@@ -1568,7 +1899,7 @@ function RightTabButton({
           className={`rounded border px-1 text-[9px] tabular-nums ${
             active
               ? "border-[#3F3F46] bg-[#18181B] text-[#FAFAFA]"
-              : "border-[#27272A] bg-[#18181B] text-[#71717A]"
+              : "border-[#27272A] bg-[#18181B] text-[#A1A1AA]"
           }`}
         >
           {count}
@@ -1589,7 +1920,7 @@ function DetailRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <dt className="text-[#71717A]">{label}</dt>
+      <dt className="text-[#A1A1AA]">{label}</dt>
       <dd className={`text-right truncate ${valueClass}`}>{value}</dd>
     </div>
   );

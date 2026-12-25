@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Clock,
@@ -13,7 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { api, formatDuration, formatReason, OpsMetrics } from "@/lib/api";
+import { api, EvalReport, formatDuration, formatReason, OpsMetrics } from "@/lib/api";
 
 interface Props {
   onBackToOps: () => void;
@@ -21,13 +22,22 @@ interface Props {
 
 export default function AnalyticsView({ onBackToOps }: Props) {
   const [metrics, setMetrics] = useState<OpsMetrics | null>(null);
+  const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
-      const m = await api.getMetrics();
+      const [m, rep] = await Promise.all([
+        api.getMetrics(),
+        api.getEvalReport().catch(() => null),
+      ]);
       setMetrics(m);
+      if (rep && rep.total_conversations) setEvalReport(rep);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load live analytics.");
     } finally {
       setLoading(false);
     }
@@ -35,12 +45,21 @@ export default function AnalyticsView({ onBackToOps }: Props) {
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .getMetrics()
-      .then((m) => {
-        if (!cancelled) setMetrics(m);
+    Promise.all([
+      api.getMetrics(),
+      api.getEvalReport().catch(() => null),
+    ])
+      .then(([m, rep]) => {
+        if (cancelled) return;
+        setMetrics(m);
+        if (rep && rep.total_conversations) setEvalReport(rep);
+        setError(null);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load live analytics.");
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -48,8 +67,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
 
   const contactedCount = metrics?.contacted ?? 0;
   const uncontacted =
-    metrics?.uncontacted ??
-    Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
+    metrics?.uncontacted ?? Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
   const pendingCount = Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
   const rawActiveCount = metrics?.by_status?.active ?? 0;
   const activeContacted = Math.max(0, rawActiveCount - pendingCount);
@@ -61,6 +79,8 @@ export default function AnalyticsView({ onBackToOps }: Props) {
   ];
   const lowSample = (metrics?.resolved ?? 0) < 5;
   const totalShipments = metrics?.total_shipments || 1;
+  const rescuedBooked = metrics?.rescued_booked ?? metrics?.rescued ?? 0;
+  const inclEscRate = metrics?.rescue_rate_incl_escalated_pct;
 
   return (
     <div className="space-y-4">
@@ -69,14 +89,14 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           <button
             type="button"
             onClick={onBackToOps}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] transition"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] transition min-h-[28px]"
           >
             <ArrowLeft className="h-3.5 w-3.5" /> Ops Desk
           </button>
           <div>
             <h2 className="text-sm font-semibold text-[#FAFAFA]">Live Operations &amp; Unit Economics</h2>
             <p className="text-[11px] text-[#A1A1AA]">
-              Real-time rescue funnel, LLM + WhatsApp cost per rescued shipment, and offline benchmark verification.
+              Booked rescue funnel, LLM + WhatsApp cost per booked rescue, and dynamic offline benchmark report.
             </p>
           </div>
         </div>
@@ -85,40 +105,68 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           type="button"
           onClick={() => refresh()}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] disabled:opacity-50 transition"
+          className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] disabled:opacity-50 transition min-h-[28px]"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[#14B8A6]" : ""}`} />
           Refresh
         </button>
       </div>
 
-      {/* Offline Benchmark Proof Banner */}
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-[rgba(244,63,94,0.35)] bg-[rgba(244,63,94,0.12)] px-3.5 py-2.5 text-xs text-[#FDA4AF]"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={refresh}
+            className="inline-flex items-center gap-1 rounded border border-[rgba(244,63,94,0.4)] px-2.5 py-1 text-xs font-medium text-[#FAFAFA]"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Dynamic Offline Benchmark Proof Banner loaded from eval/eval_report.json (AUD-45) */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#27272A] border-l-[3px] border-l-[#14B8A6] bg-[#18181B] px-4 py-3 text-xs">
         <div className="flex items-center gap-2.5">
           <Sparkles className="h-4 w-4 shrink-0 text-[#14B8A6]" />
           <div>
             <div className="font-semibold text-[#FAFAFA]">
-              Offline Evaluation Benchmark: 100.0% Accuracy (300 / 300 Conversations)
+              {evalReport?.total_conversations
+                ? `Offline Eval Report (eval_report.json): ${evalReport.accuracy_pct}% Accuracy (${evalReport.passed} / ${evalReport.total_conversations})`
+                : "Offline Eval Report: Run eval/run_eval.py to generate eval_report.json"}
             </div>
             <div className="text-[11px] text-[#A1A1AA]">
-              Gemini 3.5 Flash-Lite (Vertex AI) · EN 100% · Hinglish 100% · Tamil 100% · Hindi 100%
+              {evalReport?.by_language
+                ? `${evalReport.model || "Gemini"} · ` +
+                  Object.entries(evalReport.by_language)
+                    .map(([k, v]) => `${k.toUpperCase()} ${v.accuracy_pct}%`)
+                    .join(" · ")
+                : "Synthetic offline benchmark (distinct from live tenant KPIs below)"}
             </div>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
-          <span className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[#34D399]">
-            0 PII Leaks
-          </span>
-          <span className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[#34D399]">
-            0 Promise Violations
-          </span>
-          <span className="rounded-md border border-[#27272A] bg-[#09090B] px-2 py-0.5 text-[#FAFAFA]">
-            ₹0.303 / Rescued
-          </span>
-        </div>
+        {evalReport?.total_conversations && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+            <span className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[#34D399]">
+              {evalReport.pii_leaks ?? 0} PII Leaks
+            </span>
+            <span className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[#34D399]">
+              {evalReport.promise_violations ?? 0} Promise Violations
+            </span>
+            <span className="rounded-md border border-[#27272A] bg-[#09090B] px-2 py-0.5 text-[#FAFAFA]">
+              ₹{(evalReport.cost_per_rescued_shipment_inr ?? 0).toFixed(3)} / Booked Rescue
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Detailed Live KPI Cards */}
+      {/* Detailed Live KPI Cards (AUD-44: explicitly labels Booked Rescues & includes escalations) */}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
         <MetricCard
           icon={<MessageSquare className="h-4 w-4 text-[#38BDF8]" />}
@@ -130,15 +178,19 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           icon={<CheckCircle2 className="h-4 w-4 text-[#34D399]" />}
           label="Resolved"
           value={String(metrics?.resolved ?? 0)}
-          sub={`${metrics?.rescued ?? 0} rescued · ${metrics?.rto ?? 0} RTO`}
+          sub={`${rescuedBooked} booked · ${metrics?.rto ?? 0} RTO`}
         />
         <MetricCard
           icon={<Activity className="h-4 w-4 text-[#34D399]" />}
-          label="Rescued %"
+          label="Booked Rescue %"
           value={(metrics?.resolved ?? 0) > 0 ? `${metrics?.rescued_pct ?? 0}%` : "—"}
           valueClass="text-[#34D399]"
           badge={lowSample ? "Low sample" : undefined}
-          sub={`${metrics?.escalated ?? 0} escalated · Target >70%`}
+          sub={
+            inclEscRate !== undefined
+              ? `${inclEscRate}% incl. ${metrics?.escalated ?? 0} escalated`
+              : `${metrics?.escalated ?? 0} escalated · Target >70%`
+          }
         />
         <MetricCard
           icon={<Clock className="h-4 w-4 text-[#14B8A6]" />}
@@ -151,16 +203,16 @@ export default function AnalyticsView({ onBackToOps }: Props) {
         />
         <MetricCard
           icon={<IndianRupee className="h-4 w-4 text-[#A1A1AA]" />}
-          label="Cost / Rescue"
+          label="Cost / Booked Rescue"
           value={`₹${(metrics?.cost_per_rescued_inr ?? 0).toFixed(2)}`}
           sub={`LLM ₹${(metrics?.llm_cost_per_rescued_inr ?? 0).toFixed(3)} · Cap ₹10`}
         />
         <MetricCard
           icon={<ShieldCheck className="h-4 w-4 text-[#34D399]" />}
-          label="RTO Freight Saved"
+          label="Est. RTO Saved"
           value={`₹${(metrics?.estimated_rto_savings_inr ?? 0).toLocaleString("en-IN")}`}
           valueClass="text-[#34D399]"
-          sub="₹175 avg / rescued"
+          sub="₹175 est. / booked rescue"
         />
       </div>
 
@@ -174,7 +226,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           <div className="space-y-2 pt-1 tabular-nums">
             <Row label="Total LLM Spend" value={`₹${(metrics?.llm_total_cost_inr ?? 0).toFixed(4)}`} />
             <Row
-              label="LLM Cost / Rescued"
+              label="LLM Cost / Booked Rescue"
               value={`₹${(metrics?.llm_cost_per_rescued_inr ?? 0).toFixed(3)}`}
             />
             <Row
@@ -182,7 +234,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
               value={`₹${(metrics?.whatsapp_est_cost_inr ?? 0).toFixed(2)}`}
             />
             <Row
-              label="Combined Cost / Rescued"
+              label="Combined Cost / Booked Rescue"
               value={`₹${(metrics?.cost_per_rescued_inr ?? 0).toFixed(2)}`}
               highlight
             />
@@ -219,16 +271,14 @@ export default function AnalyticsView({ onBackToOps }: Props) {
                 pct={Math.round((count / totalShipments) * 100)}
                 barClass={
                   status === "rescued"
-                    ? "bg-[#10B981]"
+                    ? "bg-[#34D399]"
                     : status === "escalated"
-                    ? "bg-[#F59E0B]"
+                    ? "bg-[#FBBF24]"
                     : status === "rto"
                     ? "bg-[#F43F5E]"
-                    : status === "active"
-                    ? "bg-[#14B8A6]"
                     : status === "pending"
-                    ? "bg-[#38BDF8]"
-                    : "bg-[#71717A]"
+                    ? "bg-[#71717A]"
+                    : "bg-[#38BDF8]"
                 }
               />
             ))}
@@ -256,14 +306,14 @@ function MetricCard({
 }) {
   return (
     <div className="rounded-xl border border-[#27272A] bg-[#18181B] p-3">
-      <div className="flex items-center justify-between text-[11px] text-[#71717A]">
+      <div className="flex items-center justify-between text-[11px] text-[#A1A1AA]">
         <span>{label}</span>
         {icon}
       </div>
       <div className="mt-1.5 flex items-center gap-1.5">
         <span className={`text-lg font-bold tabular-nums ${valueClass}`}>{value}</span>
         {badge && (
-          <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[9px] font-medium text-[#A1A1AA]">
+          <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.12)] px-1.5 py-0.5 text-[9px] font-medium text-[#FBBF24]">
             {badge}
           </span>
         )}
@@ -283,7 +333,7 @@ function Row({
   highlight?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between border-b border-[#1F1F23] pb-1.5 last:border-b-0 last:pb-0">
+    <div className="flex items-center justify-between border-b border-[#27272A] pb-1.5 last:border-b-0 last:pb-0">
       <span className="text-[#A1A1AA]">{label}</span>
       <span className={highlight ? "font-semibold text-[#34D399]" : "font-medium text-[#FAFAFA]"}>
         {value}
@@ -306,13 +356,16 @@ function BarRow({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between text-[11px]">
-        <span className="text-[#F4F4F5]">{label}</span>
+        <span className="text-[#E4E4E7]">{label}</span>
         <span className="text-[#A1A1AA] tabular-nums">
           {count} ({pct}%)
         </span>
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#27272A]">
-        <div className={`h-full rounded-full ${barClass}`} style={{ width: `${Math.max(4, pct)}%` }} />
+        <div
+          className={`h-full rounded-full ${barClass}`}
+          style={{ width: `${Math.max(4, pct)}%` }}
+        />
       </div>
     </div>
   );

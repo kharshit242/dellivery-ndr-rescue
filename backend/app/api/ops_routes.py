@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import statistics
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -86,6 +87,14 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
         await db.execute(select(func.count(func.distinct(Conversation.shipment_id))))
     ).scalar() or 0
     uncontacted = max(0, total_shipments - contacted)
+    in_progress = (
+        await db.execute(
+            select(func.count(func.distinct(Conversation.shipment_id))).where(
+                Conversation.status.in_(["active", "awaiting_confirmation"]),
+                Conversation.opted_out.is_(False),
+            )
+        )
+    ).scalar() or 0
 
     status_rows = (
         await db.execute(
@@ -142,6 +151,8 @@ async def get_ops_metrics(db: AsyncSession = Depends(get_db)):
         "total_shipments": total_shipments,
         "contacted": contacted,
         "uncontacted": uncontacted,
+        "in_progress": in_progress,
+        "pending_conversations": in_progress,
         "resolved": resolved,
         "rescued": rescued,
         "rto": rto,
@@ -199,17 +210,60 @@ async def list_ops_shipments(
         )
 
     all_shipments = (await db.execute(stmt)).scalars().all()
-    filtered = []
+    shipment_ids = [s.id for s in all_shipments]
 
-    for s in all_shipments:
-        conv = (
+    latest_conv_by_shipment: dict[str, Conversation] = {}
+    if shipment_ids:
+        conv_ranked = (
+            select(
+                Conversation.id.label("conv_id"),
+                func.row_number()
+                .over(
+                    partition_by=Conversation.shipment_id,
+                    order_by=(desc(Conversation.updated_at), desc(Conversation.created_at)),
+                )
+                .label("rn"),
+            )
+            .where(Conversation.shipment_id.in_(shipment_ids))
+            .subquery()
+        )
+        convs = (
             await db.execute(
                 select(Conversation)
-                .where(Conversation.shipment_id == s.id)
-                .order_by(desc(Conversation.updated_at))
-                .limit(1)
+                .join(conv_ranked, Conversation.id == conv_ranked.c.conv_id)
+                .where(conv_ranked.c.rn == 1)
             )
-        ).scalar_one_or_none()
+        ).scalars().all()
+        latest_conv_by_shipment = {c.shipment_id: c for c in convs}
+
+    conv_ids = [c.id for c in latest_conv_by_shipment.values()]
+    latest_msg_by_conv: dict[str, Message] = {}
+    if conv_ids:
+        msg_ranked = (
+            select(
+                Message.id.label("msg_id"),
+                func.row_number()
+                .over(
+                    partition_by=Message.conversation_id,
+                    order_by=desc(Message.created_at),
+                )
+                .label("rn"),
+            )
+            .where(Message.conversation_id.in_(conv_ids))
+            .subquery()
+        )
+        msgs = (
+            await db.execute(
+                select(Message)
+                .join(msg_ranked, Message.id == msg_ranked.c.msg_id)
+                .where(msg_ranked.c.rn == 1)
+            )
+        ).scalars().all()
+        latest_msg_by_conv = {m.conversation_id: m for m in msgs}
+
+    filtered = []
+    for s in all_shipments:
+        conv = latest_conv_by_shipment.get(s.id)
 
         is_contacted = conv is not None
         if contact_state == "contacted" and not is_contacted:
@@ -221,16 +275,7 @@ async def list_ops_shipments(
         if language and language != "all" and detected_lang != language:
             continue
 
-        last_msg = None
-        if conv:
-            last_msg = (
-                await db.execute(
-                    select(Message)
-                    .where(Message.conversation_id == conv.id)
-                    .order_by(desc(Message.created_at))
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
+        last_msg = latest_msg_by_conv.get(conv.id) if conv else None
 
         escalation_reason = None
         if s.resolution_status == "escalated":
@@ -553,6 +598,15 @@ async def ops_manual_tms_action(
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
 
+    brand_cfg = (
+        await db.execute(select(BrandConfig).where(BrandConfig.brand_name == shipment.brand))
+    ).scalar_one_or_none()
+    if brand_cfg and body.action not in (brand_cfg.allowed_actions or []):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Action '{body.action}' is disabled by brand policy for {shipment.brand}",
+        )
+
     conv = (
         await db.execute(
             select(Conversation).where(Conversation.shipment_id == shipment.id).order_by(desc(Conversation.updated_at)).limit(1)
@@ -754,8 +808,17 @@ async def tms_webhook_receiver(
     db: AsyncSession = Depends(get_db),
 ):
     settings = get_settings()
+    expected_secret = (settings.tms_webhook_secret or "").strip()
+    provided_secret = (
+        request.headers.get("X-Webhook-Secret")
+        or request.query_params.get("token")
+        or ""
+    ).strip()
+    if not expected_secret or not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
+
     ndr = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    if not ndr or not ndr.get("awb"):
+    if not isinstance(ndr, dict) or not ndr.get("awb"):
         return {"status": "ignored"}
     orchestrator = request.app.state.orchestrator
     shipment = await orchestrator.upsert_shipment_from_ndr(

@@ -2,6 +2,8 @@ export interface OpsMetrics {
   total_shipments: number;
   contacted: number;
   uncontacted?: number;
+  in_progress?: number;
+  pending_conversations?: number;
   resolved: number;
   rescued: number;
   rto: number;

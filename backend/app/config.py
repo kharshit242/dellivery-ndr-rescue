@@ -25,11 +25,13 @@ class Settings(BaseSettings):
     nvidia_nim_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     usd_to_inr_rate: float = 92.5
 
-    # TMS Sandbox
+    # TMS Sandbox & Security
     tms_base_url: str = "https://d2fx6o52qv8n2b.cloudfront.net"
     tms_api_key: str = ""
+    tms_webhook_secret: str = ""
     tms_rate_limit_per_min: float = 24.0
     tms_poll_interval_seconds: int = 60
+    cors_allowed_origins: str = "https://dellivery-ndr-rescue-xi.vercel.app,http://localhost:3000,http://127.0.0.1:3000"
 
     # Flags
     enable_eval_hooks: bool = True

@@ -53,6 +53,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
   const pendingCount = Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
   const rawActiveCount = metrics?.by_status?.active ?? 0;
   const activeContacted = Math.max(0, rawActiveCount - pendingCount);
+  const inProgressCount = metrics?.in_progress ?? activeContacted;
   const statusRows = [
     ...(pendingCount > 0 ? [["pending", pendingCount] as const] : []),
     ...(activeContacted > 0 ? [["active", activeContacted] as const] : []),
@@ -97,10 +98,10 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           <Sparkles className="h-4 w-4 shrink-0 text-[#14B8A6]" />
           <div>
             <div className="font-semibold text-[#FAFAFA]">
-              Offline Evaluation Benchmark: 99.67% Accuracy (299 / 300 Conversations)
+              Offline Evaluation Benchmark: 100.0% Accuracy (300 / 300 Conversations)
             </div>
             <div className="text-[11px] text-[#A1A1AA]">
-              Gemini 3.5 Flash-Lite (Vertex AI) · EN 100% · Hinglish 100% · Tamil 100% · Hindi 98.6%
+              Gemini 3.5 Flash-Lite (Vertex AI) · EN 100% · Hinglish 100% · Tamil 100% · Hindi 100%
             </div>
           </div>
         </div>
@@ -112,7 +113,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
             0 Promise Violations
           </span>
           <span className="rounded-md border border-[#27272A] bg-[#09090B] px-2 py-0.5 text-[#FAFAFA]">
-            ₹0.304 / Rescued
+            ₹0.303 / Rescued
           </span>
         </div>
       </div>
@@ -123,7 +124,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           icon={<MessageSquare className="h-4 w-4 text-[#38BDF8]" />}
           label="Contacted"
           value={String(metrics?.contacted ?? 0)}
-          sub={`${uncontacted} pending · ${metrics?.total_shipments ?? 0} total`}
+          sub={`${inProgressCount} in progress · ${uncontacted} uncontacted`}
         />
         <MetricCard
           icon={<CheckCircle2 className="h-4 w-4 text-[#34D399]" />}

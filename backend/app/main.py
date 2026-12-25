@@ -146,11 +146,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Dellivery NDR Rescue API", version="1.0.0", lifespan=lifespan)
 
+_settings = get_settings()
+_cors_origins = [
+    origin.strip()
+    for origin in _settings.cors_allowed_origins.split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_cors_origins or ["http://localhost:3000"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 

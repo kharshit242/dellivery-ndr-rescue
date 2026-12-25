@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent
@@ -17,7 +18,7 @@ from app.services.safety import (
     redact_for_logs,
     violates_no_promise_policy,
 )
-from app.services.tms_client import TMSClient, hash_api_key
+from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 from app.services.validators import (
     detect_language,
     extract_address_parts,
@@ -293,105 +294,238 @@ class NDROrchestrator:
         )
         return text, lang
 
+    def _get_start_lock(self, tenant_hash: str, awb: str) -> asyncio.Lock:
+        locks: dict[tuple[str, str], asyncio.Lock] = getattr(self, "_start_locks", None)
+        if locks is None:
+            locks = {}
+            self._start_locks = locks
+        key = (tenant_hash, awb)
+        if key not in locks:
+            locks[key] = asyncio.Lock()
+        return locks[key]
+
+    def _get_reminder_lock(self, conversation_id: str) -> asyncio.Lock:
+        locks: dict[str, asyncio.Lock] = getattr(self, "_reminder_locks", None)
+        if locks is None:
+            locks = {}
+            self._reminder_locks = locks
+        if conversation_id not in locks:
+            locks[conversation_id] = asyncio.Lock()
+        return locks[conversation_id]
+
     async def start_conversation(
         self, db: AsyncSession, *, awb: str, tms_api_key: str
     ) -> tuple[Conversation, list[str]]:
-        ndr = await self.tms.get_ndr_by_awb(tms_api_key, awb)
-        if not ndr:
-            ship_data = await self.tms.get_shipment(tms_api_key, awb)
-            ndr = ship_data.get("ndr") or ship_data
+        tenant_hash = hash_api_key(tms_api_key)
+        lock = self._get_start_lock(tenant_hash, awb)
+        async with lock:
+            ndr = await self.tms.get_ndr_by_awb(tms_api_key, awb)
+            ship_data: dict[str, Any] = {}
+            if not ndr:
+                ship_data = await self.tms.get_shipment(tms_api_key, awb)
+                ndr = ship_data.get("ndr") or ship_data
 
-        shipment = await self.upsert_shipment_from_ndr(db, tms_api_key, ndr)
-        brand_cfg = await self._get_brand_config(db, shipment.brand)
-        opening_text, lang = self.build_opening_message(shipment, brand_cfg)
+            shipment = await self.upsert_shipment_from_ndr(db, tms_api_key, ndr)
 
-        conv = Conversation(
-            shipment_id=shipment.id,
-            awb=shipment.awb,
-            tenant_key_hash=shipment.tenant_key_hash,
-            tms_api_key=tms_api_key,
-            status="active",
-            mode="ai",
-            detected_language=lang,
-        )
-        db.add(conv)
-        await db.flush()
+            existing_convs = (
+                await db.execute(
+                    select(Conversation)
+                    .where(
+                        Conversation.shipment_id == shipment.id,
+                        Conversation.tenant_key_hash == tenant_hash,
+                    )
+                    .order_by(Conversation.created_at.desc())
+                )
+            ).scalars().all()
 
-        extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
-        db.add(
-            Message(
-                conversation_id=conv.id,
-                sender="agent",
-                text=opening_text,
-                redacted_text=redact_for_logs(opening_text, extra_pii),
-                language=lang,
+            # 1. Hard Opt-Out Check: never send an opening message to an opted-out shipment
+            tms_opted_out = bool(
+                (isinstance(ndr, dict) and ndr.get("opted_out"))
+                or (isinstance(ship_data, dict) and ship_data.get("opted_out"))
             )
-        )
-        await self._log_timeline(
-            db,
-            shipment,
-            "outbound_sent",
-            f"Sent tailored opening message ({shipment.reason_code}) in {lang}",
-            actor="ai_agent",
-            details={"conversation_id": conv.id, "language": lang},
-        )
-        await db.commit()
-        await db.refresh(conv)
-        return conv, [opening_text]
+            local_opted_out = (
+                shipment.resolution_status == "opted_out"
+                or any(c.opted_out or c.status == "opted_out" for c in existing_convs)
+            )
+            if tms_opted_out or local_opted_out:
+                shipment.resolution_status = "opted_out"
+                shipment.final_action = "opt_out"
+                opted_conv = next(
+                    (c for c in existing_convs if c.opted_out or c.status == "opted_out"),
+                    None,
+                )
+                if opted_conv is None:
+                    opted_conv = Conversation(
+                        shipment_id=shipment.id,
+                        awb=shipment.awb,
+                        tenant_key_hash=shipment.tenant_key_hash,
+                        tms_api_key=tms_api_key,
+                        status="opted_out",
+                        mode="ai",
+                        detected_language="en",
+                        opted_out=True,
+                    )
+                    db.add(opted_conv)
+                else:
+                    opted_conv.tms_api_key = tms_api_key
+                    opted_conv.opted_out = True
+                    opted_conv.status = "opted_out"
+                await db.commit()
+                await db.refresh(opted_conv)
+                return opted_conv, []
 
-    async def send_one_reminder(self, db: AsyncSession, *, conversation_id: str) -> list[str]:
-        """Sends AT MOST ONE reminder if silent; escalates to ops if reminder was already sent."""
-        conv = (
-            await db.execute(select(Conversation).where(Conversation.id == conversation_id))
-        ).scalar_one_or_none()
-        if not conv or conv.opted_out or conv.status in {"resolved", "opted_out", "closed_abuse", "escalated"}:
-            return []
+            # 2. Deduplicate concurrent or repeated starts for an already-active conversation
+            active_conv = next(
+                (c for c in existing_convs if c.status in {"active", "awaiting_confirmation"}),
+                None,
+            )
+            if active_conv is not None:
+                active_conv.tms_api_key = tms_api_key
+                first_agent_msg = (
+                    await db.execute(
+                        select(Message)
+                        .where(
+                            Message.conversation_id == active_conv.id,
+                            Message.sender == "agent",
+                        )
+                        .order_by(Message.created_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                await db.commit()
+                return active_conv, ([first_agent_msg.text] if first_agent_msg else [])
 
-        shipment = (
-            await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))
-        ).scalar_one()
-        brand_cfg = await self._get_brand_config(db, shipment.brand)
+            brand_cfg = await self._get_brand_config(db, shipment.brand)
+            opening_text, lang = self.build_opening_message(shipment, brand_cfg)
 
-        if conv.reminder_sent_at is not None:
-            conv.status = "escalated"
-            shipment.resolution_status = "escalated"
+            conv = Conversation(
+                shipment_id=shipment.id,
+                awb=shipment.awb,
+                tenant_key_hash=shipment.tenant_key_hash,
+                tms_api_key=tms_api_key,
+                status="active",
+                mode="ai",
+                detected_language=lang,
+            )
+            db.add(conv)
+            await db.flush()
+
+            extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
+            db.add(
+                Message(
+                    conversation_id=conv.id,
+                    sender="agent",
+                    text=opening_text,
+                    redacted_text=redact_for_logs(opening_text, extra_pii),
+                    language=lang,
+                )
+            )
             await self._log_timeline(
                 db,
                 shipment,
-                "escalated_no_reply",
-                "No reply after 1 reminder; handed over to NDR ops desk",
-                actor="system",
+                "outbound_sent",
+                f"Sent tailored opening message ({shipment.reason_code}) in {lang}",
+                actor="ai_agent",
+                details={"conversation_id": conv.id, "language": lang},
             )
             await db.commit()
+            await db.refresh(conv)
+            return conv, [opening_text]
+
+    async def send_one_reminder(self, db: AsyncSession, *, conversation_id: str) -> list[str]:
+        """
+        Sends AT MOST ONE reminder if silent (atomic across concurrent callers);
+        never sends during human takeover; escalates to ops on a subsequent silent check.
+        """
+        lock = self._get_reminder_lock(conversation_id)
+        if lock.locked():
+            # Another concurrent request is already processing a reminder for this conversation
             return []
 
-        lang = self._resolve_brand_language(
-            conv.detected_language if conv.detected_language in REMINDER_TEMPLATES else "en",
-            brand_cfg,
-        )
-        item_name = shipment.items_json[0]["name"] if shipment.items_json else "order item"
-        reminder_text = REMINDER_TEMPLATES[lang].format(brand=shipment.brand, item=item_name)
+        async with lock:
+            conv = (
+                await db.execute(select(Conversation).where(Conversation.id == conversation_id))
+            ).scalar_one_or_none()
+            if (
+                not conv
+                or conv.opted_out
+                or conv.mode == "human"
+                or conv.status in {"resolved", "opted_out", "closed_abuse", "escalated"}
+            ):
+                return []
 
-        conv.reminder_sent_at = datetime.now(timezone.utc)
-        db.add(
-            Message(
-                conversation_id=conv.id,
-                sender="agent",
-                text=reminder_text,
-                redacted_text=reminder_text,
-                language=lang,
-                metadata_json={"intent": "reminder"},
+            shipment = (
+                await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))
+            ).scalar_one()
+            brand_cfg = await self._get_brand_config(db, shipment.brand)
+
+            if conv.reminder_sent_at is not None:
+                esc = await db.execute(
+                    update(Conversation)
+                    .where(
+                        Conversation.id == conv.id,
+                        Conversation.mode == "ai",
+                        Conversation.opted_out.is_(False),
+                        Conversation.status.in_(["active", "awaiting_confirmation"]),
+                    )
+                    .values(status="escalated")
+                )
+                if esc.rowcount != 1:
+                    await db.rollback()
+                    return []
+                shipment.resolution_status = "escalated"
+                await self._log_timeline(
+                    db,
+                    shipment,
+                    "escalated_no_reply",
+                    "No reply after 1 reminder; handed over to NDR ops desk",
+                    actor="system",
+                )
+                await db.commit()
+                return []
+
+            now = datetime.now(timezone.utc)
+            claim = await db.execute(
+                update(Conversation)
+                .where(
+                    Conversation.id == conv.id,
+                    Conversation.reminder_sent_at.is_(None),
+                    Conversation.opted_out.is_(False),
+                    Conversation.mode == "ai",
+                    Conversation.status.in_(["active", "awaiting_confirmation"]),
+                )
+                .values(reminder_sent_at=now)
             )
-        )
-        await self._log_timeline(
-            db,
-            shipment,
-            "reminder_sent",
-            f"Sent 1 reminder ({lang}); next silence escalates to ops",
-            actor="ai_agent",
-        )
-        await db.commit()
-        return [reminder_text]
+            if claim.rowcount != 1:
+                await db.rollback()
+                return []
+
+            lang = self._resolve_brand_language(
+                conv.detected_language if conv.detected_language in REMINDER_TEMPLATES else "en",
+                brand_cfg,
+            )
+            item_name = shipment.items_json[0]["name"] if shipment.items_json else "order item"
+            reminder_text = REMINDER_TEMPLATES[lang].format(brand=shipment.brand, item=item_name)
+
+            db.add(
+                Message(
+                    conversation_id=conv.id,
+                    sender="agent",
+                    text=reminder_text,
+                    redacted_text=reminder_text,
+                    language=lang,
+                    metadata_json={"intent": "reminder"},
+                )
+            )
+            await self._log_timeline(
+                db,
+                shipment,
+                "reminder_sent",
+                f"Sent 1 reminder ({lang}); next silence escalates to ops",
+                actor="ai_agent",
+            )
+            await db.commit()
+            return [reminder_text]
 
     async def handle_customer_message(
         self, db: AsyncSession, *, conversation_id: str, text: str
@@ -406,6 +540,9 @@ class NDROrchestrator:
             await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))
         ).scalar_one()
         brand_cfg = await self._get_brand_config(db, shipment.brand)
+
+        # Cap oversized payloads to prevent prompt bloat / DoS while preserving legitimate messages
+        text = text[:2000]
 
         lang = self._resolve_brand_language(
             detect_language(text, fallback=conv.detected_language), brand_cfg
@@ -570,7 +707,7 @@ class NDROrchestrator:
     async def _execute_opt_out(
         self, db: AsyncSession, conv: Conversation, shipment: Shipment, lang: str
     ) -> list[str]:
-        outbox = await self.tms.opt_out_shipment(db, conv.tms_api_key, shipment.awb)
+        # 1. Persist local opt-out lock FIRST so a TMS outage never allows further outreach/reminders
         conv.opted_out = True
         conv.status = "opted_out"
         conv.pending_action_json = None
@@ -593,11 +730,40 @@ class NDROrchestrator:
             db,
             shipment,
             "opted_out",
-            "Customer opted out via STOP; TMS opt-out recorded",
+            "Customer opted out via STOP; local opt-out locked immediately",
             actor="ai_agent",
-            details={"idempotency_key": outbox.idempotency_key},
+            details={"conversation_id": conv.id},
         )
         await db.commit()
+
+        # 2. Sync opt-out to TMS; if TMS is down, outbox row stays 'failed' for automatic retry
+        try:
+            outbox = await self.tms.opt_out_shipment(db, conv.tms_api_key, shipment.awb)
+            await self._log_timeline(
+                db,
+                shipment,
+                "tms_write_succeeded",
+                "TMS opt-out synced successfully",
+                actor="tms",
+                details={"action": "opt_out", "idempotency_key": outbox.idempotency_key},
+            )
+            await db.commit()
+        except TMSClientError as exc:
+            logger.warning(
+                "TMS opt-out sync failed for awb=%s (local opt-out locked; queued for retry): %s",
+                shipment.awb,
+                exc,
+            )
+            await self._log_timeline(
+                db,
+                shipment,
+                "tms_write_failed",
+                "TMS opt-out temporarily unavailable; customer locked locally and queued for auto-retry",
+                actor="system",
+                details={"action": "opt_out", "error": str(exc)[:200]},
+            )
+            await db.commit()
+
         return [reply]
 
     async def _apply_decision(

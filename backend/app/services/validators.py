@@ -19,24 +19,54 @@ _HINGLISH_MARKERS = {
     "bhejna", "band", "maine", "kiya", "kyun", "kaar", "accha", "batao", "aaj",
     "kaun", "jeeta", "saktha", "sakta", "hoon", "hu", "abhi",
 }
+_NEUTRAL_ACK_WORDS = {"ok", "okay", "k", "kk", "hmm", "hm", "ji", "thx", "ty"}
 
 _PINCODE_6_RE = re.compile(r"\b([1-9]\d{5})\b")
 _PINCODE_CONTEXT_RE = re.compile(r"(?:pin(?:code)?|पिनकोड|பின்கோடு)[\s:\-]*(\d{4,7})\b", re.IGNORECASE)
 _ANY_5_TO_7_DIGIT_RE = re.compile(r"\b(\d{5,7})\b")
 
+_ADDR_PIN_TAIL_RE = re.compile(
+    r"(?:,\s*|\s+)(?:pin(?:code)?|पिनकोड|பின்கோடு)?[\s:\-]*(\d{4,7})\s*$",
+    re.IGNORECASE,
+)
+_LANDMARK_PRE_RE = re.compile(
+    r"(?:,\s*|\s+)(?:near|landmark|opp\.?|opposite|behind|beside)[\s:\-]+([^,]+)",
+    re.IGNORECASE,
+)
+_LANDMARK_POST_RE = re.compile(
+    r"(?:,\s*)([^,]+?)\s+(?:ke\s+paas|ke\s+pas|के\s+पास|அருகில்)\b",
+    re.IGNORECASE,
+)
+_UNIT_START_RE = re.compile(
+    r"\b(?:Flat|House|Plot|H\.?\s*No\.?|Door|Apt|Block|Room)\s*#?\s*[A-Za-z0-9/-]+|\b[A-Z]-\d{1,4}\b",
+    re.IGNORECASE,
+)
+
+# Word-bounded relative date & slot extractors (prevents "Kalyan Nagar" matching "kal")
+_DAY2_RE = re.compile(r"\b(?:day\s+after\s+tomorrow|parso|parson)\b|परसों|நாளை\s+மறுநாள்", re.IGNORECASE)
+_DAY1_RE = re.compile(r"\b(?:tomorrow|tmrw|kal)\b|(?<!\w)कल(?!\w)|நாளை", re.IGNORECASE)
+_DAY0_RE = re.compile(r"\b(?:today|aaj)\b|(?<!\w)आज(?!\w)|இன்று", re.IGNORECASE)
+
+_SLOT_MORNING_RE = re.compile(r"\b(?:morning|subah)\b|सुबह|காலை", re.IGNORECASE)
+_SLOT_AFTERNOON_RE = re.compile(r"\b(?:afternoon|dopahar)\b|दोपहर|மதியம்", re.IGNORECASE)
+_SLOT_EVENING_RE = re.compile(r"\b(?:evening|shaam|sham)\b|शाम|மாலை", re.IGNORECASE)
+
 
 def detect_language(text: str, fallback: str = "en") -> str:
     """Detects exact script/language to mirror the customer's reply script."""
+    safe_fallback = fallback if fallback in {"en", "hinglish", "hi", "ta"} else "en"
     if _TAMIL_RE.search(text):
         return "ta"
     if _DEVANAGARI_RE.search(text):
         return "hi"
     words = set(re.findall(r"[a-zA-Z]+", text.lower()))
+    if not words:
+        return safe_fallback
+    if words <= _NEUTRAL_ACK_WORDS:
+        return safe_fallback
     if words & _HINGLISH_MARKERS:
         return "hinglish"
-    if words:
-        return "en"
-    return fallback if fallback in {"en", "hinglish", "hi", "ta"} else "en"
+    return "en"
 
 
 def today_ist() -> date:
@@ -168,24 +198,6 @@ async def verify_pincode_serviceability(
         raise
 
 
-_ADDR_PIN_TAIL_RE = re.compile(
-    r"(?:,\s*|\s+)(?:pin(?:code)?|पिनकोड|பின்கோடு)?[\s:\-]*(\d{4,7})\s*$",
-    re.IGNORECASE,
-)
-_LANDMARK_PRE_RE = re.compile(
-    r"(?:,\s*|\s+)(?:near|landmark|opp\.?|opposite|behind|beside)[\s:\-]+([^,]+)",
-    re.IGNORECASE,
-)
-_LANDMARK_POST_RE = re.compile(
-    r"(?:,\s*)([^,]+?)\s+(?:ke\s+paas|ke\s+pas|के\s+पास|அருகில்)\b",
-    re.IGNORECASE,
-)
-_UNIT_START_RE = re.compile(
-    r"\b(?:Flat|House|Plot|H\.?\s*No\.?|Door|Apt|Block|Room)\s*#?\s*[A-Za-z0-9/-]+|\b[A-Z]-\d{1,4}\b",
-    re.IGNORECASE,
-)
-
-
 def extract_address_parts(raw_text: str) -> tuple[str | None, str | None, str | None]:
     """
     Deterministic fallback extractor for (line1, landmark, pincode) across
@@ -210,13 +222,12 @@ def extract_address_parts(raw_text: str) -> tuple[str | None, str | None, str | 
         landmark = m_pre.group(1).strip(" ,.")
         body = (without_pin[: m_pre.start()] + without_pin[m_pre.end() :]).strip(" ,.")
 
-    # 3. Extract line1 starting at house/flat/plot/unit token (strips lead-in sentences like 'Address galat hai.')
+    # 3. Extract line1 starting at house/flat/plot/unit token
     line1: str | None = None
     m_unit = _UNIT_START_RE.search(body)
     if m_unit:
         line1 = body[m_unit.start() :].strip(" ,.:")
     elif landmark:
-        # Fallback if address had no standard unit keyword: take text after last sentence/colon break
         parts = re.split(r"[.।:]\s*", body)
         candidate = parts[-1].strip(" ,.")
         if len(candidate) >= 6:
@@ -227,27 +238,25 @@ def extract_address_parts(raw_text: str) -> tuple[str | None, str | None, str | 
 
 def extract_reattempt_parts(raw_text: str) -> tuple[int | None, str | None]:
     """
-    Deterministic fallback extractor for (day_offset, slot) across
+    Word-bounded deterministic fallback extractor for (day_offset, slot) across
     English, Hinglish, Hindi Devanagari, and Tamil.
     """
-    t = raw_text.lower()
-
-    # Check day_offset=2 BEFORE day_offset=1 (because 'day after tomorrow' contains 'tomorrow'
+    # Check day_offset=2 BEFORE day_offset=1 ('day after tomorrow' contains 'tomorrow'
     # and 'நாளை மறுநாள்' contains 'நாளை')
     day_offset: int | None = None
-    if any(p in t for p in ("day after tomorrow", "parso", "परसों", "நாளை மறுநாள்")):
+    if _DAY2_RE.search(raw_text):
         day_offset = 2
-    elif any(p in t for p in ("tomorrow", "kal", "कल", "நாளை")):
+    elif _DAY1_RE.search(raw_text):
         day_offset = 1
-    elif any(p in t for p in ("today", "aaj", "आज", "இன்று")):
+    elif _DAY0_RE.search(raw_text):
         day_offset = 0
 
     slot: str | None = None
-    if any(p in t for p in ("morning", "subah", "सुबह", "காலை")):
+    if _SLOT_MORNING_RE.search(raw_text):
         slot = "morning"
-    elif any(p in t for p in ("afternoon", "dopahar", "दोपहर", "மதியம்")):
+    elif _SLOT_AFTERNOON_RE.search(raw_text):
         slot = "afternoon"
-    elif any(p in t for p in ("evening", "shaam", "sham", "शाम", "மாலை")):
+    elif _SLOT_EVENING_RE.search(raw_text):
         slot = "evening"
 
     return day_offset, slot

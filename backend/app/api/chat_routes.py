@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from datetime import timezone
-
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import desc, select
@@ -10,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db.models import Conversation, Message, Shipment
 from app.db.session import get_db
+from app.services.tms_client import TMSClientError
 
 router = APIRouter(prefix="/api/chat", tags=["customer_chat"])
 
@@ -22,6 +21,15 @@ class SandboxNdrReq(BaseModel):
 
 class SendChatMessageReq(BaseModel):
     text: str
+
+
+def _map_tms_error(exc: TMSClientError) -> HTTPException:
+    if exc.status_code in (400, 401, 403, 404, 422):
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
+    return HTTPException(
+        status_code=503,
+        detail="Delivery system is temporarily unavailable. Your request could not be saved — please try again in a moment.",
+    )
 
 
 @router.post("/sandbox-ndr")
@@ -38,19 +46,23 @@ async def create_sandbox_ndr_and_start_chat(
     tms = request.app.state.tms_client
     orchestrator = request.app.state.orchestrator
 
-    created = await tms.create_sandbox_ndr(
-        settings.tms_api_key,
-        reason_code=body.reason_code,
-        language=body.language,
-        customer_name=body.customer_name,
-    )
-    awb = created.get("awb") or (created.get("data") or {}).get("awb")
-    if not awb:
-        raise HTTPException(status_code=502, detail="TMS sandbox did not return an AWB")
+    try:
+        created = await tms.create_sandbox_ndr(
+            settings.tms_api_key,
+            reason_code=body.reason_code,
+            language=body.language or "hinglish",
+            customer_name=body.customer_name,
+        )
+        awb = created.get("awb") or (created.get("data") or {}).get("awb")
+        if not awb:
+            raise HTTPException(status_code=502, detail="TMS sandbox did not return an AWB")
 
-    conv, replies = await orchestrator.start_conversation(
-        db, awb=awb, tms_api_key=settings.tms_api_key
-    )
+        conv, replies = await orchestrator.start_conversation(
+            db, awb=awb, tms_api_key=settings.tms_api_key
+        )
+    except TMSClientError as exc:
+        raise _map_tms_error(exc) from exc
+
     return {
         "awb": awb,
         "conversation_id": conv.id,
@@ -77,9 +89,13 @@ async def start_or_resume_chat_for_awb(
         raise HTTPException(status_code=400, detail="TMS_API_KEY not configured")
 
     orchestrator = request.app.state.orchestrator
-    conv, replies = await orchestrator.start_conversation(
-        db, awb=awb, tms_api_key=settings.tms_api_key
-    )
+    try:
+        conv, replies = await orchestrator.start_conversation(
+            db, awb=awb, tms_api_key=settings.tms_api_key
+        )
+    except TMSClientError as exc:
+        raise _map_tms_error(exc) from exc
+
     return {
         "awb": awb,
         "conversation_id": conv.id,
@@ -120,13 +136,7 @@ async def get_chat_thread(conversation_id: str, db: AsyncSession = Depends(get_d
                 "sender": m.sender,
                 "text": m.text,
                 "language": m.language,
-                "created_at": (
-                    (m.created_at if m.created_at.tzinfo else m.created_at.replace(tzinfo=timezone.utc))
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                    if m.created_at
-                    else None
-                ),
+                "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m in msgs
         ],
@@ -147,4 +157,6 @@ async def send_customer_chat_message(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TMSClientError as exc:
+        raise _map_tms_error(exc) from exc
     return {"messages": [{"text": r} for r in replies]}

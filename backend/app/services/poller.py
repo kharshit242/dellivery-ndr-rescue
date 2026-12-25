@@ -4,14 +4,13 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import desc, select
 
 from app.config import Settings
-from app.db.models import Conversation, Message
+from app.db.models import Conversation, Message, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import AsyncSessionLocal
 from app.services.orchestrator import NDROrchestrator
-from app.services.safety import redact_for_logs
-from app.services.tms_client import TMSClient, TMSClientError
+from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 
 logger = logging.getLogger("dellivery.poller")
 
@@ -46,7 +45,7 @@ async def sync_open_ndrs(
                         select(Conversation.id).where(Conversation.shipment_id == shipment.id).limit(1)
                     )
                 ).scalar_one_or_none()
-                if existing_conv is None:
+                if existing_conv is None and shipment.resolution_status != "opted_out":
                     opening_text, lang = orchestrator.build_opening_message(shipment)
                     conv = Conversation(
                         shipment_id=shipment.id,
@@ -59,13 +58,12 @@ async def sync_open_ndrs(
                     )
                     db.add(conv)
                     await db.flush()
-                    extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
                     db.add(
                         Message(
                             conversation_id=conv.id,
                             sender="agent",
                             text=opening_text,
-                            redacted_text=redact_for_logs(opening_text, extra_pii),
+                            redacted_text=opening_text,
                             language=lang,
                         )
                     )
@@ -95,7 +93,6 @@ async def process_no_reply_reminders(
         ).scalars().all()
 
         for conv in convs:
-            # Check if customer has replied at all since last agent message
             last_msg = (
                 await db.execute(
                     select(Message)
@@ -120,6 +117,98 @@ async def process_no_reply_reminders(
                 escalated += 1
 
     return {"reminded": reminded, "escalated": escalated}
+
+
+async def retry_failed_outbox_writes(
+    tms_client: TMSClient,
+    *,
+    default_api_key: str = "",
+    max_attempts: int = 8,
+    limit: int = 10,
+    session_factory=AsyncSessionLocal,
+) -> dict[str, int]:
+    """
+    Sweeps failed `tms_outbox` rows and retries them with their exact persisted Idempotency-Key.
+    Ensures transient TMS outages (including during STOP opt-out) self-heal automatically.
+    """
+    retried = 0
+    succeeded = 0
+    failed = 0
+    default_hash = hash_api_key(default_api_key) if default_api_key else None
+
+    async with session_factory() as db:
+        rows = (
+            await db.execute(
+                select(TmsOutbox)
+                .where(
+                    TmsOutbox.status == "failed",
+                    TmsOutbox.attempts < max_attempts,
+                )
+                .order_by(TmsOutbox.updated_at.asc())
+                .limit(limit)
+            )
+        ).scalars().all()
+
+        for rec in rows:
+            api_key = (
+                await db.execute(
+                    select(Conversation.tms_api_key)
+                    .where(
+                        Conversation.tenant_key_hash == rec.tenant_key_hash,
+                        Conversation.awb == rec.awb,
+                        Conversation.tms_api_key != "",
+                    )
+                    .order_by(desc(Conversation.updated_at))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+            if not api_key and default_hash and rec.tenant_key_hash == default_hash:
+                api_key = default_api_key
+
+            if not api_key:
+                continue
+
+            retried += 1
+            try:
+                updated = await tms_client.retry_outbox_record(db, record=rec, api_key=api_key)
+                succeeded += 1
+                shipment = (
+                    await db.execute(
+                        select(Shipment).where(
+                            Shipment.tenant_key_hash == rec.tenant_key_hash,
+                            Shipment.awb == rec.awb,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if shipment is not None:
+                    db.add(
+                        TimelineEvent(
+                            shipment_id=shipment.id,
+                            awb=shipment.awb,
+                            event_type="tms_write_retry_succeeded",
+                            actor="system",
+                            summary=f"Auto-retried TMS {rec.action_type} succeeded on attempt {updated.attempts}",
+                            details_json={
+                                "action": rec.action_type,
+                                "idempotency_key": rec.idempotency_key,
+                                "attempts": updated.attempts,
+                                "http_status": updated.last_http_status,
+                            },
+                        )
+                    )
+                    await db.commit()
+            except TMSClientError as exc:
+                failed += 1
+                logger.warning(
+                    "Outbox auto-retry failed (awb=%s action=%s key=%s): %s",
+                    rec.awb,
+                    rec.action_type,
+                    rec.idempotency_key,
+                    exc,
+                )
+
+    return {"retried": retried, "succeeded": succeeded, "failed": failed}
 
 
 async def background_poll_loop(
@@ -150,6 +239,11 @@ async def background_poll_loop(
             )
             if rem["reminded"] or rem["escalated"]:
                 logger.info("Reminder sweep: %s", rem)
+            outbox_res = await retry_failed_outbox_writes(
+                tms_client, default_api_key=settings.tms_api_key or ""
+            )
+            if outbox_res["retried"]:
+                logger.info("Outbox retry sweep: %s", outbox_res)
         except TMSClientError as exc:
             logger.warning("Transient TMS error during poll cycle: %s", exc)
         except Exception as exc:

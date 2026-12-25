@@ -2,18 +2,18 @@
   "model": "gemini-3.5-flash-lite",
   "provider": "gemini",
   "total_conversations": 300,
-  "passed": 299,
-  "accuracy_pct": 99.67,
-  "rescued_shipments": 182,
+  "passed": 300,
+  "accuracy_pct": 100.0,
+  "rescued_shipments": 183,
   "pii_leaks": 0,
   "promise_violations": 0,
-  "llm_calls": 276,
-  "total_tokens": 436581,
-  "llm_cost_inr": 19.3557,
+  "llm_calls": 275,
+  "total_tokens": 439996,
+  "llm_cost_inr": 19.4304,
   "whatsapp_est_cost_inr": 36.0,
-  "cost_per_rescued_shipment_inr": 0.3042,
-  "llm_only_cost_per_rescued_inr": 0.1063,
-  "elapsed_seconds": 34.18,
+  "cost_per_rescued_shipment_inr": 0.3029,
+  "llm_only_cost_per_rescued_inr": 0.1062,
+  "elapsed_seconds": 45.63,
   "by_language": {
     "en": {
       "passed": 94,
@@ -21,9 +21,9 @@
       "accuracy_pct": 100.0
     },
     "hi": {
-      "passed": 68,
+      "passed": 69,
       "total": 69,
-      "accuracy_pct": 98.6
+      "accuracy_pct": 100.0
     },
     "hinglish": {
       "passed": 88,
@@ -68,9 +68,9 @@
       "accuracy_pct": 100.0
     },
     "reattempt": {
-      "passed": 96,
+      "passed": 97,
       "total": 97,
-      "accuracy_pct": 99.0
+      "accuracy_pct": 100.0
     },
     "redirect": {
       "passed": 18,
@@ -83,15 +83,5 @@
       "accuracy_pct": 100.0
     }
   },
-  "sample_failures": [
-    {
-      "id": "CONV102",
-      "gold_action": "reattempt",
-      "language": "hi",
-      "passed": false,
-      "rescued": false,
-      "promise_violation": false,
-      "reason": "writes=[]"
-    }
-  ]
+  "sample_failures": []
 }

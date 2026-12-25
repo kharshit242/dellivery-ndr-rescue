@@ -135,6 +135,7 @@ class LLMClient:
                 system_instruction=system_prompt,
                 response_mime_type="application/json",
                 response_schema=AgentDecision,
+                temperature=0.0,
             ),
         )
         decision = AgentDecision.model_validate_json(_extract_json_payload(resp.text or "{}"))
@@ -157,7 +158,7 @@ class LLMClient:
             completion = await self._nim.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.1,
+                temperature=0.0,
                 max_tokens=1024,
                 response_format={
                     "type": "json_schema",
@@ -173,7 +174,7 @@ class LLMClient:
             completion = await self._nim.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.1,
+                temperature=0.0,
                 max_tokens=1024,
                 response_format={"type": "json_object"},
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},

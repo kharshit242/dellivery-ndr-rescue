@@ -71,7 +71,7 @@ POST https://dellivery-ndr-rescue-xi.vercel.app/api/eval/conversations/{conversa
 ### Prerequisites
 * Python 3.12+ and Node.js 20+
 * Google Cloud ADC (`gcloud auth application-default login`) or a Gemini / NVIDIA NIM API key
-* A sandbox `TMS_API_KEY` from `POST [https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants](https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants)`
+* A sandbox `TMS_API_KEY` from `POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants`
 * Unzip the pilot pack into `data/` (`data/sample_conversations.jsonl`) before running `eval/run_eval.py`
 
 ### 1. Backend (FastAPI)

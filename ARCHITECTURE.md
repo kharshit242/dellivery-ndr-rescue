@@ -167,12 +167,13 @@ erDiagram
 The Dellivery TMS enforces a **30 req/min per-key limit**, injects **random 500s**, and **occasionally drops HTTP responses after a write already succeeded** on the server.
 
 1. **Per-Key Token Bucket (`24 req/min`):** Rate limiting is keyed by `sha256(tms_api_key)`, rather than globally. That keeps our background poller (using our own tenant key) from starving automated evaluator requests using separate tenant keys.
-2. **Deterministic Transactional Outbox (`tms_outbox`):** Before firing any write (`reattempt`, `address_update`, `prepaid`, `rto`, `opt_out`), the client computes:
+2. **Versioned Transactional Outbox (`tms_outbox`):** Before firing any write (`reattempt`, `address_update`, `prepaid`, `rto`, `opt_out`), the client computes:
    ```text
-   Idempotency-Key = "dlv-" + sha256(f"{tenant_hash}:{awb}:{action_type}:{canonical_json_payload}")[:36]
+   Idempotency-Key = "dlv-" + sha256(f"{tenant_hash}:{awb}:{action_type}:{canonical_json_payload}{suffix}")[:36]
+   # suffix = "" for v1, or f":v{version}" when payload changes across turns (e.g. morning -> evening -> morning)
    ```
-   and persists the row to Postgres **before** the HTTP call.
-3. **Dropped-Response Recovery:** On `5xx`, timeout, or remote disconnect, the client retries up to 5 times with exponential backoff + jitter using the **same persisted `Idempotency-Key`**. If a prior attempt succeeded on TMS before the connection dropped, TMS can deduplicate safely without double-booking.
+   and persists the row to Postgres **before** the HTTP call. Re-confirming the latest succeeded payload short-circuits locally; retrying a pending/failed payload reuses its exact persisted key; switching back to an earlier payload allocates a fresh versioned key so TMS receives the change.
+3. **Dropped-Response, Non-JSON `2xx` & Outbox Recovery:** On `5xx`, timeout, remote disconnect, or non-JSON `2xx` HTML/proxy error bodies (`204` exempt), the client retries up to 5 times with exponential backoff + jitter using the **same persisted `Idempotency-Key`**. Exhausted failures stay `status="failed"` in `tms_outbox` and are swept automatically by `retry_failed_outbox_writes` in the background poller.
 4. **Synchronous Eval Guarantees:** `POST /api/eval/conversations/{id}/messages` awaits pincode validations and idempotent TMS write-backs before returning HTTP 200 instead of deferring writes to an async worker.
 
 ---
@@ -183,9 +184,10 @@ We avoid giving the LLM raw tool-calling authority over TMS mutations. Instead, 
 
 | Guardrail | Enforcement Layer | Behavior |
 | :--- | :--- | :--- |
-| **Hard `STOP` Opt-Out** | Pre-LLM deterministic check (`safety.py`) | Matches English/Hinglish/Hindi/Tamil opt-out phrases before calling the LLM; writes `/opt-out` to TMS, marks `opted_out=True`, and returns `[]` on subsequent messages. |
-| **PII Redaction Boundary** | Pre-LLM + Log sanitizer (`safety.py`) | Replaces phone numbers (`[REDACTED_PHONE]`), customer name (`[CUSTOMER_NAME]`), stored street addresses, and new flat/house numbers (`[UNIT_1]`, restored strictly inside the TMS payload after LLM extraction), and redacts `courier_remark` before passing context to the LLM. Verified at **0 leaks** across the 300-conversation eval. |
-| **No-Promise Policy Guard** | Post-LLM deterministic check (`safety.py`) | Inspects candidate agent replies across English, Hinglish, Hindi Devanagari, and Tamil script for prohibited refund/discount/waiver promises and rewrites safely with zero TMS writes. |
+| **Hard `STOP` Opt-Out** | Pre-LLM deterministic check (`safety.py` + `orchestrator.py`) | Matches English/Hinglish/Hindi/Tamil opt-out phrases while ignoring time-preference qualifiers; persists local `opted_out=True` and commits *before* calling TMS so outages never allow re-contact or reminders, blocks new conversations on opted-out AWBs, queues failed TMS syncs for background retry, and returns `[]` on subsequent messages. |
+| **PII Redaction Boundary** | Pre-LLM + Log sanitizer (`safety.py`) | Replaces phone numbers (including spaced/hyphenated/dotted formats), emails, full and individual first/last name tokens (`[CUSTOMER_PII]`), stored street addresses, `courier_remark`, and new unit/bare street addresses (`[UNIT_X]`, restored strictly inside the TMS payload after LLM extraction). |
+| **No-Promise Policy Guard** | Post-LLM deterministic check (`safety.py`) | Splits candidate replies into clauses across English, Hinglish, Hindi Devanagari, and Tamil script, blocking any commercial promise concept (`discount`, `refund`, `cashback`, `free delivery`, `waiver`) lacking an explicit refusal or support redirect. |
+| **Webhook & CORS Security** | FastAPI middleware / routes (`main.py`, `ops_routes.py`) | `POST /api/webhooks/tms` validates `X-Webhook-Secret` or `?token=` via constant-time `hmac.compare_digest` (returns `401` on missing/invalid secret). CORS restricts `allow_origins` to `CORS_ALLOWED_ORIGINS` with `allow_credentials=False`. |
 | **IST Date & Sunday Guard** | Deterministic validator (`validators.py`) | Enforces `today <= date <= today + 3 days` in `Asia/Kolkata` and blocks Sundays (weekday `6`), shifting or prompting for Mon–Sat. |
 | **Live Pincode Verification** | Deterministic TMS check (`validators.py`) | Calls `GET /v1/pincodes/{pin}` before confirming any address update; retains extracted `line1`/`landmark` across turns when a customer fixes a bad pincode. |
 | **2-Step Confirmation** | Conversation state (`pending_action_json`) | Mutating intents stage `pending_action_json` and ask for explicit customer confirmation before writing to TMS. |

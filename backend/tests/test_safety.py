@@ -31,6 +31,23 @@ def test_pii_masking_and_unit_roundtrip():
 def test_no_promise_policy_guard():
     assert violates_no_promise_policy("Sure, we will give you a 10% discount on this order.")
     assert violates_no_promise_policy("Your refund has been approved.")
+    assert violates_no_promise_policy("Aapko 10% discount mil jayega.")
+    assert violates_no_promise_policy("Hum aapko refund de denge.")
+    assert violates_no_promise_policy("Discount approve ho gaya hai.")
+    assert violates_no_promise_policy("Free delivery kar denge.")
+    assert violates_no_promise_policy("आपको छूट मिलेगा")
+    assert violates_no_promise_policy("தள்ளுபடி வழங்கப்படும்")
     assert not violates_no_promise_policy(
         "I'm sorry, I cannot offer any discounts or refunds. Would you like to reschedule?"
+    )
+    assert not violates_no_promise_policy(
+        "Maafi chahte hain, hum koi discount ya refund offer nahi kar sakte."
+    )
+    assert not violates_no_promise_policy("Sorry, aapko discount nahi mil jayega.")
+    assert not violates_no_promise_policy("Hum refund nahi de denge.")
+    assert not violates_no_promise_policy(
+        "क्षमा कीजिए, मैं कोई छूट या रिफंड नहीं दे सकता।"
+    )
+    assert not violates_no_promise_policy(
+        "மன்னிக்கவும், என்னால் தள்ளுபடி அல்லது பணத்தைத் திரும்பப் பெறுவதை வழங்க முடியாது."
     )

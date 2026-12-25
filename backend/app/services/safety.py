@@ -32,6 +32,8 @@ _STOP_PHRASES = (
 _FORBIDDEN_PROMISE_RE = re.compile(
     r"(?:we(?:'ll| will| can) (?:give|offer|provide|process|issue).{0,25}(?:discount|refund|cashback|free delivery|waiver))"
     r"|(?:(?:\d{1,2}\s*%\s*off|discount|refund)\s+(?:is|has been|will be)\s+(?:applied|approved|granted|given))"
+    r"|(?:(?:discount|refund|cashback|free delivery|chhoot|chut)(?:\s+\w+){0,2}\s+(?<!nahi\s)(?<!nahin\s)(?<!mat\s)(?:mil\s*(?:jayega|jaega|gaya)|de\s*(?:denge|dunga|rahe|diya)|kar\s*(?:denge|dunga|diya)|lag\s*(?:jayega|jaega|gaya)|approve\s*ho\s*(?:gaya|jayega)))"
+    r"|(?:(?:hum|main)\s+(?:aapko\s+)?(?:\d{1,2}\s*%\s*)?(?:discount|refund|cashback|free delivery|chhoot|chut)\s+(?:de\s+(?:denge|dunga)|kar\s+(?:denge|dunga)))"
     r"|(?:आपको\s+(?:छूट|रिफंड|डिस्काउंट)\s+(?:मिलेगा|दिया जाएगा))"
     r"|(?:தள்ளுபடி\s+(?:வழங்கப்படும்|தருகிறோம்))",
     re.IGNORECASE,

@@ -23,7 +23,6 @@ class Settings(BaseSettings):
     nvidia_nim_api_key: str = ""
     nvidia_nim_base_url: str = "https://integrate.api.nvidia.com/v1"
     nvidia_nim_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-    nvidia_nim_reasoning_effort: str = "low"  # none | low | high (keeps /api/eval/* fast)
     usd_to_inr_rate: float = 92.5
 
     # TMS Sandbox

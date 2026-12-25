@@ -81,7 +81,7 @@ cp .env.example .env
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt aiosqlite
+pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
@@ -95,7 +95,7 @@ npm run dev
 
 ### 3. Unit, Chaos & Eval Tests
 ```bash
-# 8 unit & chaos tests (idempotency on dropped responses, pagination, Sunday block, PII masking, STOP, no-promise)
+# Unit & chaos tests (idempotency on dropped responses, pagination, Sunday block, PII masking, STOP, no-promise, brand policy, courier_remark redaction, eval errors)
 backend/.venv/bin/pytest backend/tests -v
 
 # Full 300-conversation benchmark

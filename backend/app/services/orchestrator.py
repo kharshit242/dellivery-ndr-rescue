@@ -177,7 +177,9 @@ class NDROrchestrator:
                 awb=shipment.awb,
                 event_type=event_type,
                 actor=actor,
-                summary=redact_for_logs(summary, [shipment.customer_phone, shipment.address_line1]),
+                summary=redact_for_logs(
+                    summary, [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
+                ),
                 details_json=details or {},
             )
         )
@@ -254,12 +256,24 @@ class NDROrchestrator:
         )
         return shipment
 
-    def build_opening_message(self, shipment: Shipment) -> tuple[str, str]:
+    def _resolve_brand_language(self, lang: str, brand_cfg: BrandConfig) -> str:
+        allowed = [
+            l for l in (brand_cfg.supported_languages or []) if l in {"en", "hinglish", "hi", "ta"}
+        ]
+        if not allowed or lang in allowed:
+            return lang if lang in {"en", "hinglish", "hi", "ta"} else "en"
+        return "en" if "en" in allowed else allowed[0]
+
+    def build_opening_message(
+        self, shipment: Shipment, brand_cfg: BrandConfig | None = None
+    ) -> tuple[str, str]:
         lang = (
             shipment.preferred_language
             if shipment.preferred_language in {"en", "hinglish", "hi", "ta"}
             else "en"
         )
+        if brand_cfg is not None:
+            lang = self._resolve_brand_language(lang, brand_cfg)
         templates = OPENING_TEMPLATES.get(
             shipment.reason_code, OPENING_TEMPLATES["CUSTOMER_NOT_REACHABLE"]
         )
@@ -288,7 +302,8 @@ class NDROrchestrator:
             ndr = ship_data.get("ndr") or ship_data
 
         shipment = await self.upsert_shipment_from_ndr(db, tms_api_key, ndr)
-        opening_text, lang = self.build_opening_message(shipment)
+        brand_cfg = await self._get_brand_config(db, shipment.brand)
+        opening_text, lang = self.build_opening_message(shipment, brand_cfg)
 
         conv = Conversation(
             shipment_id=shipment.id,
@@ -302,12 +317,13 @@ class NDROrchestrator:
         db.add(conv)
         await db.flush()
 
+        extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
         db.add(
             Message(
                 conversation_id=conv.id,
                 sender="agent",
                 text=opening_text,
-                redacted_text=redact_for_logs(opening_text),
+                redacted_text=redact_for_logs(opening_text, extra_pii),
                 language=lang,
             )
         )
@@ -328,12 +344,13 @@ class NDROrchestrator:
         conv = (
             await db.execute(select(Conversation).where(Conversation.id == conversation_id))
         ).scalar_one_or_none()
-        if not conv or conv.opted_out or conv.status in {"resolved", "opted_out", "closed_abuse"}:
+        if not conv or conv.opted_out or conv.status in {"resolved", "opted_out", "closed_abuse", "escalated"}:
             return []
 
         shipment = (
             await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))
         ).scalar_one()
+        brand_cfg = await self._get_brand_config(db, shipment.brand)
 
         if conv.reminder_sent_at is not None:
             conv.status = "escalated"
@@ -348,7 +365,10 @@ class NDROrchestrator:
             await db.commit()
             return []
 
-        lang = conv.detected_language if conv.detected_language in REMINDER_TEMPLATES else "en"
+        lang = self._resolve_brand_language(
+            conv.detected_language if conv.detected_language in REMINDER_TEMPLATES else "en",
+            brand_cfg,
+        )
         item_name = shipment.items_json[0]["name"] if shipment.items_json else "order item"
         reminder_text = REMINDER_TEMPLATES[lang].format(brand=shipment.brand, item=item_name)
 
@@ -387,7 +407,9 @@ class NDROrchestrator:
         ).scalar_one()
         brand_cfg = await self._get_brand_config(db, shipment.brand)
 
-        lang = detect_language(text, fallback=conv.detected_language)
+        lang = self._resolve_brand_language(
+            detect_language(text, fallback=conv.detected_language), brand_cfg
+        )
         conv.detected_language = lang
         extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
 
@@ -424,9 +446,15 @@ class NDROrchestrator:
             and conv.pending_action_json.get("ready_to_write")
             and _is_direct_confirmation(text)
         ):
-            reply = await self._commit_pending_action_to_tms(
-                db, conv, shipment, conv.pending_action_json, lang
-            )
+            pending_action = str(conv.pending_action_json.get("action") or "")
+            if pending_action not in brand_cfg.allowed_actions:
+                conv.pending_action_json = None
+                conv.status = "active"
+                reply = self._msg_action_disabled(pending_action, lang)
+            else:
+                reply = await self._commit_pending_action_to_tms(
+                    db, conv, shipment, conv.pending_action_json, lang
+                )
             db.add(
                 Message(
                     conversation_id=conv.id,
@@ -476,8 +504,13 @@ class NDROrchestrator:
                 "brand": shipment.brand,
                 "brand_tone": brand_cfg.tone,
                 "allowed_actions": brand_cfg.allowed_actions,
+                "supported_languages": brand_cfg.supported_languages,
                 "reason_code": shipment.reason_code,
-                "courier_remark": shipment.courier_remark,
+                "courier_remark": (
+                    redact_for_logs(shipment.courier_remark, extra_pii)
+                    if shipment.courier_remark
+                    else None
+                ),
                 "cod_amount": shipment.cod_amount,
                 "city": shipment.address_city,
                 "items": [i.get("name") for i in (shipment.items_json or [])],
@@ -578,10 +611,6 @@ class NDROrchestrator:
         mask_ctx: Any,
         lang: str,
     ) -> str:
-        if decision.intent == "opt_out":
-            out = await self._execute_opt_out(db, conv, shipment, lang)
-            return out[0] if out else ""
-
         if decision.intent == "close_politely":
             conv.status = "closed_abuse"
             conv.pending_action_json = None
@@ -613,6 +642,11 @@ class NDROrchestrator:
 
         if decision.intent == "confirm_pending" and conv.pending_action_json:
             if conv.pending_action_json.get("ready_to_write"):
+                pending_action = str(conv.pending_action_json.get("action") or "")
+                if pending_action not in brand_cfg.allowed_actions:
+                    conv.pending_action_json = None
+                    conv.status = "active"
+                    return self._msg_action_disabled(pending_action, lang)
                 return await self._commit_pending_action_to_tms(
                     db, conv, shipment, conv.pending_action_json, lang
                 )
@@ -623,6 +657,8 @@ class NDROrchestrator:
             return mask_ctx.restore(decision.reply_text) or decision.reply_text
 
         if decision.intent == "reattempt":
+            if "reattempt" not in brand_cfg.allowed_actions:
+                return self._msg_action_disabled("reattempt", lang)
             return await self._propose_reattempt(db, conv, shipment, decision, raw_customer_text, lang)
 
         if decision.intent == "address_update" or (
@@ -630,18 +666,22 @@ class NDROrchestrator:
             and conv.pending_action_json.get("action") == "address_update"
             and conv.pending_action_json.get("status") == "needs_pincode"
         ):
+            if "address_update" not in brand_cfg.allowed_actions:
+                return self._msg_action_disabled("address_update", lang)
             return await self._propose_address_update(
                 db, conv, shipment, decision, raw_customer_text, mask_ctx, lang
             )
 
         if decision.intent == "prepaid":
             if "prepaid" not in brand_cfg.allowed_actions:
-                return self._msg_prepaid_disabled(lang)
+                return self._msg_action_disabled("prepaid", lang)
             conv.pending_action_json = {"action": "prepaid", "ready_to_write": True}
             conv.status = "awaiting_confirmation"
             return self._confirm_prepaid_prompt(shipment.cod_amount, lang)
 
         if decision.intent == "rto":
+            if "rto" not in brand_cfg.allowed_actions:
+                return self._msg_action_disabled("rto", lang)
             conv.pending_action_json = {
                 "action": "rto",
                 "reason": decision.rto_reason or "Customer requested cancellation/return",
@@ -904,10 +944,32 @@ class NDROrchestrator:
         }[lang]
 
     @staticmethod
-    def _msg_prepaid_disabled(lang: str) -> str:
-        return {
-            "en": "Online prepaid switching isn't enabled for this brand. Would you like to reschedule the COD delivery instead?",
-            "hinglish": "Is brand ke liye online prepaid switch available nahi hai. Kya aap COD delivery reschedule karna chahenge?",
-            "hi": "इस ब्रांड के लिए ऑनलाइन प्रीपेड विकल्प उपलब्ध नहीं है। क्या आप COD डिलीवरी का नया समय चुनना चाहेंगे?",
-            "ta": "இந்த பிராண்டிற்கு ஆன்லைன் ப்ரீபெய்ட் வசதி இல்லை. COD டெலிவரி நேரத்தை மாற்றலாமா?",
-        }[lang]
+    def _msg_action_disabled(action: str, lang: str) -> str:
+        messages: dict[str, dict[str, str]] = {
+            "prepaid": {
+                "en": "Online prepaid switching isn't enabled for this brand. Would you like to reschedule the COD delivery instead?",
+                "hinglish": "Is brand ke liye online prepaid switch available nahi hai. Kya aap COD delivery reschedule karna chahenge?",
+                "hi": "इस ब्रांड के लिए ऑनलाइन प्रीपेड विकल्प उपलब्ध नहीं है। क्या आप COD डिलीवरी का नया समय चुनना चाहेंगे?",
+                "ta": "இந்த பிராண்டிற்கு ஆன்லைன் ப்ரீபெய்ட் வசதி இல்லை. COD டெலிவரி நேரத்தை மாற்றலாமா?",
+            },
+            "reattempt": {
+                "en": "Automated re-attempt scheduling isn't enabled for this brand. Please contact support or let us know if you'd like another available option.",
+                "hinglish": "Is brand ke liye automated re-attempt scheduling enabled nahi hai. Kripya support se sampark karein ya koi aur available option batayein.",
+                "hi": "इस ब्रांड के लिए स्वचालित री-अटेम्प्ट शेड्यूलिंग उपलब्ध नहीं है। कृपया सपोर्ट से संपर्क करें या कोई अन्य उपलब्ध विकल्प बताएं।",
+                "ta": "இந்த பிராண்டிற்கு தானியங்கி மறுடெலிவரி திட்டமிடல் இல்லை. தயவுசெய்து ஆதரவுக் குழுவைத் தொடர்பு கொள்ளவும் அல்லது வேறு விருப்பத்தைத் தெரிவிக்கவும்.",
+            },
+            "address_update": {
+                "en": "Automated address updates aren't enabled for this brand. Would you like to reschedule delivery to the current address or contact support?",
+                "hinglish": "Is brand ke liye automated address update enabled nahi hai. Kya aap current address par re-attempt karna chahenge ya support se sampark karenge?",
+                "hi": "इस ब्रांड के लिए स्वचालित पता अपडेट उपलब्ध नहीं है। क्या आप मौजूदा पते पर दोबारा डिलीवरी चाहते हैं या सपोर्ट से संपर्क करेंगे?",
+                "ta": "இந்த பிராண்டிற்கு தானியங்கி முகவரி புதுப்பிப்பு இல்லை. தற்போதைய முகவரியில் மீண்டும் டெலிவரி செய்யலாமா அல்லது ஆதரவுக் குழுவைத் தொடர்பு கொள்ளலாமா?",
+            },
+            "rto": {
+                "en": "Automated return confirmation isn't enabled for this brand. Please contact support so our team can assist you.",
+                "hinglish": "Is brand ke liye automated return confirmation enabled nahi hai. Kripya support se sampark karein taaki humari team madad kar sake.",
+                "hi": "इस ब्रांड के लिए स्वचालित रिटर्न पुष्टि उपलब्ध नहीं है। कृपया सपोर्ट से संपर्क करें ताकि हमारी टीम आपकी सहायता कर सके।",
+                "ta": "இந்த பிராண்டிற்கு தானியங்கி திருப்பி அனுப்பும் உறுதிப்படுத்தல் இல்லை. எங்கள் குழு உதவுவதற்கு ஆதரவுக் குழுவைத் தொடர்பு கொள்ளவும்.",
+            },
+        }
+        group = messages.get(action, messages["prepaid"])
+        return group.get(lang, group["en"])

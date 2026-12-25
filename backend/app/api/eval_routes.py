@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.session import get_db
+from app.services.tms_client import TMSClientError
 
 router = APIRouter(prefix="/api/eval", tags=["eval"])
 
@@ -37,6 +38,12 @@ def _ensure_eval_enabled() -> None:
         raise HTTPException(status_code=404, detail="Eval hooks disabled")
 
 
+def _tms_error_status(exc: TMSClientError) -> int:
+    if exc.status_code is not None and 400 <= exc.status_code < 500:
+        return exc.status_code
+    return 502
+
+
 @router.post("/conversations", response_model=StartConversationResp)
 async def eval_start_conversation(
     body: StartConversationReq,
@@ -45,9 +52,12 @@ async def eval_start_conversation(
     _: None = Depends(_ensure_eval_enabled),
 ):
     orchestrator = request.app.state.orchestrator
-    conv, replies = await orchestrator.start_conversation(
-        db, awb=body.awb, tms_api_key=body.tms_api_key
-    )
+    try:
+        conv, replies = await orchestrator.start_conversation(
+            db, awb=body.awb, tms_api_key=body.tms_api_key
+        )
+    except TMSClientError as exc:
+        raise HTTPException(status_code=_tms_error_status(exc), detail=str(exc)) from exc
     return StartConversationResp(
         conversation_id=conv.id,
         messages=[MessageOut(text=r) for r in replies],
@@ -69,4 +79,6 @@ async def eval_deliver_message(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TMSClientError as exc:
+        raise HTTPException(status_code=_tms_error_status(exc), detail=str(exc)) from exc
     return CustomerMessageResp(messages=[MessageOut(text=r) for r in replies])

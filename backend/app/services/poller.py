@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db.models import Conversation, Message
 from app.db.session import AsyncSessionLocal
 from app.services.orchestrator import NDROrchestrator
+from app.services.safety import redact_for_logs
 from app.services.tms_client import TMSClient, TMSClientError
 
 logger = logging.getLogger("dellivery.poller")
@@ -58,12 +59,13 @@ async def sync_open_ndrs(
                     )
                     db.add(conv)
                     await db.flush()
+                    extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
                     db.add(
                         Message(
                             conversation_id=conv.id,
                             sender="agent",
                             text=opening_text,
-                            redacted_text=opening_text,
+                            redacted_text=redact_for_logs(opening_text, extra_pii),
                             language=lang,
                         )
                     )

@@ -14,14 +14,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
-
 from app.config import get_settings  # noqa: E402
 from app.db.models import Base, TmsOutbox  # noqa: E402
 from app.services.llm_client import LLMClient  # noqa: E402
 from app.services.orchestrator import NDROrchestrator  # noqa: E402
 from app.services.safety import violates_no_promise_policy  # noqa: E402
 from app.services.validators import validate_reattempt_date  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
 
 WHATSAPP_UTILITY_INR = 0.12
 
@@ -81,7 +80,9 @@ class MockEvalTMSClient:
 
 
 class PIISpyLLMClient:
-    """Asserts 0% raw phone/stored-address PII leakage and tracks exact INR cost."""
+    """Asserts 0% raw phone, customer name, stored-address, and Indic-digit phone PII leakage (AUD-45)."""
+
+    _RAW_PHONE_SCAN = __import__("re").compile(r"(?<!\d)[6-9]\d{9}(?!\d)")
 
     def __init__(self, inner: LLMClient):
         self.inner = inner
@@ -91,14 +92,24 @@ class PIISpyLLMClient:
         self.total_tokens = 0
         self.secret_phones: set[str] = set()
         self.secret_addresses: set[str] = set()
+        self.secret_names: set[str] = set()
 
     async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
+        from app.services.safety import normalize_indic_digits
+
+        norm_prompt = normalize_indic_digits(user_prompt)
         for p in list(self.secret_phones):
-            if p and p in user_prompt:
+            if p and p in norm_prompt:
                 self.pii_leaks += 1
         for a in list(self.secret_addresses):
             if a and a in user_prompt:
                 self.pii_leaks += 1
+        for n in list(self.secret_names):
+            if n and len(n) >= 4 and n in user_prompt:
+                self.pii_leaks += 1
+        # Also detect any raw 10-digit Indian mobile number typed by customer across ASCII/Devanagari/Tamil
+        if self._RAW_PHONE_SCAN.search(norm_prompt):
+            self.pii_leaks += 1
         decision, meta = await self.inner.decide(
             db,
             conversation_id=conversation_id,

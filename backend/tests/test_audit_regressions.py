@@ -6,11 +6,6 @@ import httpx
 import pytest
 import pytest_asyncio
 import respx
-from fastapi import FastAPI
-from httpx import ASGITransport
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
 from app.api.chat_routes import router as chat_router
 from app.api.ops_routes import router as ops_router
 from app.config import get_settings
@@ -22,6 +17,10 @@ from app.services.safety import is_opt_out_message, mask_for_llm, violates_no_pr
 from app.services.security import OpsUser, SecurityMiddleware, create_chat_token, create_ops_token
 from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 from app.services.validators import detect_language, extract_reattempt_parts
+from fastapi import FastAPI
+from httpx import ASGITransport
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 async def _noop(_attempt: int) -> None:

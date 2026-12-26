@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.db.models import Conversation, Shipment
@@ -14,7 +14,7 @@ def apply_tms_write_outcome(
     payload: dict[str, Any],
 ) -> None:
     """Applies a succeeded TMS write-back outcome uniformly to Shipment and Conversation."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     if action_type == "reattempt":
         shipment.resolution_status = "rescued"

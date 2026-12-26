@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, update
@@ -372,7 +372,7 @@ class NDROrchestrator:
 
     def _resolve_brand_language(self, lang: str, brand_cfg: BrandConfig) -> str:
         allowed = [
-            l for l in (brand_cfg.supported_languages or []) if l in {"en", "hinglish", "hi", "ta"}
+            lang_code for lang_code in (brand_cfg.supported_languages or []) if lang_code in {"en", "hinglish", "hi", "ta"}
         ]
         if not allowed or lang in allowed:
             return lang if lang in {"en", "hinglish", "hi", "ta"} else "en"
@@ -601,7 +601,7 @@ class NDROrchestrator:
                     )
                     .values(status="escalated")
                 )
-                if esc.rowcount != 1:
+                if getattr(esc, "rowcount", 0) != 1:
                     await db.rollback()
                     return []
                 shipment.resolution_status = "escalated"
@@ -615,7 +615,7 @@ class NDROrchestrator:
                 await db.commit()
                 return []
 
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             claim = await db.execute(
                 update(Conversation)
                 .where(
@@ -627,7 +627,7 @@ class NDROrchestrator:
                 )
                 .values(reminder_sent_at=now)
             )
-            if claim.rowcount != 1:
+            if getattr(claim, "rowcount", 0) != 1:
                 await db.rollback()
                 return []
 
@@ -874,7 +874,7 @@ class NDROrchestrator:
         conv.opted_out = True
         conv.status = "opted_out"
         conv.pending_action_json = None
-        conv.resolved_at = datetime.now(timezone.utc)
+        conv.resolved_at = datetime.now(UTC)
         if shipment.resolution_status not in {"rescued", "rto"}:
             shipment.resolution_status = "opted_out"
         if not shipment.final_action:
@@ -1094,9 +1094,10 @@ class NDROrchestrator:
         mask_ctx: Any,
         lang: str,
     ) -> str:
-        prev = (
-            conv.pending_action_json
-            if (conv.pending_action_json or {}).get("action") == "address_update"
+        pending_raw = conv.pending_action_json
+        prev: dict[str, Any] = (
+            pending_raw
+            if isinstance(pending_raw, dict) and pending_raw.get("action") == "address_update"
             else {}
         )
 

@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import time
-from typing import Literal
+from typing import Any, Literal, cast
 
 from google import genai
 from google.genai import types
@@ -161,16 +161,16 @@ class LLMClient:
         try:
             completion = await self._nim.chat.completions.create(
                 model=model,
-                messages=messages,
+                messages=cast(Any, messages),
                 temperature=0.0,
                 max_tokens=1024,
-                response_format={
+                response_format=cast(Any, {
                     "type": "json_schema",
                     "json_schema": {
                         "name": "agent_decision",
                         "schema": self._nim_schema,
                     },
-                },
+                }),
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
         except Exception as schema_exc:
@@ -180,10 +180,10 @@ class LLMClient:
             logger.warning("NIM json_schema rejected (%s); retrying once with json_object", type(schema_exc).__name__)
             completion = await self._nim.chat.completions.create(
                 model=model,
-                messages=messages,
+                messages=cast(Any, messages),
                 temperature=0.0,
                 max_tokens=1024,
-                response_format={"type": "json_object"},
+                response_format=cast(Any, {"type": "json_object"}),
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
 

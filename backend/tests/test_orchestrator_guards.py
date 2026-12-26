@@ -4,11 +4,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
 from app.api.eval_routes import router as eval_router
 from app.db.models import Base, BrandConfig, TimelineEvent
 from app.db.session import get_db
@@ -16,6 +11,10 @@ from app.main import DEFAULT_BRAND_CONFIGS
 from app.services.llm_client import AgentDecision
 from app.services.orchestrator import NDROrchestrator
 from app.services.tms_client import TMSClientError
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 class _StubTMS:

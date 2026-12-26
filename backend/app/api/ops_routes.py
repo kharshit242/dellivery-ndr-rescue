@@ -4,9 +4,9 @@ import hmac
 import json
 import re
 import statistics
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
@@ -66,7 +66,7 @@ _CONTACT_RE = re.compile(r"^(?:[^@\s]+@[^@\s]+\.[^@\s]+|[+\d][\d\s\-()]{6,20})$"
 def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _iso_utc(dt: datetime | None) -> str | None:
@@ -386,7 +386,7 @@ async def list_ops_shipments(
             func.row_number()
             .over(
                 partition_by=Conversation.shipment_id,
-                order_by=(desc(Conversation.updated_at), desc(Conversation.created_at)),
+                order_by=cast(Any, [desc(Conversation.updated_at), desc(Conversation.created_at)]),
             )
             .label("rn"),
         )
@@ -938,7 +938,7 @@ async def ops_manual_tms_action(
         if not conv.opted_out:
             conv.status = "resolved"
         conv.pending_action_json = None
-        conv.resolved_at = datetime.now(timezone.utc)
+        conv.resolved_at = datetime.now(UTC)
 
     db.add(
         TimelineEvent(
@@ -1067,9 +1067,9 @@ async def update_brand_config(
     if body.tone is not None:
         cfg.tone = body.tone
     if body.allowed_actions is not None:
-        cfg.allowed_actions = body.allowed_actions
+        cfg.allowed_actions = list(body.allowed_actions)
     if body.supported_languages is not None:
-        cfg.supported_languages = body.supported_languages
+        cfg.supported_languages = list(body.supported_languages)
     if body.support_contact is not None:
         cfg.support_contact = body.support_contact
     await db.commit()

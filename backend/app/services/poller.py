@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, select
@@ -21,7 +21,7 @@ IST = ZoneInfo("Asia/Kolkata")
 def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _in_quiet_hours_ist(settings: Settings) -> bool:
@@ -132,7 +132,7 @@ async def process_no_reply_reminders(
     session_factory=AsyncSessionLocal,
 ) -> dict[str, int]:
     """Sends max 1 reminder on silent conversations; escalates to ops after second silence."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cutoff = now - timedelta(minutes=delay_minutes)
     reminded = 0
     escalated = 0
@@ -396,9 +396,10 @@ async def background_poll_loop(
             start_page=cursor_page,
             max_pages=2,
         )
-        cursor_page = int(cycle.get("next_page") or 1)
+        raw_np = cycle.get("next_page")
+        cursor_page = raw_np if isinstance(raw_np, int) else 1
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=settings.tms_poll_interval_seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             continue

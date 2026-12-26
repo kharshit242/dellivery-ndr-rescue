@@ -7,9 +7,10 @@ import logging
 import random
 import time
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 from sqlalchemy import select
@@ -80,10 +81,10 @@ def make_idempotency_key(
 
 
 def _next_monotonic_utc(previous: datetime | None) -> datetime:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if previous is None:
         return now
-    prev_utc = previous if previous.tzinfo is not None else previous.replace(tzinfo=timezone.utc)
+    prev_utc = previous if previous.tzinfo is not None else previous.replace(tzinfo=UTC)
     if now <= prev_utc:
         return prev_utc + timedelta(microseconds=1)
     return now

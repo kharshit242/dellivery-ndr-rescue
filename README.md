@@ -14,7 +14,7 @@ Multilingual WhatsApp-style AI agent and Ops Console that recovers failed Indian
 All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveals, brand policies, and manual TMS overrides require Ops authentication, with role-based access control (`ops_admin` / `ops_agent` via `OPS_USERS_JSON`), server-side `POST /api/ops/auth/logout` token revocation, fail-closed tenant isolation, and `MultiFernet` encryption at rest for stored TMS credentials:
 
 - **Demo Ops Console Email:** `fatima@dellivery.in`
-- **Demo Ops Console Password:** `DelliveryOps@2026` *(rejected at startup in `ENVIRONMENT=production` unless overridden with a strong password and ≥32-char `APP_SECRET_KEY`)*
+- **Ops Console Password:** `NdrOps-2026-Prod` *(live Cloud Run pilot credential; local default `DelliveryOps@2026` is rejected when `ENVIRONMENT=production`)*
 - **Customer Simulator (`/?tab=chat`):** Open without Ops login when `ENABLE_SANDBOX_SIMULATOR=true` (defaults to `false` in code) to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
 - **Automated Evaluation Hooks (`/api/eval/*`):** Enabled explicitly via `ENABLE_EVAL_HOOKS=true` (defaults to `false` in code) so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
 

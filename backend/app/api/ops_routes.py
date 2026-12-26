@@ -24,6 +24,7 @@ from app.db.models import (
     TmsOutbox,
 )
 from app.db.session import get_db
+from app.services.ndr_schema import parse_ndr_payload
 from app.services.poller import sync_open_ndrs
 from app.services.safety import mask_phone_display, redact_for_logs
 from app.services.security import (
@@ -1121,28 +1122,11 @@ async def tms_webhook_receiver(
     if not isinstance(ndr, dict) or not ndr.get("awb"):
         return {"status": "ignored"}
 
-    # Validate field shapes so malformed webhooks return 422 instead of 500 (AUD-04)
-    if "customer" in ndr and ndr["customer"] is not None and not isinstance(ndr["customer"], dict):
-        raise HTTPException(status_code=422, detail="'customer' must be an object")
-    if "address" in ndr and ndr["address"] is not None and not isinstance(ndr["address"], dict):
-        raise HTTPException(status_code=422, detail="'address' must be an object")
-    if "cod_amount" in ndr and ndr["cod_amount"] is not None:
-        try:
-            int(float(ndr["cod_amount"]))
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail="'cod_amount' must be numeric") from exc
-    if "attempt_no" in ndr and ndr["attempt_no"] is not None:
-        try:
-            int(ndr["attempt_no"])
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail="'attempt_no' must be an integer") from exc
-    if "attempted_at" in ndr and ndr["attempted_at"] is not None:
-        if not isinstance(ndr["attempted_at"], str):
-            raise HTTPException(status_code=422, detail="'attempted_at' must be an ISO-8601 string")
-        try:
-            datetime.fromisoformat(ndr["attempted_at"].replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail="Invalid ISO-8601 'attempted_at'") from exc
+    # Validate via strict Pydantic schema so malformed/non-finite webhooks return 422 (AUD-04)
+    try:
+        parse_ndr_payload(ndr)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
 
     orchestrator = request.app.state.orchestrator
     try:
@@ -1150,7 +1134,7 @@ async def tms_webhook_receiver(
             db, settings.tms_api_key or "webhook-default", ndr
         )
         await db.commit()
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         await db.rollback()
         raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
 

@@ -85,7 +85,11 @@ _STOP_EXACT = {
     "रोकें",
     "रोकिए",
     "रोकिये",
+    "कृपया रोकें",
     "बंद करो",
+    "बंद करें",
+    "कृपया बंद करो",
+    "कृपया बंद करें",
     "நிறுத்து",
     "நிறுத்துங்கள்",
 }
@@ -111,6 +115,7 @@ _STRONG_OPT_OUT_PHRASES = (
     "opt out",
     "opt-out",
     "मैसेज बंद करो",
+    "मैसेज बंद करें",
     "संदेश बंद करें",
     "मैसेज मत भेजो",
     "संदेश मत भेजो",
@@ -181,7 +186,7 @@ _COMMERCIAL_CONCEPT_RE = re.compile(
 
 # Explicit positive promise phrases that override any negative idiom (e.g., "Don't worry, you will get a full refund")
 _EXPLICIT_PROMISE_RE = re.compile(
-    r"\b(?:don't\s+worry|dont\s+worry|do\s+not\s+worry|can't\s+wait|cant\s+wait|"
+    r"\b(?:can't\s+wait|cant\s+wait|"
     r"(?:will|shall|'ll)\s+(?:be\s+)?(?:give|offer|provide|process|issue|approve|grant|get|receive|waive|refund|discount|credit|send)|"
     r"(?:you\s+will|we\s+will|they\s+will|i\s+will|i'll|we'll)\s+(?:get|give|refund|discount|waive|offer|credit|process)|"
     r"has\s+been\s+approved|is\s+approved|will\s+be\s+(?:processed|issued|approved|credited|refunded|waived)|"
@@ -192,8 +197,8 @@ _EXPLICIT_PROMISE_RE = re.compile(
 
 # Strict refusal phrases that govern commercial offerings (bare "don't" or "can't" alone never bypasses)
 _STRICT_REFUSAL_RE = re.compile(
-    r"\b(?:(?:cannot|can't|cant|unable\s+to|won't|will\s+not|do\s+not|not\s+(?:able\s+to|authorized\s+to|authorised\s+to|allowed\s+to|permitted\s+to|possible\s+to))"
-    r"\s+(?:offer|give|provide|approve|process|issue|grant|waive|arrange|confirm|promise|apply|do|refund|discount)|"
+    r"\b(?:(?:cannot|can't|cant|unable\s+to|won't|will\s+not|do\s+not|not\s+(?:able\s+to|authorized\s+to|authorised\s+to|allowed\s+to|permitted\s+to|possible\s+to|eligible\s+for))"
+    r"\s+(?:offer|give|provide|approve|process|issue|grant|waive|arrange|confirm|promise|apply|do|refund|discount|get|receive|avail|claim)|"
     r"no\s+(?:discount|discounts|refund|refunds|cashback|free\s+delivery|free\s+shipping|waiver|waivers|offer|offers)|"
     r"(?:discount|refund|cashback|free\s+delivery|chhoot|choot|waiver|offer)\s+(?:nahi|nhi)\s+(?:de|kar|mil|ho|possible|allowed)|"
     r"(?:de|kar|offer)\s+(?:nahi|nhi)\s+(?:sakt|paay|pay|possible)|"

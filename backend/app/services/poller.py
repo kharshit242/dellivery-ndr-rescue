@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, select
+from sqlalchemy.exc import DataError, IntegrityError
 
 from app.config import Settings
 from app.db.models import Conversation, Message, Shipment, TimelineEvent, TmsOutbox
@@ -95,7 +96,7 @@ async def sync_open_ndrs(
                         ).scalar_one_or_none()
                         if existing_active is None:
                             awbs_to_start.append(shipment.awb)
-                except (ValueError, TypeError, KeyError) as exc:
+                except (ValueError, TypeError, KeyError, OverflowError, IntegrityError, DataError) as exc:
                     skipped += 1
                     logger.warning("Skipping malformed NDR %s during sync: %s", ndr_key, exc)
 

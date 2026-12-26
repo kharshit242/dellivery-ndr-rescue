@@ -163,17 +163,18 @@ _cors_origins = [
     if origin.strip()
 ]
 
+# SecurityMiddleware runs inside CORSMiddleware (last-added is outermost) so 413/429 keep CORS headers
+app.add_middleware(
+    SecurityMiddleware,
+    max_body_bytes=_settings.max_request_body_bytes,
+    rate_limit_per_min=_settings.rate_limit_requests_per_min,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins or ["http://localhost:3000"],
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
-)
-app.add_middleware(
-    SecurityMiddleware,
-    max_body_bytes=_settings.max_request_body_bytes,
-    rate_limit_per_min=_settings.rate_limit_requests_per_min,
 )
 
 app.include_router(eval_router)

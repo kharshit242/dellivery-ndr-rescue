@@ -380,6 +380,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       setManualLandmark("");
       setManualPincode("");
       setManualError(null);
+      setManualAction("reattempt");
       setManualDate(getDefaultIstReattemptDate());
     }
     setSelectedAwb(awb);
@@ -1264,6 +1265,9 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </button>
+
+                        {moreMenuOpen && (
+                          <div className="absolute right-0 top-9 z-40 w-52 rounded-lg border border-[#27272A] bg-[#18181B] p-1 shadow-2xl text-xs">
                             {isOptedOut && (
                               <button
                                 type="button"
@@ -1273,9 +1277,6 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                                 <span>Reverse Opt-Out (Audited)</span>
                               </button>
                             )}
-
-                        {moreMenuOpen && (
-                          <div className="absolute right-0 top-9 z-40 w-52 rounded-lg border border-[#27272A] bg-[#18181B] p-1 shadow-2xl text-xs">
                             <button
                               type="button"
                               onClick={handleReminder}

@@ -56,12 +56,14 @@ _UNIT_START_RE = re.compile(
 )
 
 # Negated date/slot phrases stripped before fallback extraction (AUD-39)
-_NEGATED_DAY_OR_SLOT_RE = re.compile(
-    r"\b(?:not|no|never|dont|don't|cannot|can't)\s+(?:in\s+the\s+|on\s+|for\s+)?"
+_DAY_OR_SLOT_TOKENS = (
     r"(?:day\s+after\s+tomorrow|tomorrow|tmrw|today|morning|afternoon|evening|"
-    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham)\b"
-    r"|\b(?:day\s+after\s+tomorrow|tomorrow|tmrw|today|morning|afternoon|evening|"
-    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham)\s+(?:nahi|nhi|mat|not)\b"
+    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham)"
+)
+_NEGATED_DAY_OR_SLOT_RE = re.compile(
+    rf"\b(?:not|no|never|dont|don't|cannot|can't)\s+(?:in\s+the\s+|on\s+|for\s+)?{_DAY_OR_SLOT_TOKENS}\b"
+    rf"|\b{_DAY_OR_SLOT_TOKENS}\s+(?:nahi|nhi|mat)\b"
+    rf"|\b{_DAY_OR_SLOT_TOKENS}\s+not\b(?!\s+(?:in\s+the\s+|on\s+|for\s+)?{_DAY_OR_SLOT_TOKENS}\b)"
     r"|(?:कल|परसों|आज|सुबह|दोपहर|शाम)\s*(?:नहीं|मत)",
     re.IGNORECASE,
 )

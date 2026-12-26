@@ -39,7 +39,10 @@ try {
   assert.ok(csp.includes("style-src 'self' 'nonce-"), "Production CSP style-src should require nonce");
   await page.getByRole("button", { name: /Sign In to Ops Console/i }).waitFor({ timeout: 10000 });
   await page.getByRole("button", { name: /Sign In to Ops Console/i }).click();
-  await page.getByRole("alert").waitFor({ timeout: 5000 });
+  await page
+    .getByRole("alert")
+    .filter({ hasText: /Please enter both email and password/i })
+    .waitFor({ timeout: 5000 });
 
   // 2. Dedicated App Router routes render directly without redirects (AUD-31)
   const simRes = await page.goto(`${baseUrl}/simulator`, { waitUntil: "networkidle" });

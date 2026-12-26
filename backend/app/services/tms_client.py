@@ -567,13 +567,19 @@ class TMSClient:
         method: str = "POST",
     ) -> TmsOutbox:
         """Executes or retries a persisted TmsOutbox row reusing its exact Idempotency-Key."""
+        endpoint = record.endpoint
+        payload = record.request_payload
+        idem_key = record.idempotency_key
+        # Release any open read transaction before awaiting external TMS HTTP calls (AUD-21)
+        if db.in_transaction():
+            await db.commit()
         try:
             status_code, resp_body, attempts_used = await self._request_with_retry(
                 method=method,
-                path=record.endpoint,
+                path=endpoint,
                 api_key=api_key,
-                json_body=record.request_payload,
-                idempotency_key=record.idempotency_key,
+                json_body=payload,
+                idempotency_key=idem_key,
             )
             record.attempts += attempts_used
             record.last_http_status = status_code

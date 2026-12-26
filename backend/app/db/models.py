@@ -16,6 +16,8 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    false,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -67,6 +69,7 @@ class BrandConfig(Base):
         JSONType, default=lambda: ["en", "hinglish", "hi", "ta"]
     )
     support_contact: Mapped[str] = mapped_column(String(120), default="support@dellivery.in")
+    auto_outreach_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -140,6 +143,16 @@ class Conversation(Base):
     shipment: Mapped[Shipment] = relationship(back_populates="conversations")
     messages: Mapped[list[Message]] = relationship(
         back_populates="conversation", order_by="Message.created_at"
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_conv_one_active_per_shipment",
+            "shipment_id",
+            unique=True,
+            postgresql_where=text("status IN ('active', 'awaiting_confirmation')"),
+            sqlite_where=text("status IN ('active', 'awaiting_confirmation')"),
+        ),
     )
 
 
@@ -219,3 +232,13 @@ class LlmUsageLog(Base):
     cost_inr: Mapped[float] = mapped_column(Float, default=0.0)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PollerState(Base):
+    """Persisted background poller pagination cursor across restarts (AUD-05)."""
+
+    __tablename__ = "poller_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cursor_page: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

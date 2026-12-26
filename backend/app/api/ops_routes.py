@@ -25,7 +25,8 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.services.ndr_schema import parse_ndr_payload
-from app.services.poller import sync_open_ndrs
+from app.services.outbox_effects import apply_tms_write_outcome
+from app.services.poller import in_quiet_hours_ist, sync_open_ndrs
 from app.services.safety import mask_phone_display, redact_for_logs
 from app.services.security import (
     OpsUser,
@@ -158,6 +159,7 @@ class BrandConfigUpdateReq(BaseModel):
     allowed_actions: list[ALLOWED_BRAND_ACTIONS] | None = None
     supported_languages: list[ALLOWED_LANGUAGES] | None = None
     support_contact: str | None = None
+    auto_outreach_enabled: bool | None = None
 
     @field_validator("tone")
     @classmethod
@@ -661,6 +663,7 @@ async def get_ops_shipment_detail(
             "allowed_actions": brand_cfg.allowed_actions,
             "supported_languages": brand_cfg.supported_languages,
             "support_contact": brand_cfg.support_contact,
+            "auto_outreach_enabled": bool(brand_cfg.auto_outreach_enabled),
         }
         if brand_cfg
         else None,
@@ -905,6 +908,7 @@ async def ops_manual_tms_action(
         raise HTTPException(status_code=400, detail="No TMS API key associated with shipment")
 
     tms = request.app.state.tms_client
+    outcome_payload: dict[str, Any] = {}
     try:
         if body.action == "reattempt":
             if not body.date or not body.slot:
@@ -915,47 +919,42 @@ async def ops_manual_tms_action(
             outbox = await tms.schedule_reattempt(
                 db, api_key, awb, date_iso=dcheck.date_iso, slot=body.slot, note=f"Manual ops action by {user.name}"
             )
-            shipment.resolution_status = "rescued"
-            shipment.final_action = "reattempt"
+            outcome_payload = {"date": dcheck.date_iso, "slot": body.slot}
 
         elif body.action == "address_update":
             if not (body.line1 and body.landmark and body.pincode):
                 raise HTTPException(status_code=422, detail="line1, landmark, and pincode are required")
+            if db.in_transaction():
+                await db.commit()
             pin = await verify_pincode_serviceability(tms, api_key, body.pincode)
             if not (pin.valid and pin.serviceable):
                 raise HTTPException(status_code=422, detail=f"Pincode {body.pincode} is invalid or unserviceable")
+            city = body.city or shipment.address_city
             outbox = await tms.update_address(
                 db,
                 api_key,
                 awb,
                 line1=body.line1,
                 landmark=body.landmark,
-                city=body.city or shipment.address_city,
+                city=city,
                 pincode=pin.pincode,
             )
-            shipment.address_line1 = body.line1
-            shipment.address_pincode = pin.pincode
-            shipment.resolution_status = "rescued"
-            shipment.final_action = "address_update"
+            outcome_payload = {"line1": body.line1, "city": city, "pincode": pin.pincode}
 
         elif body.action == "prepaid":
             outbox = await tms.switch_to_prepaid(db, api_key, awb)
-            shipment.payment_mode = "PREPAID"
-            shipment.resolution_status = "rescued"
-            shipment.final_action = "prepaid"
 
         elif body.action == "rto":
             outbox = await tms.confirm_rto(db, api_key, awb, reason=body.reason or f"Confirmed by {user.name}")
-            shipment.resolution_status = "rto"
-            shipment.final_action = "rto"
     except TMSClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    if conv:
-        if not conv.opted_out:
-            conv.status = "resolved"
-        conv.pending_action_json = None
-        conv.resolved_at = datetime.now(UTC)
+    apply_tms_write_outcome(
+        shipment=shipment,
+        conv=conv,
+        action_type=body.action,
+        payload=outcome_payload,
+    )
 
     db.add(
         TimelineEvent(
@@ -1063,6 +1062,7 @@ async def list_brand_configs(
                 "allowed_actions": b.allowed_actions,
                 "supported_languages": b.supported_languages,
                 "support_contact": b.support_contact,
+                "auto_outreach_enabled": bool(b.auto_outreach_enabled),
             }
             for b in rows
         ]
@@ -1089,6 +1089,8 @@ async def update_brand_config(
         cfg.supported_languages = list(body.supported_languages)
     if body.support_contact is not None:
         cfg.support_contact = body.support_contact
+    if body.auto_outreach_enabled is not None:
+        cfg.auto_outreach_enabled = body.auto_outreach_enabled
     await db.commit()
     return {
         "brand_name": cfg.brand_name,
@@ -1096,6 +1098,7 @@ async def update_brand_config(
         "allowed_actions": cfg.allowed_actions,
         "supported_languages": cfg.supported_languages,
         "support_contact": cfg.support_contact,
+        "auto_outreach_enabled": bool(cfg.auto_outreach_enabled),
     }
 
 
@@ -1144,13 +1147,30 @@ async def tms_webhook_receiver(
         raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
 
     orchestrator = request.app.state.orchestrator
+    webhook_api_key = settings.tms_api_key or "webhook-default"
     try:
         shipment = await orchestrator.upsert_shipment_from_ndr(
-            db, settings.tms_api_key or "webhook-default", ndr
+            db, webhook_api_key, ndr
         )
         await db.commit()
     except (TypeError, ValueError, OverflowError) as exc:
         await db.rollback()
         raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
 
-    return {"status": "ingested", "awb": shipment.awb}
+    # Per-brand / global auto-outreach on webhook ingestion (respects IST quiet hours & STOP) (AUD-22)
+    auto_started = False
+    if shipment.resolution_status != "opted_out" and settings.tms_api_key and not in_quiet_hours_ist(settings):
+        brand_cfg = (
+            await db.execute(select(BrandConfig).where(BrandConfig.brand_name == shipment.brand))
+        ).scalar_one_or_none()
+        brand_enabled = bool(brand_cfg.auto_outreach_enabled) if brand_cfg else False
+        if settings.auto_start_outreach or brand_enabled:
+            try:
+                _, replies = await orchestrator.start_conversation(
+                    db, awb=shipment.awb, tms_api_key=settings.tms_api_key
+                )
+                auto_started = bool(replies)
+            except Exception:
+                await db.rollback()
+
+    return {"status": "ingested", "awb": shipment.awb, "auto_started": auto_started}

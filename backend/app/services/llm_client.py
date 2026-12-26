@@ -81,16 +81,30 @@ def _extract_json_payload(raw_text: str) -> str:
     return cleaned
 
 
+def _build_gemini_http_options(timeout_ms: int = 10_000) -> types.HttpOptions:
+    """Explicit HTTP timeout and disabled SDK retries for google-genai (AUD-23)."""
+    kwargs: dict[str, Any] = {"timeout": timeout_ms}
+    retry_cls = getattr(types, "HttpRetryOptions", None)
+    if retry_cls is not None:
+        kwargs["retry_options"] = retry_cls(attempts=1)
+    return types.HttpOptions(**kwargs)
+
+
 class LLMClient:
+    OVERALL_DEADLINE_SECONDS = 15.0
+    PER_PROVIDER_TIMEOUT_SECONDS = 10.0
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self._gemini = None
+        gemini_http_opts = _build_gemini_http_options(int(self.PER_PROVIDER_TIMEOUT_SECONDS * 1000))
 
         if settings.gemini_use_vertexai and settings.google_cloud_project:
             self._gemini = genai.Client(
                 vertexai=True,
                 project=settings.google_cloud_project,
                 location=settings.google_cloud_location or "global",
+                http_options=gemini_http_opts,
             )
             logger.info(
                 "Initialized Gemini via Vertex AI ADC (project=%s, location=%s, model=%s)",
@@ -102,6 +116,7 @@ class LLMClient:
             self._gemini = genai.Client(
                 api_key=settings.gemini_api_key,
                 vertexai=settings.gemini_use_vertexai,
+                http_options=gemini_http_opts,
             )
             logger.info("Initialized Gemini via API key (model=%s)", settings.gemini_model)
         else:
@@ -111,7 +126,7 @@ class LLMClient:
             AsyncOpenAI(
                 api_key=settings.nvidia_nim_api_key,
                 base_url=settings.nvidia_nim_base_url,
-                timeout=12.0,
+                timeout=self.PER_PROVIDER_TIMEOUT_SECONDS,
                 max_retries=0,
             )
             if settings.nvidia_nim_api_key
@@ -140,7 +155,7 @@ class LLMClient:
                     temperature=0.0,
                 ),
             ),
-            timeout=12.0,
+            timeout=self.PER_PROVIDER_TIMEOUT_SECONDS,
         )
         decision = AgentDecision.model_validate_json(_extract_json_payload(resp.text or "{}"))
         usage = getattr(resp, "usage_metadata", None)
@@ -212,18 +227,18 @@ class LLMClient:
         output_tokens = 0
         errors: list[str] = []
 
-        deadline = start + 18.0
+        deadline = start + self.OVERALL_DEADLINE_SECONDS
         for provider in order:
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
-                errors.append(f"{provider}: skipped (overall 18s deadline exceeded)")
+                errors.append(f"{provider}: skipped (overall {int(self.OVERALL_DEADLINE_SECONDS)}s deadline exceeded)")
                 break
 
             if provider == "gemini" and self._gemini is not None:
                 try:
                     decision, used_model, input_tokens, output_tokens = await asyncio.wait_for(
                         self._call_gemini(system_prompt, user_prompt),
-                        timeout=min(12.0, remaining),
+                        timeout=min(self.PER_PROVIDER_TIMEOUT_SECONDS, remaining),
                     )
                     used_provider = "gemini"
                     break
@@ -235,7 +250,7 @@ class LLMClient:
                 try:
                     decision, used_model, input_tokens, output_tokens = await asyncio.wait_for(
                         self._call_nvidia_nim(system_prompt, user_prompt),
-                        timeout=min(12.0, remaining),
+                        timeout=min(self.PER_PROVIDER_TIMEOUT_SECONDS, remaining),
                     )
                     used_provider = "nvidia_nim"
                     break

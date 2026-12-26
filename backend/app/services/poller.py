@@ -9,7 +9,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app.config import Settings
-from app.db.models import Conversation, Message, Shipment, TimelineEvent, TmsOutbox
+from app.db.models import BrandConfig, Conversation, Message, PollerState, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import AsyncSessionLocal
 from app.services.orchestrator import NDROrchestrator
 from app.services.outbox_effects import apply_tms_write_outcome
@@ -34,6 +34,34 @@ def _in_quiet_hours_ist(settings: Settings) -> bool:
     return start_h <= hour < end_h
 
 
+def in_quiet_hours_ist(settings: Settings) -> bool:
+    return _in_quiet_hours_ist(settings)
+
+
+def _cursor_key(api_key: str) -> str:
+    return f"ndr_poll:{hash_api_key(api_key)}"
+
+
+async def _load_cursor_page(api_key: str, session_factory=AsyncSessionLocal) -> int:
+    key = _cursor_key(api_key)
+    async with session_factory() as db:
+        row = (await db.execute(select(PollerState).where(PollerState.key == key))).scalar_one_or_none()
+        return max(1, int(row.cursor_page)) if row else 1
+
+
+async def _save_cursor_page(api_key: str, next_page: int, session_factory=AsyncSessionLocal) -> None:
+    key = _cursor_key(api_key)
+    safe_page = max(1, int(next_page))
+    async with session_factory() as db:
+        row = (await db.execute(select(PollerState).where(PollerState.key == key))).scalar_one_or_none()
+        if row is None:
+            db.add(PollerState(key=key, cursor_page=safe_page))
+        else:
+            row.cursor_page = safe_page
+            row.updated_at = datetime.now(UTC)
+        await db.commit()
+
+
 async def sync_open_ndrs(
     tms_client: TMSClient,
     orchestrator: NDROrchestrator,
@@ -42,6 +70,7 @@ async def sync_open_ndrs(
     start_page: int = 1,
     max_pages: int | None = 4,
     auto_start_conversations: bool = False,
+    respect_brand_auto_outreach: bool = False,
     session_factory=AsyncSessionLocal,
 ) -> dict[str, int | None]:
     """
@@ -61,6 +90,15 @@ async def sync_open_ndrs(
     awbs_to_start: list[str] = []
 
     async with session_factory() as db:
+        brand_auto_enabled: set[str] = set()
+        if respect_brand_auto_outreach and not auto_start_conversations:
+            rows = (
+                await db.execute(
+                    select(BrandConfig.brand_name).where(BrandConfig.auto_outreach_enabled.is_(True))
+                )
+            ).scalars().all()
+            brand_auto_enabled = set(rows)
+
         while True:
             if max_pages is not None and pages_fetched >= max_pages:
                 next_page_cursor = page
@@ -83,7 +121,10 @@ async def sync_open_ndrs(
                     async with db.begin_nested():
                         shipment = await orchestrator.upsert_shipment_from_ndr(db, api_key, ndr)
                     ingested += 1
-                    if auto_start_conversations and shipment.resolution_status != "opted_out":
+                    should_start_shipment = auto_start_conversations or (
+                        respect_brand_auto_outreach and shipment.brand in brand_auto_enabled
+                    )
+                    if should_start_shipment and shipment.resolution_status != "opted_out":
                         existing_active = (
                             await db.execute(
                                 select(Conversation.id)
@@ -108,7 +149,7 @@ async def sync_open_ndrs(
             page = next_page
 
     # Reuse orchestrator.start_conversation so lock, brand policy, and opt-out rules stay single-sourced (AUD-43)
-    if auto_start_conversations and awbs_to_start:
+    if awbs_to_start:
         for awb in awbs_to_start:
             try:
                 async with session_factory() as db:
@@ -346,32 +387,41 @@ async def run_poll_cycle(
     tms_client: TMSClient,
     orchestrator: NDROrchestrator,
     *,
-    start_page: int = 1,
+    start_page: int | None = None,
     max_pages: int = 2,
     session_factory=AsyncSessionLocal,
 ) -> dict[str, object]:
     """
-    Executes ingestion, reminder sweep, and outbox retry in isolated try/except stages
-    so an error in one stage never blocks the others (AUD-04, AUD-05).
+    Executes ingestion (with DB-persisted cursor), reminder sweep, outbox retry, and key cleanup
+    in isolated try/except stages so an error in one stage never blocks the others (AUD-04, AUD-05).
     """
-    next_page = start_page
+    effective_start = start_page
+    if effective_start is None and settings.tms_api_key:
+        try:
+            effective_start = await _load_cursor_page(settings.tms_api_key, session_factory=session_factory)
+        except Exception:
+            effective_start = 1
+    next_page = effective_start or 1
     sync_res: dict[str, int | None] | None = None
     rem_res: dict[str, int] | None = None
     outbox_res: dict[str, int] | None = None
 
     if settings.tms_api_key:
         try:
-            should_auto_start = settings.auto_start_outreach and not _in_quiet_hours_ist(settings)
+            outside_quiet_hours = not _in_quiet_hours_ist(settings)
+            should_auto_start = settings.auto_start_outreach and outside_quiet_hours
             sync_res = await sync_open_ndrs(
                 tms_client,
                 orchestrator,
                 api_key=settings.tms_api_key,
-                start_page=start_page,
+                start_page=next_page,
                 max_pages=max_pages,
                 auto_start_conversations=should_auto_start,
+                respect_brand_auto_outreach=outside_quiet_hours,
                 session_factory=session_factory,
             )
             next_page = int(sync_res.get("next_page") or 1)
+            await _save_cursor_page(settings.tms_api_key, next_page, session_factory=session_factory)
             logger.info(
                 "NDR poll cycle synced %d records (skipped=%d, next_page=%d)",
                 sync_res["ingested"],
@@ -438,17 +488,14 @@ async def background_poll_loop(
         settings.reminder_delay_minutes,
         settings.auto_start_outreach,
     )
-    cursor_page = 1
     while not stop_event.is_set():
-        cycle = await run_poll_cycle(
+        await run_poll_cycle(
             settings,
             tms_client,
             orchestrator,
-            start_page=cursor_page,
+            start_page=None,
             max_pages=2,
         )
-        raw_np = cycle.get("next_page")
-        cursor_page = raw_np if isinstance(raw_np, int) else 1
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=settings.tms_poll_interval_seconds)

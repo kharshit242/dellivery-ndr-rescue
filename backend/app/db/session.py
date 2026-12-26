@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
 from app.db.models import Base
+
+logger = logging.getLogger("dellivery.db")
 
 
 def _prepare_db_config(raw_url: str) -> tuple[str, dict]:
@@ -48,6 +52,16 @@ AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=As
 
 
 async def init_db() -> None:
+    """
+    In production, schema migrations are owned by Alembic (`alembic upgrade head` in a pre-deploy
+    step / Cloud Run Job); startup verifies connectivity only (AUD-46).
+    """
+    cfg = get_settings()
+    if cfg.environment.lower() == "production":
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        logger.info("Production DB connectivity verified (schema managed via Alembic migrations)")
+        return
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

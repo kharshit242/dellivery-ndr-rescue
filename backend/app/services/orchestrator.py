@@ -23,6 +23,7 @@ from app.services.safety import (
 )
 from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 from app.services.validators import (
+    available_slots_for_date,
     detect_language,
     extract_address_parts,
     extract_reattempt_parts,
@@ -334,8 +335,11 @@ class NDROrchestrator:
         allowed = [
             lang_code for lang_code in (brand_cfg.supported_languages or []) if lang_code in {"en", "hinglish", "hi", "ta"}
         ]
-        if not allowed or lang in allowed:
-            return lang if lang in {"en", "hinglish", "hi", "ta"} else "en"
+        # Never treat an empty DB language list as "all allowed" (AUD-18)
+        if not allowed:
+            return "en"
+        if lang in allowed:
+            return lang
         return "en" if "en" in allowed else allowed[0]
 
     def build_opening_message(
@@ -734,6 +738,7 @@ class NDROrchestrator:
         user_prompt = json.dumps(
             {
                 "today_ist": today_ist().isoformat(),
+                "available_slots_today_ist": available_slots_for_date(today_ist()),
                 "valid_reattempt_dates_ist": [d.isoformat() for d in valid_reattempt_dates()],
                 "brand": shipment.brand,
                 "brand_tone": brand_cfg.tone,
@@ -755,6 +760,10 @@ class NDROrchestrator:
             },
             ensure_ascii=False,
         )
+
+        # Close the implicit SELECT transaction before awaiting external LLM calls (AUD-21)
+        if db.in_transaction():
+            await db.commit()
 
         try:
             decision, llm_meta = await self.llm.decide(
@@ -1008,12 +1017,28 @@ class NDROrchestrator:
         )
 
         if date_check.reason == "slot_already_passed":
-            dates_str = ", ".join(d.strftime("%a %d %b") for d in valid_reattempt_dates())
+            open_today = available_slots_for_date(today_ist())
+            future_dates = [d for d in valid_reattempt_dates() if d > today_ist()]
+            dates_str = ", ".join(d.strftime("%a %d %b") for d in (future_dates or valid_reattempt_dates()))
+            if open_today:
+                slot_labels = {
+                    "en": {"morning": "morning", "afternoon": "afternoon", "evening": "evening"},
+                    "hinglish": {"morning": "subah", "afternoon": "dopahar", "evening": "shaam"},
+                    "hi": {"morning": "सुबह", "afternoon": "दोपहर", "evening": "शाम"},
+                    "ta": {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"},
+                }[lang]
+                open_str = ", ".join(slot_labels.get(s, s) for s in open_today)
+                return {
+                    "en": f"That {slot} slot for today has already passed. Still open today: {open_str} — or pick another date ({dates_str}, no Sundays).",
+                    "hinglish": f"Aaj ka {slot} slot nikal chuka hai. Aaj available slots: {open_str} — ya koi aur date ({dates_str}, Sunday nahi) batayein.",
+                    "hi": f"आज का {slot} समय निकल चुका है। आज उपलब्ध समय: {open_str} — या कोई अन्य तारीख ({dates_str}, रविवार छोड़कर) चुनें।",
+                    "ta": f"இன்றைய {slot} நேரம் கடந்துவிட்டது. இன்று உள்ள நேரங்கள்: {open_str} — அல்லது வேறு தேதியை ({dates_str}, ஞாயிறு தவிர) தேர்வு செய்யவும்.",
+                }[lang]
             return {
-                "en": f"That {slot} slot for today has already passed. Please choose a later slot today or another date ({dates_str} — no Sundays).",
-                "hinglish": f"Aaj ka {slot} slot nikal chuka hai. Kripya aaj ka agla slot ya koi aur date ({dates_str} — Sunday nahi) batayein.",
-                "hi": f"आज का {slot} समय निकल चुका है। कृपया आज का अगला समय या कोई अन्य तारीख ({dates_str} — रविवार छोड़कर) चुनें।",
-                "ta": f"இன்றைய {slot} நேரம் கடந்துவிட்டது. தயவுசெய்து இன்றைய அடுத்த நேரத்தை அல்லது வேறு தேதியை ({dates_str} — ஞாயிறு தவிர) தேர்வு செய்யவும்.",
+                "en": f"All delivery slots for today have closed. Please choose another date ({dates_str} — no Sundays) and slot (morning, afternoon, or evening).",
+                "hinglish": f"Aaj ke saare delivery slots band ho chuke hain. Kripya koi aur date ({dates_str} — Sunday nahi) aur slot (subah, dopahar, ya shaam) batayein.",
+                "hi": f"आज के सभी डिलीवरी समय समाप्त हो चुके हैं। कृपया कोई अन्य तारीख ({dates_str} — रविवार छोड़कर) और समय (सुबह, दोपहर या शाम) चुनें।",
+                "ta": f"இன்றைய அனைத்து டெலிவரி நேரங்களும் முடிந்துவிட்டன. தயவுசெய்து வேறு தேதியை ({dates_str} — ஞாயிறு தவிர) மற்றும் நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
             }[lang]
 
         if not date_check.valid or not slot:
@@ -1079,6 +1104,8 @@ class NDROrchestrator:
 
         # Validate pincode FIRST if the customer provided one (catches 5-digit pincodes like 41102 on Turn 1)
         if raw_pin:
+            if db.in_transaction():
+                await db.commit()
             pin_res = await verify_pincode_serviceability(self.tms, conv.tms_api_key, raw_pin)
             await self._log_timeline(
                 db,
@@ -1158,8 +1185,6 @@ class NDROrchestrator:
             outbox = await self.tms.schedule_reattempt(
                 db, conv.tms_api_key, shipment.awb, date_iso=pending["date"], slot=pending["slot"]
             )
-            shipment.resolution_status = "rescued"
-            shipment.final_action = "reattempt"
             reply = {
                 "en": f"Done! Your delivery is rescheduled for {pending['date']} ({pending['slot']}).",
                 "hinglish": f"Done! Aapki delivery {pending['date']} ({pending['slot']}) ke liye schedule ho gayi hai.",
@@ -1177,10 +1202,6 @@ class NDROrchestrator:
                 city=pending["city"],
                 pincode=pending["pincode"],
             )
-            shipment.address_line1 = pending["line1"]
-            shipment.address_pincode = pending["pincode"]
-            shipment.resolution_status = "rescued"
-            shipment.final_action = "address_update"
             reply = {
                 "en": f"Done! Your address has been updated (pincode {pending['pincode']}) for the next delivery attempt.",
                 "hinglish": f"Done! Aapka naya address (pincode {pending['pincode']}) update ho gaya hai.",
@@ -1190,9 +1211,6 @@ class NDROrchestrator:
 
         elif action == "prepaid":
             outbox = await self.tms.switch_to_prepaid(db, conv.tms_api_key, shipment.awb)
-            shipment.payment_mode = "PREPAID"
-            shipment.resolution_status = "rescued"
-            shipment.final_action = "prepaid"
             pay_link = (outbox.response_payload or {}).get("payment_link") or ""
             link_suffix = f" Link: {pay_link}" if pay_link else ""
             reply = {
@@ -1206,8 +1224,6 @@ class NDROrchestrator:
             outbox = await self.tms.confirm_rto(
                 db, conv.tms_api_key, shipment.awb, reason=pending.get("reason", "Customer refused")
             )
-            shipment.resolution_status = "rto"
-            shipment.final_action = "rto"
             reply = {
                 "en": f"Understood. Your order has been marked for return to {shipment.brand}.",
                 "hinglish": f"Theek hai, aapka order {shipment.brand} ko return (cancel) mark kar diya gaya hai.",

@@ -428,7 +428,7 @@ async def test_webhook_header_only_and_payload_validation(session_factory, monke
             json=valid_payload,
             headers={"X-Webhook-Secret": "super-secret-hook"},
         )
-        assert ok.status_code == 200 and ok.json() == {"status": "ingested", "awb": "DLV-WH1"}
+        assert ok.status_code == 200 and ok.json() == {"status": "ingested", "awb": "DLV-WH1", "auto_started": False}
 
         # Malformed cod_amount & customer string -> 422 (AUD-04)
         bad_cod = await client.post(

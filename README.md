@@ -20,17 +20,17 @@ All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveal
 
 ---
 
-## 300-Conversation Offline Benchmark & Unit Economics
+## Offline Benchmark & Unit Economics
 
-Evaluated via `eval/run_eval.py` against all 300 multilingual pilot conversations (`Vertex AI gemini-3.5-flash-lite`, plus `data/pii_multilingual_eval_samples.jsonl` and a zero-leak multilingual PII spy scanning stored phones, names, addresses, typed ASCII/Devanagari/Tamil mobile numbers, and EN/HI/TA house/street addresses):
+Evaluated via `eval/run_eval.py` against 306 multilingual conversations (300 pilot samples + 6 typed-PII samples in `data/pii_multilingual_eval_samples.jsonl`) using `gemini-3.5-flash-lite` with an independent zero-leak multilingual PII spy:
 
 | Metric | Result | Target |
 | :--- | :--- | :--- |
-| **Overall Accuracy** | **100.0% (300 / 300)** | ≥ 90% |
-| **By Language** | EN 100% (94/94) · HI 100% (69/69) · Hinglish 100% (88/88) · TA 100% (49/49) | 4 languages |
+| **Overall Accuracy** | **100.0% (306 / 306)** | ≥ 90% |
+| **By Language** | EN 100.0% (95/95) · HI 100.0% (71/71) · HINGLISH 100.0% (89/89) · TA 100.0% (51/51) | 4 languages |
 | **PII Leaks to LLM** | **0** | 0 |
 | **No-Promise Policy Violations** | **0** | 0 |
-| **Combined Cost / Booked Rescue** | **₹0.302** (`₹0.106` LLM + `₹0.197` est. WhatsApp utility) | < ₹10 |
+| **Combined Cost / Booked Rescue** | **₹0.2992** (`₹0.1049` LLM + `₹0.1943` est. WhatsApp utility) | < ₹10 |
 
 ---
 
@@ -70,12 +70,12 @@ alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-Run quality, security, and test gates (**45 tests, 82.62% branch coverage**, 0 ruff/mypy/bandit/pip-audit issues):
+Run quality, security, and test gates (**48 backend tests, ~83% branch coverage**, 0 ruff/mypy/bandit/pip-audit issues):
 ```bash
 ruff check backend/app backend/tests backend/alembic eval/run_eval.py
-PYTHONPATH=backend mypy backend/app --ignore-missing-imports
+PYTHONPATH=backend mypy backend/app backend/alembic eval/run_eval.py --ignore-missing-imports
 bandit -r backend/app -ll -q
-pip-audit -r backend/requirements.txt
+pip-audit -r backend/requirements.lock
 pytest backend/tests --cov=app --cov-branch --cov-fail-under=80 --cov-report=term-missing
 ```
 
@@ -94,7 +94,7 @@ BASE_URL=http://127.0.0.1:3000 node frontend/e2e/smoke.mjs
 ```
 
 ### 3. Production Deployment & Migration Notes
-- Docker builds install exact pinned runtime versions from `backend/requirements.lock` and bundle `alembic/` migrations.
+- Docker builds enforce `--require-hashes` against the full transitive Python 3.12 lockfile (`backend/requirements.lock`) and bundle `alembic/` migrations.
 - In `ENVIRONMENT=production`, startup enforces strong `APP_SECRET_KEY` (≥32 chars) and non-default `OPS_ADMIN_PASSWORD` (≥12 chars), and skips `Base.metadata.create_all`. Run `alembic upgrade head` in a pre-deploy step (if upgrading an older pilot DB originally created via `create_all`, run `alembic stamp 0001_initial && alembic upgrade head` once).
 - For demo/grading deployments, explicitly set `ENABLE_EVAL_HOOKS=true` and `ENABLE_SANDBOX_SIMULATOR=true`.
 
@@ -105,5 +105,5 @@ BASE_URL=http://127.0.0.1:3000 node frontend/e2e/smoke.mjs
 ---
 
 ## AI Usage Log
-- **Tools used:** Gemini (architecture, backend/frontend implementation, modular refactoring, security hardening, and test generation) + Claude Code (read-only 46-item application & browser audit).
-- **Engineering verification:** All 46 audit findings (`AUD-01`–`AUD-46`) were remediated and verified across 45 backend pytest tests (82.62% branch coverage), 8 frontend Vitest + React Testing Library tests, strict `mypy` (`check_untyped_defs = true`), `ruff`, `bandit`, `pip-audit`, `npm audit`, `tsc`, `eslint`, Next.js 16 nonce-CSP production build, Alembic `0001_initial` → `0002_phase3_schema` round-trip verification, pinned `backend/requirements.lock`, and GitHub Actions CI gates.
+- **Tools used:** Gemini (architecture, backend/frontend implementation, modular refactoring, security hardening, and test generation) + Claude Code (read-only 46-item application & browser audit plus follow-up re-audit).
+- **Engineering verification:** Remediated and verified across 48 backend pytest tests (~83% branch coverage), 13 frontend Vitest + React Testing Library tests, Playwright headless browser smoke check (`frontend/e2e/smoke.mjs`), `ruff`, `mypy` (`check_untyped_defs = true`), `bandit`, `pip-audit -r backend/requirements.lock`, `npm audit`, `tsc`, `eslint`, Next.js 16 nonce-CSP production build, Alembic `0001_initial` → `0002_phase3_schema` round-trip verification (SQLite + PostgreSQL 16 in CI), and SHA-pinned GitHub Actions CI. The pilot is scoped as single-replica (`--min-instances 1`) with Redis/Cloud Scheduler documented for future horizontal scaling.

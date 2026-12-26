@@ -9,22 +9,39 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ndr_ci
+          POSTGRES_PASSWORD: ndr_ci_password
+          POSTGRES_DB: dellivery_ndr_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ndr_ci -d dellivery_ndr_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - run: pip install -r backend/requirements-dev.txt
+      - name: Install hashed runtime lockfile + test tools
+        run: |
+          pip install --require-hashes -r backend/requirements.lock
+          pip install -r backend/requirements-tools.txt
       - run: ruff check backend/app backend/tests backend/alembic eval/run_eval.py
-      - run: PYTHONPATH=backend mypy backend/app --ignore-missing-imports
+      - run: PYTHONPATH=backend mypy backend/app backend/alembic eval/run_eval.py --ignore-missing-imports
       - run: bandit -r backend/app -ll -q
-      - run: pip-audit -r backend/requirements.txt
-      - name: Verify Alembic migrations round-trip
+      - run: pip-audit -r backend/requirements.lock
+      - name: Verify Alembic migrations round-trip on PostgreSQL 16
         run: |
           cd backend
-          DATABASE_URL=sqlite+aiosqlite:////tmp/ci_alembic.db PYTHONPATH=. alembic upgrade head
-          DATABASE_URL=sqlite+aiosqlite:////tmp/ci_alembic.db PYTHONPATH=. alembic downgrade 0001_initial
-          DATABASE_URL=sqlite+aiosqlite:////tmp/ci_alembic.db PYTHONPATH=. alembic upgrade head
+          DATABASE_URL=postgresql+asyncpg://ndr_ci:ndr_ci_password@127.0.0.1:5432/dellivery_ndr_ci PYTHONPATH=. alembic upgrade head
+          DATABASE_URL=postgresql+asyncpg://ndr_ci:ndr_ci_password@127.0.0.1:5432/dellivery_ndr_ci PYTHONPATH=. alembic downgrade 0001_initial
+          DATABASE_URL=postgresql+asyncpg://ndr_ci:ndr_ci_password@127.0.0.1:5432/dellivery_ndr_ci PYTHONPATH=. alembic upgrade head
       - run: pytest backend/tests --cov=app --cov-branch --cov-fail-under=80 --cov-report=term-missing
 
   frontend:
@@ -33,8 +50,8 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -45,10 +62,24 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - name: Run Playwright browser smoke test against production build
+        run: |
+          npm install --no-save --legacy-peer-deps playwright
+          npx playwright install --with-deps chromium
+          npx next start -H 127.0.0.1 -p 3000 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:3000/ >/dev/null && break
+            sleep 1
+          done
+          BASE_URL=http://127.0.0.1:3000 node e2e/smoke.mjs
 
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Build backend Docker image
-        run: docker build -f backend/Dockerfile backend
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build and smoke-test backend Docker image
+        run: |
+          docker build -f backend/Dockerfile -t dellivery-backend-ci backend
+          docker run --rm -e ENVIRONMENT=development -e DATABASE_URL=sqlite+aiosqlite:///tmp/smoke.db dellivery-backend-ci             python3 -c "import app.main as m; assert m.app is not None; print('Container import smoke OK')"

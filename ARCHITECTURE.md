@@ -169,7 +169,7 @@ erDiagram
     SHIPMENTS ||--o{ CONVERSATIONS : has
     CONVERSATIONS ||--o{ MESSAGES : contains
     SHIPMENTS ||--o{ TIMELINE_EVENTS : records
-    SHIPMENTS ||--o{ TMS_OUTBOX : writes
+    SHIPMENTS ||..o{ TMS_OUTBOX : "logical (tenant_key_hash, awb)"
     CONVERSATIONS ||--o{ LLM_USAGE_LOGS : tracks
 ```
 

@@ -16,7 +16,7 @@ Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first deliv
 | **RTO Rate (Pilot Brands)** | 31% | **< 24%** | Confirmed RTOs / total pilot NDRs |
 | **Re-attempt Delivery Success** | Manual / low | **> 70%** | Rescheduled shipments delivered on next attempt |
 | **Median Time to Resolve** | Hours–days | **< 2 hours** | Sandbox pilot: `Conversation.created_at → resolved_at` (`get_ops_metrics`); live webhook rollout: `attempted_at → resolved_at` |
-| **Time to First Outreach** | Post-cutoff | **< 30 minutes** | `ndr_ingested` → first outbound message |
+| **Time to First Outreach** | Post-cutoff | **< 30 minutes** *(when auto-outreach is enabled)* | `ndr_ingested` → first outbound message *(manual-only in default sandbox; not computed by `get_ops_metrics`)* |
 | **Cost per Rescued Shipment** | High manual ops cost | **< ₹10** (benchmark ₹0.30) | `(LLM tokens INR + messaging cost) / rescued` |
 | **Safety & Integrity SLAs** | Manual errors | **0% duplicates, 0% PII leaks, 0% false promises** | Automated pytest regressions + audit timeline |
 

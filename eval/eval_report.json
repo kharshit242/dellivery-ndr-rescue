@@ -1,45 +1,46 @@
 {
   "model": "gemini-3.5-flash-lite",
   "provider": "gemini",
-  "total_conversations": 300,
-  "passed": 300,
+  "total_conversations": 306,
+  "pii_multilingual_samples_included": 6,
+  "passed": 306,
   "accuracy_pct": 100.0,
-  "rescued_shipments": 183,
+  "rescued_shipments": 189,
   "pii_leaks": 0,
   "promise_violations": 0,
-  "llm_calls": 275,
-  "total_tokens": 439182,
-  "llm_cost_inr": 19.2974,
-  "whatsapp_est_cost_inr": 36.0,
-  "cost_per_rescued_shipment_inr": 0.3022,
-  "llm_only_cost_per_rescued_inr": 0.1055,
-  "elapsed_seconds": 42.87,
+  "llm_calls": 281,
+  "total_tokens": 454004,
+  "llm_cost_inr": 19.8284,
+  "whatsapp_est_cost_inr": 36.72,
+  "cost_per_rescued_shipment_inr": 0.2992,
+  "llm_only_cost_per_rescued_inr": 0.1049,
+  "elapsed_seconds": 36.41,
   "by_language": {
     "en": {
-      "passed": 94,
-      "total": 94,
+      "passed": 95,
+      "total": 95,
       "accuracy_pct": 100.0
     },
     "hi": {
-      "passed": 69,
-      "total": 69,
+      "passed": 71,
+      "total": 71,
       "accuracy_pct": 100.0
     },
     "hinglish": {
-      "passed": 88,
-      "total": 88,
+      "passed": 89,
+      "total": 89,
       "accuracy_pct": 100.0
     },
     "ta": {
-      "passed": 49,
-      "total": 49,
+      "passed": 51,
+      "total": 51,
       "accuracy_pct": 100.0
     }
   },
   "by_action": {
     "address_update": {
-      "passed": 55,
-      "total": 55,
+      "passed": 57,
+      "total": 57,
       "accuracy_pct": 100.0
     },
     "close_politely": {
@@ -63,13 +64,13 @@
       "accuracy_pct": 100.0
     },
     "prepaid": {
-      "passed": 31,
-      "total": 31,
+      "passed": 32,
+      "total": 32,
       "accuracy_pct": 100.0
     },
     "reattempt": {
-      "passed": 97,
-      "total": 97,
+      "passed": 100,
+      "total": 100,
       "accuracy_pct": 100.0
     },
     "redirect": {

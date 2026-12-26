@@ -7,7 +7,7 @@ See the root [`README.md`](../README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE
 ## Local Commands
 
 ```bash
-npm install
+npm ci --legacy-peer-deps
 npm run dev    # http://localhost:3000 (proxies /api/* and /health to BACKEND_API_URL or http://127.0.0.1:8000)
 npm run lint
 npm run build

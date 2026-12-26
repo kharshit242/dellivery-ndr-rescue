@@ -158,7 +158,7 @@ async def evaluate_one(
         awb = f"EVAL{conv_ref}"
         fake_phone = f"98765{idx:05d}"
         stored_addr = f"99, Old Stored Street #{idx}"
-        customer_name = _EVAL_CUSTOMER_NAMES[idx % len(_EVAL_CUSTOMER_NAMES)]
+        customer_name = str(sample.get("customer_name") or _EVAL_CUSTOMER_NAMES[idx % len(_EVAL_CUSTOMER_NAMES)])
         llm_spy.secret_phones.add(fake_phone)
         llm_spy.secret_addresses.add(stored_addr)
         llm_spy.secret_names.add(customer_name)
@@ -188,7 +188,7 @@ async def evaluate_one(
         }
 
         mock_tms = MockEvalTMSClient({awb: ndr}, bad_pincodes=bad_pins)
-        orchestrator = NDROrchestrator(tms_client=mock_tms, llm_client=llm_spy)
+        orchestrator = NDROrchestrator(tms_client=mock_tms, llm_client=llm_spy)  # type: ignore[arg-type]
 
         # Isolated in-memory SQLite per conversation -> zero write-lock contention at high concurrency
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")

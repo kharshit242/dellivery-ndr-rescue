@@ -51,3 +51,8 @@ Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first deliv
 | **PII sent to third-party LLM / logs** | Legal compliance breach | Never send stored phone/name/address to LLM; scrub spaced phones, first names, and tokenize unit/street prefixes reversibly before LLM calls. |
 | **LLM hallucinating dates, pincodes, or discounts** | Bad schedules or brand chargebacks | Deterministic IST Sunday validator, live TMS pincode check, 2-step confirmation gate, and clause-level concept/refusal no-promise blocker. |
 | **Concurrent reminders or unauthorized webhooks** | Customer spam or spoofed NDRs | Atomic SQL `WHERE reminder_sent_at IS NULL` claim + takeover block; constant-time `X-Webhook-Secret` validation on `/api/webhooks/tms`. |
+
+
+## Sandbox Operational Notes
+- **Auto-outreach toggle (`AUTO_START_OUTREACH`):** Defaults to `false` in the shared pilot sandbox so polling does not flood synthetic NDRs automatically; operators trigger outreach on demand from Ops Desk or enable `AUTO_START_OUTREACH=true` (with IST quiet-hours guard `21:00–09:00`) for production brands.
+- **Voice Preview:** Bonus outbound voice escalation generates 4-language scripts and previews audio via Browser Web Speech TTS (`simulated: true`), explicitly labeled in UI and audit timelines until Exotel/Twilio telephony is wired.

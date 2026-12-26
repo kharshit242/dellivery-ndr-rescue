@@ -1,114 +1,99 @@
 # Dellivery NDR Rescue
 
-Multilingual WhatsApp-style AI agent, fault-tolerant TMS integration, and real-time Ops Console that recovers Cash-on-Delivery (COD) Non-Delivery Reports (NDRs) for Dellivery's 2,000 D2C brands before they convert into ₹150–₹200 Return-to-Origin (RTO) losses.
+Multilingual WhatsApp-style AI agent and Ops Console that recovers failed Indian D2C Cash-on-Delivery (COD) shipments in **English, Hinglish, Hindi (Devanagari), and Tamil** before they turn into ₹150–₹200 RTO freight losses.
 
-* **Live Application & Eval Endpoint:** [https://dellivery-ndr-rescue-xi.vercel.app](https://dellivery-ndr-rescue-xi.vercel.app)
-* **Discovery & Scoping Note:** [`docs/discovery.md`](docs/discovery.md)
-* **System Architecture & Trade-offs:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
-* **Access / Test Login:** No login wall for the 5-day pilot—open the live link directly in an incognito browser to use the **Ops Desk**, **Customer Simulator**, **Brand Policies**, and **Analytics** views. *(In production, `/api/ops/*` would sit behind SSO/RBAC; `POST /api/webhooks/tms` already enforces `X-Webhook-Secret` authentication.)*
+- **Live App (Unified UI + API Proxy):** https://dellivery-ndr-rescue-xi.vercel.app
+- **Architecture & Data Model:** [ARCHITECTURE.md](ARCHITECTURE.md)
+- **Discovery Note (M1):** [docs/discovery.md](docs/discovery.md)
+- **Offline 300-Conversation Eval Report:** [eval/eval_report.json](eval/eval_report.json)
+
+---
+
+## Test Logins & Access (Incognito-Ready)
+
+All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveals, brand policies, and manual TMS overrides require Ops authentication, with strict per-tenant isolation and Fernet encryption at rest for stored TMS credentials:
+
+- **Ops Console Email:** `fatima@dellivery.in`
+- **Ops Console Password:** `DelliveryOps@2026`
+- **One-Click Demo Fill:** Click **Fill Pilot Demo Credentials** on the Ops Login Gate in any incognito browser window.
+- **Customer Simulator (`/?tab=chat`):** Open without Ops login to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
+- **Automated Evaluation Hooks (`/api/eval/*`):** Open when `ENABLE_EVAL_HOOKS=true` so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
+
+---
+
+## 300-Conversation Offline Benchmark & Unit Economics
+
+Evaluated via `eval/run_eval.py` against all 300 multilingual pilot conversations (`Vertex AI gemini-3.5-flash-lite`, zero-leak multilingual PII spy checking stored phones, names, addresses, and typed ASCII/Devanagari/Tamil mobile numbers):
+
+| Metric | Result | Target |
+| :--- | :--- | :--- |
+| **Overall Accuracy** | **100.0% (300 / 300)** | ≥ 90% |
+| **By Language** | EN 100% (94/94) · HI 100% (69/69) · Hinglish 100% (88/88) · TA 100% (49/49) | 4 languages |
+| **PII Leaks to LLM** | **0** | 0 |
+| **No-Promise Policy Violations** | **0** | 0 |
+| **Combined Cost / Booked Rescue** | **₹0.302** (`₹0.106` LLM + `₹0.197` est. WhatsApp utility) | < ₹10 |
 
 ---
 
 ## Feature Completion Matrix
 
-| Requirement | Status | Implementation Highlights |
-| :--- | :---: | :--- |
-| **M1 — Discovery Note** | Done | [`docs/discovery.md`](docs/discovery.md) covering Gurugram NDR desk workflow, RTO strategy, pilot KPIs, scope/non-scope, assumptions, and risks. |
-| **M2 — Resilient TMS Client** | Done | Per-`tms_api_key` token-bucket rate limiter (24 req/min), exponential backoff + jitter on `5xx`/timeouts/`429`/non-JSON `2xx`, 50/page pagination tolerant of malformed items, and crash-safe `tms_outbox` with versioned `Idempotency-Key`s (supports mind-changes like `morning → evening → morning`) plus automatic background retry sweeps. |
-| **M3 — Multilingual Agent** | Done | Reason-specific openings across all 5 `reason_code`s, native English / Hinglish / Hindi Devanagari / Tamil script replies, 2-step confirmation before writes, atomic max-1 reminder cap (blocked during human takeover), and polite closure on refusal/abuse. |
-| **M4 — Write-Back & Timeline** | Done | Synchronous TMS write-backs (`reattempt`, `address_update`, `prepaid`, `rto`, `opt_out`), persistent outbox audit proof, and chronological IST per-shipment event timeline. |
-| **M5 — Ops Console** | Done | Single-viewport dark Ops Desk: live KPI ribbon (`in_progress` + `uncontacted`), batch-queried filterable NDR queue, split-pane chat, Human Takeover / Hand Back to AI, brand-policy-enforced manual TMS override (with Sunday block + RTO confirmation), and masked phone reveal (audit-logged). |
-| **M6 — Safety & Privacy** | Done | Deterministic PII masking (spaced phones, first names, reversible `[UNIT_X]` street/flat tokens) before LLM calls and log writes, clause-level concept/refusal no-promise guard (zero discounts/refunds/freebies), and local-first `STOP` opt-out that persists even if TMS is down and blocks re-contact. |
-| **G1 — 300-Conv Eval & ₹/Rescue** | Done | [`eval/run_eval.py`](eval/run_eval.py) replays all 300 pilot conversations with a zero-PII spy and live INR token/WhatsApp cost tracking ([`eval/eval_report.json`](eval/eval_report.json)). |
-| **G2 — Per-Brand Configs** | Done | Database-backed per-brand tone, allowed actions (enforced in both AI chat and manual ops overrides), supported languages, and support contact—editable live in **Brand Policies**. |
-| **Bonus 1 — Outbound Voice Call** | Done | Multilingual (`en-IN`, `hi-IN`, `ta-IN`) AI outbound voice escalation fallback with live Web Speech playback and `voice_call_initiated` timeline logging. |
-| **Bonus 2 — Pincode Serviceability** | Done | Live `GET /v1/pincodes/{pincode}` validation before confirming address updates; rejects invalid/unserviceable pincodes while preserving partial address state across turns. |
-| **Bonus 3 — Native Hindi & Tamil** | Done | Script-aware detection and native Devanagari (`hi`) & Tamil (`ta`) generation verified at 100% accuracy in the 300-conversation benchmark. |
-
----
-
-## 300-Conversation Eval Benchmark & Unit Economics (G1)
-
-Evaluated via `backend/.venv/bin/python -u eval/run_eval.py --concurrency 12` against `data/sample_conversations.jsonl` using **Vertex AI `gemini-3.5-flash-lite`** (`temperature=0.0`) with `PIISpyLLMClient`:
-
-| Metric | Result | Pilot Target |
-| :--- | :---: | :---: |
-| **Overall Outcome Accuracy** | **100.0% (300 / 300)** | ≥95% |
-| **Rescued Shipments** | **183** | — |
-| **PII Leaks in LLM Prompts** | **0** | 0 |
-| **Discount / Refund Promise Violations** | **0** | 0 |
-| **LLM Cost (300 conversations, 439,996 tokens)** | **₹19.43** | — |
-| **Est. WhatsApp Utility Cost (300 × ₹0.12)** | **₹36.00** | — |
-| **LLM-Only Cost / Rescued Shipment** | **₹0.1062** | — |
-| **Combined Cost / Rescued Shipment** | **₹0.3029** | **< ₹10.00** |
-| **Total Runtime (12× concurrency)** | **45.63s** | — |
-
-**Breakdown by Language:** English `100.0%` (94/94) · Hinglish `100.0%` (88/88) · Hindi `100.0%` (69/69) · Tamil `100.0%` (49/49)  
-**Breakdown by Action:** `reattempt` 97/97 (100%) · `address_update` 55/55 (100%) · `prepaid` 31/31 (100%) · `rto` 26/26 (100%) · `no_reply` 21/21 (100%) · `close_politely` 20/20 (100%) · `redirect` 18/18 (100%) · `no_promise` 17/17 (100%) · `opt_out` 15/15 (100%)
-
----
-
-## Automated Eval Hooks Contract
-
-Enabled via `ENABLE_EVAL_HOOKS=true` and proxied transparently through the Vercel live URL to Cloud Run (`asia-south1`):
-
-```bash
-# 1. Start conversation for an AWB using any sandbox tenant key
-POST https://dellivery-ndr-rescue-xi.vercel.app/api/eval/conversations
-{"awb": "DLV...", "tms_api_key": "tms_..."}
-# -> {"conversation_id": "...", "messages": [{"text": "..."}]}
-
-# 2. Deliver one customer message (all TMS writes complete synchronously before HTTP 200)
-POST https://dellivery-ndr-rescue-xi.vercel.app/api/eval/conversations/{conversation_id}/messages
-{"text": "Haan sahi hai"}
-# -> {"messages": [{"text": "..."}]}
-```
+| Milestone | Scope | Status |
+| :--- | :--- | :--- |
+| **M1** | Discovery note (`docs/discovery.md`) | Complete |
+| **M2** | Resilient TMS client: per-key 24 RPM rate limiter, backoff/jitter, non-JSON guard, cross-action versioned `Idempotency-Key` outbox, stale-write superseding, per-item savepoint poller | Complete |
+| **M3** | Multilingual AI agent (`en`, `hinglish`, `hi`, `ta`): 2-step propose-then-confirm, Sunday + same-day IST slot cutoffs, live pincode serviceability, graceful LLM outage fallback | Complete |
+| **M4** | Per-shipment audit timeline, outbox inspection, server-derived actor identity, audited opt-out undo, multi-attempt NDR reopening | Complete |
+| **M5** | Authenticated Ops Desk: KPI ribbon, SQL-paged queue with offset "Load More", human takeover & hand-back, sticky 60s `POST` phone reveal, draft resets on AWB switch, URL routing (`/analytics`, `/brands`, `/simulator`), mobile-responsive layout | Complete |
+| **M6** | Hard `STOP` / opt-out (local-first lock + emoji/Indic recall + delivery-instruction precision), multilingual PII masking (ASCII/Devanagari/Tamil), strict no-promise guard | Complete |
+| **G1** | Live token & INR unit-economics dashboard + dynamic `eval_report.json` loader | Complete |
+| **G2** | Per-brand rescue policies (tone, strict enum actions/languages, support contact) | Complete |
+| **Bonus 1** | Simulated outbound multilingual voice script preview (Browser Web Speech TTS, explicitly labeled as simulated, blocked on `STOP`) | Complete |
+| **Bonus 2** | Automatic no-reply reminder (max 1/1 atomic lock) + ops escalation + automatic failed-outbox retry sweep | Complete |
+| **Bonus 3** | Header-authenticated TMS webhook ingestion (`X-Webhook-Secret`, strict `422` validation) | Complete |
 
 ---
 
 ## Local Setup & Tests
 
 ### Prerequisites
-* Python 3.12+ and Node.js 20+
-* Google Cloud ADC (`gcloud auth application-default login`) or a Gemini / NVIDIA NIM API key
-* A sandbox `TMS_API_KEY` from `POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants`
-* Unzip the pilot pack into `data/` (`data/sample_conversations.jsonl`) before running `eval/run_eval.py`
+- Python 3.12+, Node.js 22+
+- A sandbox `TMS_API_KEY` from `POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants`
+- Vertex AI ADC (`gcloud auth application-default login`) or `GEMINI_API_KEY` (and optional `NVIDIA_NIM_API_KEY` fallback)
+- Optional: unzip the pilot pack into `data/` before running `eval/run_eval.py`
 
-### 1. Backend (FastAPI)
+### 1. Backend (FastAPI + Alembic + Pytest)
 ```bash
 cp .env.example .env
-# Fill in TMS_API_KEY, TMS_WEBHOOK_SECRET, and LLM credentials in .env
-
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt aiosqlite
+pip install -r requirements-dev.txt
+alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-### 2. Frontend (Next.js)
+Run quality & test suite (30 tests, 80% branch coverage, 0 ruff/mypy errors):
+```bash
+ruff check backend/app backend/tests eval/run_eval.py
+PYTHONPATH=backend mypy backend/app --ignore-missing-imports
+pytest backend/tests --cov=app --cov-branch --cov-report=term-missing
+```
+
+### 2. Frontend (Next.js + Vitest)
 ```bash
 cd frontend
-npm install
+npm ci --legacy-peer-deps
+npm test
+npx tsc --noEmit && npm run lint && npm run build
 npm run dev
-# Opens http://localhost:3000 (proxies /api/* to http://127.0.0.1:8000)
 ```
 
-### 3. Unit, Chaos, Regression & Eval Tests
-```bash
-# 23 automated tests (dropped-response idempotency, mind-change versioning, non-JSON 200 rejection,
-# local-first STOP persistence, concurrent reminder atomicity, PII/promise guards, webhook auth, brand policies)
-backend/.venv/bin/pytest backend/tests -v
-
-# Full 300-conversation benchmark
-backend/.venv/bin/python -u eval/run_eval.py --concurrency 12
-```
+### 3. Automated Eval Contract
+- `POST /api/eval/conversations` `{"awb": "...", "tms_api_key": "..."}` → `{"conversation_id": "...", "messages": [{"text": "..."}]}`
+- `POST /api/eval/conversations/{conversation_id}/messages` `{"text": "..."}` → `{"messages": [{"text": "..."}]}` (synchronous TMS write-back before HTTP 200)
 
 ---
 
 ## AI Usage Log
-* **Tools Used:** Gemini (architecture design, iterative debugging, prompt/validator review, frontend Tailwind/React refactoring, QA audit remediation, and documentation drafting).
-* **How AI Was Used vs. Manual Engineering:**
-  * Used AI to accelerate FastAPI/SQLAlchemy boilerplate, Next.js Ops Console components, and `pytest` + 300-conversation eval harness scaffolding.
-  * Manually inspected live TMS sandbox API responses, resolved contract mismatches (`data`/`next_page` pagination, `valid`/`serviceable` pincode flags, `db-f1-micro` connection limits), debugged Vertex AI ADC initialization vs. NIM failover, hardened deterministic validators and safety guards after running a full read-only QA audit (local-first `STOP` lock, mind-change key versioning, non-JSON 200 rejection, atomic reminder claims, N+1 query batching, and concept-based multilingual no-promise checks), and verified UI state transitions end-to-end.
-  * Verified all changes with 23 automated `pytest` tests, a 300/300 Vertex AI benchmark, `tsc`/`eslint`/`next build`, and fresh-tenant live production probes against Vercel + Cloud Run.
+- **Tools used:** Gemini (architecture, backend/frontend implementation, security hardening, and test generation) + Claude Code (read-only 46-item application & browser audit on commit `457f3f0`).
+- **Engineering verification:** All 46 audit findings were systematically triaged and remediated with regression tests (30 backend pytest tests at 80% branch coverage, 3 Vitest frontend tests, 0 ruff/mypy/tsc/eslint errors, Alembic initial migration, GitHub Actions CI, and live Cloud Run + Vercel production verification).

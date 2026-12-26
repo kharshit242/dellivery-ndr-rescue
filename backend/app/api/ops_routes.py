@@ -346,6 +346,7 @@ async def get_eval_report(user: OpsUser = Depends(require_ops_auth)):
     """Loads the latest offline 300-conversation evaluation report dynamically from disk (AUD-45)."""
     candidates = [
         Path(__file__).resolve().parents[3] / "eval" / "eval_report.json",
+        Path(__file__).resolve().parents[1] / "eval_report.json",
         Path("/app/eval/eval_report.json"),
     ]
     for path in candidates:

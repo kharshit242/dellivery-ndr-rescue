@@ -37,17 +37,25 @@ class Settings(BaseSettings):
 
     # Ops Auth & At-Rest Encryption (AUD-01, AUD-13)
     app_secret_key: str = "dev-insecure-change-me-in-production"
+    app_secret_key_previous: str = ""  # Comma-separated prior keys for MultiFernet rotation
     ops_admin_email: str = "fatima@dellivery.in"
     ops_admin_password: str = "DelliveryOps@2026"
     ops_admin_name: str = "Fatima (NDR Desk)"
+    ops_users_json: str = ""  # Optional JSON list of per-agent accounts [{email,password,name,role}]
     ops_token_ttl_hours: int = 12
+    tms_key_retention_hours: int = 48  # Grace TTL after resolution before clearing stored TMS key
 
     # Rate Limiting & Request Caps (AUD-20)
+    trusted_proxy_hops: int = 1  # Rightmost X-Forwarded-For hop added by edge proxy (0 = ignore XFF)
     rate_limit_requests_per_min: int = 120
+    eval_rate_limit_per_min: int = 600
+    per_conversation_rate_limit_per_min: int = 30
+    sandbox_ndr_rate_limit_per_hour: int = 20
     max_request_body_bytes: int = 65536  # 64 KB max JSON payload
 
-    # Flags
-    enable_eval_hooks: bool = True
+    # Flags (secure by default; enable explicitly via env on demo/grading deployments)
+    enable_eval_hooks: bool = False
+    enable_sandbox_simulator: bool = False
     enable_background_poller: bool = True
     auto_start_outreach: bool = False
     outreach_quiet_start_hour_ist: int = 21

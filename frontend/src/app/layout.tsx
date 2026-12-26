@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { Geist, Geist_Mono, Noto_Sans_Devanagari } from "next/font/google";
 import "./globals.css";
 
@@ -25,9 +26,11 @@ export const metadata: Metadata = {
     "Multilingual AI NDR recovery console and WhatsApp-style customer simulator for Indian D2C COD deliveries.",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
+  // Reading x-nonce opts App Router pages into dynamic rendering so Next.js attaches the CSP nonce
+  await headers();
   return (
     <html
       lang="en"

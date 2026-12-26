@@ -13,6 +13,7 @@ from app.services.security import (
     create_chat_token,
     require_chat_or_ops_access,
     require_ops_auth,
+    verify_ops_token,
 )
 from app.services.tms_client import TMSClientError, hash_api_key
 
@@ -54,6 +55,14 @@ async def create_sandbox_ndr_and_start_chat(
 ):
     """Demo simulator: mints a fresh synthetic NDR in TMS sandbox and issues a scoped chat token."""
     settings = get_settings()
+    if not settings.enable_sandbox_simulator:
+        auth = (request.headers.get("Authorization") or "").strip()
+        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not verify_ops_token(bearer, settings):
+            raise HTTPException(
+                status_code=403,
+                detail="Sandbox simulator is disabled. Set ENABLE_SANDBOX_SIMULATOR=true or authenticate as Ops.",
+            )
     if not settings.tms_api_key:
         raise HTTPException(status_code=400, detail="TMS_API_KEY not configured")
 

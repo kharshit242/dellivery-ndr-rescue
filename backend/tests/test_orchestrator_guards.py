@@ -147,7 +147,11 @@ async def test_send_one_reminder_skips_already_escalated(db_session):
 
 
 @pytest.mark.asyncio
-async def test_eval_route_maps_tms_errors(db_session):
+async def test_eval_route_maps_tms_errors(db_session, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+    get_settings.cache_clear()
     app = FastAPI()
     app.include_router(eval_router)
 
@@ -173,3 +177,4 @@ async def test_eval_route_maps_tms_errors(db_session):
         )
         assert resp_msg.status_code == 502
         assert "TMS 503" in resp_msg.json()["detail"]
+    get_settings.cache_clear()

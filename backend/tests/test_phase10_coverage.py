@@ -314,6 +314,7 @@ async def test_poller_reminders_and_full_cycle(sf):
 @pytest.mark.asyncio
 async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
     monkeypatch.setenv("TMS_API_KEY", "e2e-ops-key")
+    monkeypatch.setenv("ENABLE_SANDBOX_SIMULATOR", "true")
     get_settings.cache_clear()
 
     ndr = {

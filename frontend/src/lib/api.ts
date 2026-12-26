@@ -506,6 +506,20 @@ export const api = {
 
   getMe: () => apiFetch<OpsUser>("/api/ops/auth/me"),
 
+  logout: async () => {
+    const token = getOpsToken();
+    clearOpsSession();
+    if (!token) return;
+    try {
+      await fetch("/api/ops/auth/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Best-effort server revocation
+    }
+  },
+
   getMetrics: () => apiFetch<OpsMetrics>("/api/ops/metrics"),
 
   getEvalReport: () => apiFetch<EvalReport>("/api/ops/eval-report"),

@@ -14,7 +14,7 @@ from app.db.session import AsyncSessionLocal, init_db
 from app.services.llm_client import LLMClient
 from app.services.orchestrator import NDROrchestrator
 from app.services.poller import background_poll_loop
-from app.services.security import SecurityMiddleware
+from app.services.security import SecurityMiddleware, validate_production_security
 from app.services.tms_client import TMSClient
 
 DEFAULT_BRAND_CONFIGS = [
@@ -112,6 +112,7 @@ async def seed_brand_configs() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    validate_production_security(settings)
     await init_db()
     await seed_brand_configs()
 
@@ -168,6 +169,9 @@ app.add_middleware(
     SecurityMiddleware,
     max_body_bytes=_settings.max_request_body_bytes,
     rate_limit_per_min=_settings.rate_limit_requests_per_min,
+    eval_rate_limit_per_min=_settings.eval_rate_limit_per_min,
+    per_conversation_rate_limit_per_min=_settings.per_conversation_rate_limit_per_min,
+    sandbox_ndr_rate_limit_per_hour=_settings.sandbox_ndr_rate_limit_per_hour,
 )
 app.add_middleware(
     CORSMiddleware,

@@ -4,19 +4,32 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-from cryptography.fernet import Fernet, InvalidToken
-from fastapi import HTTPException, Request
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings, get_settings
 
 _ENC_PREFIX = "enc:v1:"
+_DEFAULT_INSECURE_SECRETS = {
+    "",
+    "dev-insecure-change-me-in-production",
+    "replace_with_random_32_byte_secret",
+}
+_DEFAULT_INSECURE_PASSWORDS = {
+    "",
+    "DelliveryOps@2026",
+}
+_CHAT_MSG_CID_RE = re.compile(r"^/api/(?:chat|eval/conversations)/([^/]+)/messages$")
 
 
 @dataclass(frozen=True)
@@ -26,16 +39,41 @@ class OpsUser:
     role: str = "ops_admin"
 
 
+def validate_production_security(settings: Settings) -> None:
+    """Fail fast on startup in production if default/weak secrets remain configured (AUD-01, AUD-13)."""
+    if settings.environment.lower() != "production":
+        return
+    secret = (settings.app_secret_key or "").strip()
+    if secret in _DEFAULT_INSECURE_SECRETS or len(secret) < 32:
+        raise RuntimeError(
+            "Refusing to start in production: APP_SECRET_KEY must be a strong random secret (>= 32 chars)."
+        )
+    admin_pw = (settings.ops_admin_password or "").strip()
+    if admin_pw in _DEFAULT_INSECURE_PASSWORDS or len(admin_pw) < 12:
+        raise RuntimeError(
+            "Refusing to start in production: OPS_ADMIN_PASSWORD must be changed from the default (>= 12 chars)."
+        )
+
+
+def _derive_fernet_key(secret: str) -> bytes:
+    digest = hashlib.sha256(secret.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
 def _signing_key(settings: Settings) -> bytes:
     return hashlib.sha256(settings.app_secret_key.encode("utf-8")).digest()
 
 
-def _fernet(settings: Settings) -> Fernet:
-    key = base64.urlsafe_b64encode(_signing_key(settings))
-    return Fernet(key)
+def _fernet(settings: Settings) -> MultiFernet:
+    keys = [Fernet(_derive_fernet_key(settings.app_secret_key))]
+    for raw_prev in (settings.app_secret_key_previous or "").split(","):
+        prev = raw_prev.strip()
+        if prev and prev != settings.app_secret_key:
+            keys.append(Fernet(_derive_fernet_key(prev)))
+    return MultiFernet(keys)
 
 
-# --- At-Rest Encryption for Stored TMS Keys (AUD-13) ---
+# --- At-Rest Encryption for Stored TMS Keys with MultiFernet Rotation (AUD-13) ---
 
 def encrypt_secret(plaintext: str, settings: Settings | None = None) -> str:
     if not plaintext:
@@ -61,7 +99,22 @@ def decrypt_secret(ciphertext: str | None, settings: Settings | None = None) -> 
         raise ValueError("Failed to decrypt stored credential (check APP_SECRET_KEY)") from exc
 
 
-# --- Signed Token Helpers (HMAC-SHA256) ---
+# --- Signed Token Helpers (HMAC-SHA256) + Server-Side Revocation Store ---
+
+_REVOKED_JTIS: dict[str, float] = {}
+
+
+def _prune_revoked_jtis(now: float | None = None) -> None:
+    ts = now if now is not None else time.time()
+    expired = [jti for jti, exp in _REVOKED_JTIS.items() if exp <= ts]
+    for jti in expired:
+        _REVOKED_JTIS.pop(jti, None)
+
+
+def clear_revoked_tokens() -> None:
+    """Test helper to reset in-memory revocation state."""
+    _REVOKED_JTIS.clear()
+
 
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
@@ -102,14 +155,45 @@ def _verify_signed_token(token: str, settings: Settings) -> dict[str, Any] | Non
     return data
 
 
-# --- Ops Console Auth (AUD-01) ---
+# --- Ops Console Auth, Per-Agent RBAC & Revocation (AUD-01) ---
+
+def _configured_ops_accounts(settings: Settings) -> list[tuple[str, str, str, str]]:
+    """Returns configured (email_lower, password, display_name, role) tuples."""
+    accounts: list[tuple[str, str, str, str]] = []
+    seen_emails: set[str] = set()
+
+    raw_users = (settings.ops_users_json or "").strip()
+    if raw_users:
+        try:
+            parsed = json.loads(raw_users)
+        except json.JSONDecodeError:
+            parsed = []
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    continue
+                email = str(entry.get("email") or "").strip().lower()
+                password = str(entry.get("password") or "")
+                name = str(entry.get("name") or email).strip()
+                role = str(entry.get("role") or "ops_agent").strip().lower()
+                if role not in {"ops_admin", "ops_agent"}:
+                    role = "ops_agent"
+                if email and password and email not in seen_emails:
+                    seen_emails.add(email)
+                    accounts.append((email, password, name, role))
+
+    admin_email = settings.ops_admin_email.strip().lower()
+    if admin_email and settings.ops_admin_password and admin_email not in seen_emails:
+        accounts.append((admin_email, settings.ops_admin_password, settings.ops_admin_name, "ops_admin"))
+    return accounts
+
 
 def authenticate_ops_user(email: str, password: str, settings: Settings | None = None) -> OpsUser | None:
     cfg = settings or get_settings()
-    if hmac.compare_digest(email.strip().lower(), cfg.ops_admin_email.strip().lower()) and hmac.compare_digest(
-        password, cfg.ops_admin_password
-    ):
-        return OpsUser(email=cfg.ops_admin_email.strip().lower(), name=cfg.ops_admin_name, role="ops_admin")
+    target_email = email.strip().lower()
+    for acc_email, acc_password, acc_name, acc_role in _configured_ops_accounts(cfg):
+        if hmac.compare_digest(target_email, acc_email) and hmac.compare_digest(password, acc_password):
+            return OpsUser(email=acc_email, name=acc_name, role=acc_role)
     return None
 
 
@@ -118,6 +202,7 @@ def create_ops_token(user: OpsUser, settings: Settings | None = None) -> tuple[s
     ttl_seconds = max(300, cfg.ops_token_ttl_hours * 3600)
     payload = {
         "typ": "ops",
+        "jti": str(uuid.uuid4()),
         "sub": user.email,
         "name": user.name,
         "role": user.role,
@@ -131,12 +216,34 @@ def verify_ops_token(token: str, settings: Settings | None = None) -> OpsUser | 
     data = _verify_signed_token(token, cfg)
     if not data or data.get("typ") != "ops":
         return None
+    jti = data.get("jti")
+    if isinstance(jti, str):
+        _prune_revoked_jtis()
+        if jti in _REVOKED_JTIS:
+            return None
     sub = data.get("sub")
     name = data.get("name")
     role = data.get("role", "ops_admin")
     if not isinstance(sub, str) or not isinstance(name, str):
         return None
     return OpsUser(email=sub, name=name, role=str(role))
+
+
+def revoke_ops_token(token: str, settings: Settings | None = None) -> bool:
+    """Revokes a valid ops token server-side until its natural expiration (AUD-01)."""
+    cfg = settings or get_settings()
+    data = _verify_signed_token(token, cfg)
+    if not data or data.get("typ") != "ops":
+        return False
+    jti = data.get("jti")
+    exp = data.get("exp")
+    if not isinstance(jti, str) or not isinstance(exp, (int, float)):
+        return False
+    _prune_revoked_jtis()
+    if len(_REVOKED_JTIS) > 10000:
+        _REVOKED_JTIS.clear()
+    _REVOKED_JTIS[jti] = float(exp)
+    return True
 
 
 def _extract_bearer(request: Request) -> str:
@@ -156,6 +263,21 @@ async def require_ops_auth(request: Request) -> OpsUser:
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+def require_ops_role(*allowed_roles: str):
+    async def _dependency(user: OpsUser = Depends(require_ops_auth)) -> OpsUser:
+        if user.role not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Insufficient permissions (requires role: {', '.join(allowed_roles)}).",
+            )
+        return user
+
+    return _dependency
+
+
+require_ops_admin = require_ops_role("ops_admin")
 
 
 # --- Per-Conversation Signed Chat Tokens (AUD-01) ---
@@ -191,7 +313,30 @@ def require_chat_or_ops_access(request: Request, conversation_id: str) -> None:
     raise HTTPException(status_code=401, detail="Missing or invalid chat session token")
 
 
-# --- Per-IP Sliding Window Rate Limiter & Max Body Size Middleware (AUD-20) ---
+# --- Trusted-Proxy Client IP Extraction (AUD-20) ---
+
+def _extract_ip_from_headers(
+    headers: Headers,
+    client_host: str | None,
+    trusted_proxy_hops: int,
+) -> str:
+    if trusted_proxy_hops > 0:
+        raw_xff = headers.get("x-forwarded-for") or ""
+        hops = [part.strip() for part in raw_xff.split(",") if part.strip()]
+        if hops:
+            # Take the rightmost client entry appended by our trusted edge proxy, ignoring spoofed prefixes
+            idx = max(0, len(hops) - trusted_proxy_hops)
+            return hops[idx]
+    return client_host or "unknown"
+
+
+def extract_client_ip(request: Request, settings: Settings | None = None) -> str:
+    cfg = settings or get_settings()
+    client_host = request.client.host if request.client else None
+    return _extract_ip_from_headers(request.headers, client_host, cfg.trusted_proxy_hops)
+
+
+# --- Sliding Window Rate Limiters & Pure-ASGI Security Middleware (AUD-20, AUD-36) ---
 
 class _SlidingWindowLimiter:
     def __init__(self, max_requests: int, window_seconds: float = 60.0):
@@ -216,43 +361,176 @@ class _SlidingWindowLimiter:
         return True
 
 
-class SecurityMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, *, max_body_bytes: int = 65536, rate_limit_per_min: int = 120):
-        super().__init__(app)
+class SecurityMiddleware:
+    """
+    Pure-ASGI security middleware enforcing:
+    1. Streaming request-body size caps without buffering unbounded payloads (413)
+    2. Trusted-proxy per-IP, per-eval-tenant, per-conversation, and sandbox-NDR rate limits (429)
+    3. Defense-in-depth HTTP security headers (HSTS, XFO, XCTO, Referrer-Policy, Permissions-Policy)
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_body_bytes: int = 65536,
+        rate_limit_per_min: int = 120,
+        eval_rate_limit_per_min: int = 600,
+        per_conversation_rate_limit_per_min: int = 30,
+        sandbox_ndr_rate_limit_per_hour: int = 20,
+    ):
+        self.app = app
         self.max_body_bytes = max_body_bytes
-        self.limiter = _SlidingWindowLimiter(max_requests=rate_limit_per_min, window_seconds=60.0)
+        self.ip_limiter = _SlidingWindowLimiter(max_requests=rate_limit_per_min, window_seconds=60.0)
+        self.eval_limiter = _SlidingWindowLimiter(max_requests=eval_rate_limit_per_min, window_seconds=60.0)
+        self.conv_limiter = _SlidingWindowLimiter(
+            max_requests=per_conversation_rate_limit_per_min, window_seconds=60.0
+        )
+        self.sandbox_limiter = _SlidingWindowLimiter(
+            max_requests=sandbox_ndr_rate_limit_per_hour, window_seconds=3600.0
+        )
 
-    async def dispatch(self, request: Request, call_next):
-        path = request.url.path
+    @staticmethod
+    def _security_headers(scope: Scope, headers: Headers) -> dict[str, str]:
+        out = {
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+            "Permissions-Policy": "camera=(), geolocation=(), microphone=()",
+        }
+        settings = get_settings()
+        proto = (headers.get("x-forwarded-proto") or scope.get("scheme") or "").lower()
+        if settings.environment.lower() == "production" or proto == "https":
+            out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return out
 
-        # Enforce request body size limit across all write endpoints (AUD-20)
-        if request.method in {"POST", "PUT", "PATCH"}:
-            content_length = request.headers.get("content-length")
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method") or "GET").upper()
+        path = str(scope.get("path") or "/")
+        headers = Headers(scope=scope)
+        sec_headers = self._security_headers(scope, headers)
+        downstream_receive = receive
+        buffered_body: bytes | None = None
+
+        # 1. Streaming request-body size enforcement across all write endpoints (AUD-20)
+        if method in {"POST", "PUT", "PATCH"}:
+            content_length = headers.get("content-length")
             if content_length:
                 try:
                     if int(content_length) > self.max_body_bytes:
-                        return JSONResponse(
+                        resp = JSONResponse(
                             status_code=413,
                             content={"detail": f"Request body too large (max {self.max_body_bytes} bytes)"},
+                            headers=sec_headers,
                         )
+                        await resp(scope, receive, send)
+                        return
                 except ValueError:
                     pass
-            body = await request.body()
-            if len(body) > self.max_body_bytes:
-                return JSONResponse(
-                    status_code=413,
-                    content={"detail": f"Request body too large (max {self.max_body_bytes} bytes)"},
-                )
 
-        # Apply per-IP rate limiting (exempt /health and /api/eval/* so grader bursts aren't throttled)
-        if path != "/health" and not path.startswith("/api/eval/"):
-            forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-            client_ip = forwarded or (request.client.host if request.client else "unknown")
-            if not self.limiter.allow(client_ip):
-                return JSONResponse(
-                    status_code=429,
-                    content={"detail": "Rate limit exceeded. Please retry shortly."},
-                    headers={"Retry-After": "60"},
-                )
+            chunks: list[bytes] = []
+            total_size = 0
+            while True:
+                msg = await receive()
+                if msg["type"] == "http.disconnect":
+                    return
+                part = msg.get("body", b"")
+                total_size += len(part)
+                if total_size > self.max_body_bytes:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"detail": f"Request body too large (max {self.max_body_bytes} bytes)"},
+                        headers=sec_headers,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if part:
+                    chunks.append(part)
+                if not msg.get("more_body", False):
+                    break
 
-        return await call_next(request)
+            buffered_body = b"".join(chunks)
+            body_sent = False
+
+            async def _replay_receive() -> Message:
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": buffered_body or b"", "more_body": False}
+                return await receive()
+
+            downstream_receive = _replay_receive
+
+        # 2. Rate limiting (exempt only /health and CORS preflight OPTIONS)
+        if path != "/health" and method != "OPTIONS":
+            settings = get_settings()
+            client = scope.get("client")
+            client_host = client[0] if client else None
+            client_ip = _extract_ip_from_headers(headers, client_host, settings.trusted_proxy_hops)
+
+            if path.startswith("/api/eval/"):
+                tenant_tag = "default"
+                if buffered_body:
+                    try:
+                        parsed = json.loads(buffered_body.decode("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("tms_api_key"):
+                            tenant_tag = hashlib.sha256(
+                                str(parsed["tms_api_key"]).encode("utf-8")
+                            ).hexdigest()[:16]
+                    except Exception:
+                        pass
+                if not self.eval_limiter.allow(f"eval:{client_ip}:{tenant_tag}"):
+                    resp = JSONResponse(
+                        status_code=429,
+                        content={"detail": "Eval rate limit exceeded. Please retry shortly."},
+                        headers={**sec_headers, "Retry-After": "60"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            else:
+                if not self.ip_limiter.allow(client_ip):
+                    resp = JSONResponse(
+                        status_code=429,
+                        content={"detail": "Rate limit exceeded. Please retry shortly."},
+                        headers={**sec_headers, "Retry-After": "60"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+            # Strict hourly cap on sandbox NDR minting (AUD-01, AUD-20)
+            if method == "POST" and path == "/api/chat/sandbox-ndr":
+                if not self.sandbox_limiter.allow(f"sandbox:{client_ip}"):
+                    resp = JSONResponse(
+                        status_code=429,
+                        content={"detail": "Sandbox NDR mint limit exceeded. Please try again later."},
+                        headers={**sec_headers, "Retry-After": "3600"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+            # Per-conversation message rate limit (AUD-20)
+            conv_match = _CHAT_MSG_CID_RE.match(path)
+            if method == "POST" and conv_match:
+                cid = conv_match.group(1)
+                if not self.conv_limiter.allow(f"conv:{cid}"):
+                    resp = JSONResponse(
+                        status_code=429,
+                        content={"detail": "Too many messages for this conversation. Please slow down."},
+                        headers={**sec_headers, "Retry-After": "60"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        async def _send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                mutable = MutableHeaders(scope=message)
+                for key, val in sec_headers.items():
+                    if key.lower() not in mutable:
+                        mutable[key] = val
+            await send(message)
+
+        await self.app(scope, downstream_receive, _send_with_headers)

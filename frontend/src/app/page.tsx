@@ -104,7 +104,7 @@ export default function HomePage() {
   };
 
   const handleLogout = () => {
-    clearOpsSession();
+    void api.logout();
     setOpsUser(null);
   };
 

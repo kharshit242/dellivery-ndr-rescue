@@ -32,7 +32,10 @@ from app.services.security import (
     authenticate_ops_user,
     create_chat_token,
     create_ops_token,
+    extract_client_ip,
+    require_ops_admin,
     require_ops_auth,
+    revoke_ops_token,
 )
 from app.services.tms_client import TMSClientError, hash_api_key
 from app.services.validators import validate_reattempt_date, verify_pincode_serviceability
@@ -75,9 +78,15 @@ def _iso_utc(dt: datetime | None) -> str | None:
     return u.isoformat().replace("+00:00", "Z") if u else None
 
 
-def _ops_tenant_hash() -> str | None:
+def _ops_tenant_hash() -> str:
+    """Fails closed when TMS_API_KEY is empty so tenant isolation can never be bypassed (AUD-19)."""
     key = (get_settings().tms_api_key or "").strip()
-    return hash_api_key(key) if key else None
+    if not key:
+        raise HTTPException(
+            status_code=503,
+            detail="TMS_API_KEY is not configured; ops tenant isolation cannot be verified",
+        )
+    return hash_api_key(key)
 
 
 def _escape_like(value: str) -> str:
@@ -85,26 +94,28 @@ def _escape_like(value: str) -> str:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    return forwarded or (request.client.host if request.client else "unknown")
+    return extract_client_ip(request, get_settings())
 
 
 async def _find_ops_shipment(
-    db: AsyncSession, awb: str, tenant_hash: str | None
+    db: AsyncSession, awb: str, tenant_hash: str
 ) -> Shipment | None:
-    stmt = select(Shipment).where(Shipment.awb == awb)
-    if tenant_hash:
-        stmt = stmt.where(Shipment.tenant_key_hash == tenant_hash)
-    stmt = stmt.order_by(desc(Shipment.updated_at)).limit(1)
+    stmt = (
+        select(Shipment)
+        .where(Shipment.tenant_key_hash == tenant_hash, Shipment.awb == awb)
+        .order_by(desc(Shipment.updated_at))
+        .limit(1)
+    )
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
 async def _find_ops_conversation(
-    db: AsyncSession, conversation_id: str, tenant_hash: str | None
+    db: AsyncSession, conversation_id: str, tenant_hash: str
 ) -> Conversation | None:
-    stmt = select(Conversation).where(Conversation.id == conversation_id)
-    if tenant_hash:
-        stmt = stmt.where(Conversation.tenant_key_hash == tenant_hash)
+    stmt = select(Conversation).where(
+        Conversation.tenant_key_hash == tenant_hash,
+        Conversation.id == conversation_id,
+    )
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
@@ -219,6 +230,17 @@ async def ops_me(user: OpsUser = Depends(require_ops_auth)):
     return {"email": user.email, "name": user.name, "role": user.role}
 
 
+@router.post("/ops/auth/logout")
+async def ops_logout(
+    request: Request,
+    user: OpsUser = Depends(require_ops_auth),
+):
+    auth = (request.headers.get("Authorization") or "").strip()
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    revoked = revoke_ops_token(token, get_settings())
+    return {"status": "logged_out", "revoked": revoked, "email": user.email}
+
+
 # --- 1. Live KPIs & Unit Economics ---
 
 @router.get("/ops/metrics")
@@ -228,8 +250,8 @@ async def get_ops_metrics(
 ):
     tenant_hash = _ops_tenant_hash()
 
-    ship_filter = [Shipment.tenant_key_hash == tenant_hash] if tenant_hash else []
-    conv_filter = [Conversation.tenant_key_hash == tenant_hash] if tenant_hash else []
+    ship_filter = [Shipment.tenant_key_hash == tenant_hash]
+    conv_filter = [Conversation.tenant_key_hash == tenant_hash]
 
     total_shipments = (
         await db.execute(select(func.count(Shipment.id)).where(*ship_filter))
@@ -285,19 +307,13 @@ async def get_ops_metrics(
     median_resolve_secs = round(statistics.median(durations_secs), 1) if durations_secs else 0.0
     median_resolve_mins = round(median_resolve_secs / 60.0, 2)
 
-    if tenant_hash:
-        tenant_conv_ids = select(Conversation.id).where(Conversation.tenant_key_hash == tenant_hash)
-        llm_cost_stmt = select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0)).where(
-            LlmUsageLog.conversation_id.in_(tenant_conv_ids)
-        )
-        llm_tokens_stmt = select(
-            func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0)
-        ).where(LlmUsageLog.conversation_id.in_(tenant_conv_ids))
-    else:
-        llm_cost_stmt = select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0))
-        llm_tokens_stmt = select(
-            func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0)
-        )
+    tenant_conv_ids = select(Conversation.id).where(Conversation.tenant_key_hash == tenant_hash)
+    llm_cost_stmt = select(func.coalesce(func.sum(LlmUsageLog.cost_inr), 0.0)).where(
+        LlmUsageLog.conversation_id.in_(tenant_conv_ids)
+    )
+    llm_tokens_stmt = select(
+        func.coalesce(func.sum(LlmUsageLog.input_tokens + LlmUsageLog.output_tokens), 0)
+    ).where(LlmUsageLog.conversation_id.in_(tenant_conv_ids))
 
     total_llm_inr = (await db.execute(llm_cost_stmt)).scalar() or 0.0
     total_tokens = (await db.execute(llm_tokens_stmt)).scalar() or 0
@@ -411,8 +427,7 @@ async def list_ops_shipments(
         .outerjoin(lc, Shipment.id == lc.c.shipment_id)
     )
 
-    if tenant_hash:
-        stmt = stmt.where(Shipment.tenant_key_hash == tenant_hash)
+    stmt = stmt.where(Shipment.tenant_key_hash == tenant_hash)
 
     if status and status != "all":
         if status == "resolved":
@@ -816,7 +831,7 @@ async def ops_human_reply(
 async def undo_conversation_opt_out(
     conversation_id: str,
     body: UndoOptOutReq,
-    user: OpsUser = Depends(require_ops_auth),
+    user: OpsUser = Depends(require_ops_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Audited opt-out reversal for customers who opted out accidentally and explicitly re-consented (AUD-11)."""
@@ -1058,7 +1073,7 @@ async def list_brand_configs(
 async def update_brand_config(
     brand_name: str,
     body: BrandConfigUpdateReq,
-    user: OpsUser = Depends(require_ops_auth),
+    user: OpsUser = Depends(require_ops_admin),
     db: AsyncSession = Depends(get_db),
 ):
     cfg = (

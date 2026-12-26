@@ -5,7 +5,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app.config import Settings
@@ -303,6 +303,44 @@ async def retry_failed_outbox_writes(
     }
 
 
+async def purge_expired_conversation_keys(
+    retention_hours: int = 48,
+    session_factory=AsyncSessionLocal,
+) -> dict[str, int]:
+    """
+    Clears encrypted Conversation.tms_api_key after a post-resolution grace TTL once
+    zero pending/failed rows remain in tms_outbox for that (tenant_key_hash, awb) (AUD-13).
+    """
+    cutoff = datetime.now(UTC) - timedelta(hours=max(1, retention_hours))
+    cleared = 0
+    async with session_factory() as db:
+        pending_outbox = (
+            select(TmsOutbox.id)
+            .where(
+                TmsOutbox.tenant_key_hash == Conversation.tenant_key_hash,
+                TmsOutbox.awb == Conversation.awb,
+                TmsOutbox.status.in_(["pending", "failed"]),
+            )
+            .exists()
+        )
+        rows = (
+            await db.execute(
+                select(Conversation).where(
+                    Conversation.tms_api_key != "",
+                    Conversation.status.in_(["resolved", "opted_out", "closed_abuse", "superseded"]),
+                    func.coalesce(Conversation.resolved_at, Conversation.updated_at) <= cutoff,
+                    ~pending_outbox,
+                )
+            )
+        ).scalars().all()
+        for conv in rows:
+            conv.tms_api_key = ""
+            cleared += 1
+        if cleared:
+            await db.commit()
+    return {"cleared": cleared}
+
+
 async def run_poll_cycle(
     settings: Settings,
     tms_client: TMSClient,
@@ -367,10 +405,22 @@ async def run_poll_cycle(
     except Exception as exc:
         logger.exception("Unexpected error during outbox retry stage: %s", exc)
 
+    purge_res: dict[str, int] | None = None
+    try:
+        purge_res = await purge_expired_conversation_keys(
+            retention_hours=settings.tms_key_retention_hours,
+            session_factory=session_factory,
+        )
+        if purge_res["cleared"]:
+            logger.info("Purged expired conversation TMS keys: %s", purge_res)
+    except Exception as exc:
+        logger.exception("Unexpected error during conversation key cleanup stage: %s", exc)
+
     return {
         "sync": sync_res,
         "reminders": rem_res,
         "outbox": outbox_res,
+        "key_purge": purge_res,
         "next_page": next_page,
     }
 

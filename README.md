@@ -15,7 +15,6 @@ All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveal
 
 - **Ops Console Email:** `fatima@dellivery.in`
 - **Ops Console Password:** `DelliveryOps@2026`
-- **One-Click Demo Fill:** Click **Fill Pilot Demo Credentials** on the Ops Login Gate in any incognito browser window.
 - **Customer Simulator (`/?tab=chat`):** Open without Ops login to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
 - **Automated Evaluation Hooks (`/api/eval/*`):** Open when `ENABLE_EVAL_HOOKS=true` so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
 

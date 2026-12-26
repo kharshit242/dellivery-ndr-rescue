@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Lock, LogIn, ShieldCheck, UserRound } from "lucide-react";
+import { Lock, LogIn, UserRound } from "lucide-react";
 import { api, OpsUser } from "@/lib/api";
 
 interface Props {
@@ -33,12 +33,6 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
     }
   };
 
-  const fillDemo = () => {
-    setEmail("fatima@dellivery.in");
-    setPassword("DelliveryOps@2026");
-    setError(null);
-  };
-
   return (
     <div className="flex flex-1 items-center justify-center p-4">
       <div className="w-full max-w-md rounded-xl border border-[#27272A] bg-[#18181B] p-6 shadow-xl space-y-5">
@@ -62,7 +56,7 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
               autoComplete="username"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="fatima@dellivery.in"
+              placeholder="name@dellivery.in"
               className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#A1A1AA]/70 focus:border-[#14B8A6] focus:outline-none"
             />
           </label>
@@ -88,7 +82,7 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
             </div>
           )}
 
-          <div className="flex flex-col gap-2 pt-1">
+          <div className="pt-1">
             <button
               type="submit"
               disabled={loading}
@@ -96,15 +90,6 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
             >
               <LogIn className="h-3.5 w-3.5" />
               {loading ? "Signing in…" : "Sign In to Ops Console"}
-            </button>
-
-            <button
-              type="button"
-              onClick={fillDemo}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-xs font-medium text-[#D4D4D8] hover:border-[#3F3F46] hover:bg-[#27272A] transition"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-[#14B8A6]" />
-              Fill Pilot Demo Credentials
             </button>
           </div>
         </form>

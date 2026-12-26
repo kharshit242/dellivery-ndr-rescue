@@ -11,8 +11,8 @@ ALLOWED_SHIPMENT_TRANSITIONS: dict[str, set[str]] = {
     "pending": {"active", "rescued", "rto", "escalated", "opted_out"},
     "active": {"active", "rescued", "rto", "escalated", "opted_out"},
     "escalated": {"active", "rescued", "rto", "escalated", "opted_out"},
-    "rescued": {"active", "rescued", "rto", "escalated"},  # STOP preserves rescued delivery outcome
-    "rto": {"active", "rescued", "rto", "escalated"},      # STOP preserves rto delivery outcome
+    "rescued": {"active", "rescued", "rto"},               # STOP & abuse close preserve rescued outcome
+    "rto": {"active", "rescued", "rto"},                   # STOP & abuse close preserve rto outcome
     "opted_out": {"opted_out", "rto", "active"},           # active only via audited opt-out reversal
 }
 

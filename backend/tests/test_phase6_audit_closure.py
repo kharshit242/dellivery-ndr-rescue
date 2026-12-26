@@ -513,8 +513,32 @@ async def test_aud01_13_19_20_security_hardening(sf, monkeypatch):
         validate_production_security(Settings(environment="production"))
     with pytest.raises(RuntimeError):
         validate_production_security(Settings(environment="production", app_secret_key="x" * 40))
+    with pytest.raises(RuntimeError):
+        validate_production_security(
+            Settings(
+                environment="production",
+                app_secret_key="x" * 40,
+                ops_admin_password="SuperStrongPassword!2026",
+                tms_webhook_secret="",
+            )
+        )
+    with pytest.raises(RuntimeError):
+        validate_production_security(
+            Settings(
+                environment="production",
+                app_secret_key="x" * 40,
+                ops_admin_password="SuperStrongPassword!2026",
+                tms_webhook_secret="strong-webhook-secret-2026",
+                ops_users_json=json.dumps([{"email": "a@b.in", "password": "short"}]),
+            )
+        )
     validate_production_security(
-        Settings(environment="production", app_secret_key="x" * 40, ops_admin_password="SuperStrongPassword!2026")
+        Settings(
+            environment="production",
+            app_secret_key="x" * 40,
+            ops_admin_password="SuperStrongPassword!2026",
+            tms_webhook_secret="strong-webhook-secret-2026",
+        )
     )
 
     # 2. MultiFernet key rotation
@@ -659,3 +683,127 @@ async def test_aud45_eval_pii_spy_multilingual():
         user_prompt="Customer Priya Nair called from ௯௮௭௬௫௪௩௨௧௦ at வீட்டு எண் 18, அண்ணா சாலை",
     )
     assert spy_leak.pii_leaks >= 3
+
+
+# --- Pass 1 Re-Audit Closure Regressions ---
+
+def test_pass1_comma_splice_and_sector_phase_pii():
+    assert violates_no_promise_policy("I cannot offer a discount, you can claim a refund") is True
+    assert violates_no_promise_policy("I cannot offer a discount, we will give you free delivery.") is True
+    assert violates_no_promise_policy(
+        "I'm sorry, I cannot offer any discounts, refunds, or free delivery adjustments."
+    ) is False
+    assert violates_no_promise_policy("For refund queries, please contact support@wakefit.co.") is False
+
+    masked_en, _ = mask_for_llm("Deliver to 14, Sector 21 and 8, Phase 2")
+    assert "Sector" not in masked_en and "Phase" not in masked_en
+    masked_hi, _ = mask_for_llm("पता 12 अशोक सेक्टर है")
+    assert "सेक्टर" not in masked_hi
+    masked_ta, _ = mask_for_llm("முகவரி 5 அண்ணா சந்து மற்றும் 7 காந்தி தொகுதி")
+    assert "சந்து" not in masked_ta and "தொகுதி" not in masked_ta
+
+
+@pytest.mark.asyncio
+async def test_pass1_state_machine_close_politely_preserves_rescued_and_id_lookup(sf, monkeypatch):
+    monkeypatch.setenv("TMS_API_KEY", "k-pass1")
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "false")
+    get_settings.cache_clear()
+
+    class _AbuseLLM:
+        async def decide(self, *args, **kwargs):
+            return (
+                AgentDecision(intent="close_politely", language="en", reply_text="Sorry."),
+                {"provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0},
+            )
+
+    t_hash = hash_api_key("k-pass1")
+    async with sf() as db:
+        s = Shipment(
+            tenant_key_hash=t_hash, ndr_id="N-P1", awb="DLV-P1", brand="Wakefit",
+            reason_code="CUSTOMER_NOT_REACHABLE", customer_name="Asha", customer_phone="9876543210",
+            address_line1="12 MG Road", address_city="Pune", address_pincode="411021",
+            resolution_status="rescued", final_action="reattempt",
+        )
+        db.add(s)
+        await db.flush()
+        c = Conversation(
+            shipment_id=s.id, awb=s.awb, tenant_key_hash=t_hash, tms_api_key="k-pass1", status="active"
+        )
+        db.add(c)
+        await db.commit()
+        ship_id, conv_id = s.id, c.id
+
+        tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+        orch = NDROrchestrator(tms_client=tms, llm_client=_AbuseLLM())
+        await orch.handle_customer_message(db, conversation_id=conv_id, text="Stop wasting my time idiot")
+        await db.refresh(s)
+        await db.refresh(c)
+        # close_politely closes conversation but MUST NOT overwrite rescued shipment (AUD-15)
+        assert c.status == "closed_abuse"
+        assert s.resolution_status == "rescued"
+
+    app = FastAPI()
+    app.add_middleware(
+        SecurityMiddleware,
+        max_body_bytes=4096,
+        rate_limit_per_min=2,
+        eval_rate_limit_per_min=50,
+        login_rate_limit_per_5min=2,
+    )
+    app.include_router(ops_router)
+    app.include_router(eval_router)
+
+    async def _override_db():
+        async with sf() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = _override_db
+    app.state.tms_client = tms
+    app.state.orchestrator = orch
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Addressing shipment by immutable Shipment.id works (AUD-19)
+        login = await client.post(
+            "/api/ops/auth/login",
+            json={"email": "fatima@dellivery.in", "password": "DelliveryOps@2026"},
+        )
+        assert login.status_code == 200
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        detail_by_id = await client.get(f"/api/ops/shipments/{ship_id}", headers=hdr)
+        assert detail_by_id.status_code == 200 and detail_by_id.json()["shipment"]["id"] == ship_id
+
+        # Third request to disabled /api/eval/* hits ip_limiter (2/min), not 50/min eval_limiter (AUD-20)
+        r_eval = await client.post("/api/eval/conversations/x/messages", json={"text": "hi"})
+        assert r_eval.status_code == 429
+
+    # Login brute-force limiter blocks 3rd attempt when limit=2 (AUD-01)
+    login_app = FastAPI()
+    login_app.add_middleware(SecurityMiddleware, rate_limit_per_min=50, login_rate_limit_per_5min=2)
+    login_app.include_router(ops_router)
+    async with httpx.AsyncClient(transport=ASGITransport(app=login_app), base_url="http://test") as client:
+        for _ in range(2):
+            assert (await client.post("/api/ops/auth/login", json={"email": "x@y.in", "password": "wrong"})).status_code == 401
+        assert (await client.post("/api/ops/auth/login", json={"email": "x@y.in", "password": "wrong"})).status_code == 429
+
+    await tms.aclose()
+    get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_pass1_eval_spy_detects_334_and_433_phones_independently():
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from eval.run_eval import PIISpyLLMClient
+
+    class _StubInner:
+        async def decide(self, *args, **kwargs):
+            return (
+                AgentDecision(intent="redirect", language="en", reply_text="OK"),
+                {"provider": "mock", "model": "mock", "input_tokens": 1, "output_tokens": 1, "cost_inr": 0.0},
+            )
+
+    spy = PIISpyLLMClient(_StubInner())  # type: ignore[arg-type]
+    await spy.decide(None, conversation_id="1", system_prompt="s", user_prompt="Call 987-654-3210")
+    await spy.decide(None, conversation_id="2", system_prompt="s", user_prompt="Call 9876-543-210")
+    assert spy.pii_leaks == 2

@@ -60,6 +60,7 @@ async def list_ops_shipments(
             )
             .label("rn"),
         )
+        .where(Conversation.tenant_key_hash == tenant_hash)
         .subquery()
     )
     lc = select(conv_ranked).where(conv_ranked.c.rn == 1).subquery("lc")

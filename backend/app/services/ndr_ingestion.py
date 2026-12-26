@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import BrandConfig, Conversation, Shipment, TimelineEvent
 from app.services.ndr_schema import parse_ndr_payload
 from app.services.safety import redact_for_logs
+from app.services.state_machine import transition_shipment_status
 from app.services.tms_client import hash_api_key
 
 
@@ -117,8 +118,7 @@ async def upsert_shipment_from_ndr(
         )
 
         if any_opted_out:
-            if existing.resolution_status not in {"rescued", "rto"}:
-                existing.resolution_status = "opted_out"
+            transition_shipment_status(existing, "opted_out")
             await log_timeline(
                 db,
                 existing,
@@ -128,7 +128,7 @@ async def upsert_shipment_from_ndr(
                 details={"ndr_id": existing.ndr_id, "reason_code": existing.reason_code, "attempt_no": existing.attempt_no},
             )
         else:
-            existing.resolution_status = "active"
+            transition_shipment_status(existing, "active")
             existing.final_action = None
             await log_timeline(
                 db,

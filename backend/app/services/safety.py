@@ -32,7 +32,7 @@ _STREET_ADDR_RE = re.compile(
     r"(?:[A-Za-z0-9.'-]+\s+){0,3}"
     r"(?:Road|Rd\.?|Street|St\.?|Lane|Ln\.?|Avenue|Ave\.?|Marg|Cross|Main|Nagar|Colony|"
     r"Vihar|Enclave|Layout|Extension|Ext\.?|Park|Plaza|Square|Chowk|Bazar|Bazaar|Gali|"
-    r"Society|Apartments?|Heights|Residency|Towers?|Complex)\b",
+    r"Society|Apartments?|Heights|Residency|Towers?|Complex|Sector|Phase)\b",
     re.IGNORECASE,
 )
 
@@ -43,7 +43,7 @@ _HI_UNIT_RE = re.compile(
 _HI_STREET_RE = re.compile(
     rf"(?:(?<!\w){_D}{{1,4}}(?:[/\-][A-Za-z0-9\u0900-\u097F]{{1,3}})?,?\s+)?"
     r"(?:[\u0900-\u097F.'\-]+\s+){1,3}"
-    r"(?:रोड|मार्ग|गली|नगर|कॉलोनी|कालोनी|विहार|एन्क्लेव|लेआउट|पार्क|चौक|बाज़ार|बाजार|सोसाइटी|अपार्टमेंट्स?|हाइट्स|टावर्स?|सड़क)",
+    r"(?:रोड|मार्ग|गली|नगर|कॉलोनी|कालोनी|विहार|एन्क्लेव|लेआउट|पार्क|चौक|बाज़ार|बाजार|सोसाइटी|अपार्टमेंट्स?|हाइट्स|टावर्स?|सड़क|सेक्टर)",
 )
 
 # Tamil house/flat unit and street address patterns (AUD-09)
@@ -53,7 +53,7 @@ _TA_UNIT_RE = re.compile(
 _TA_STREET_RE = re.compile(
     rf"(?:(?<!\w){_D}{{1,4}}(?:[/\-][A-Za-z0-9\u0B80-\u0BFF]{{1,3}})?,?\s+)?"
     r"(?:[\u0B80-\u0BFF.'\-]+\s+){1,3}"
-    r"(?:சாலை|தெரு|நகர்|காலனி|அவென்யூ|பூங்கா|அபார்ட்மெண்ட்|குடியிருப்பு|வளாகம்)",
+    r"(?:சாலை|தெரு|நகர்|காலனி|அவென்யூ|பூங்கா|அபார்ட்மெண்ட்|குடியிருப்பு|வளாகம்|சந்து|தொகுதி)",
 )
 
 # Common generic words excluded when splitting multi-word extra_pii into sub-tokens
@@ -171,7 +171,8 @@ _CALL_ALTERNATIVE_RE = re.compile(
 
 # Post-LLM no-promise guard (AUD-10)
 _CLAUSE_SPLIT_RE = re.compile(
-    r"[.!?\n।;]+|\b(?:but|however|lekin|par|magar)\b|लेकिन|परन्तु|ஆனால்",
+    r"[.!?\n।;]+|\b(?:but|however|lekin|par|magar)\b|लेकिन|परन्तु|ஆனால்"
+    r"|,\s*(?=(?:you|we|i|they|our\s+team|the\s+brand|it)\b)",
     re.IGNORECASE,
 )
 

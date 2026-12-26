@@ -11,7 +11,6 @@ from app.api.ops_common import BrandConfigUpdateReq, SyncNowReq
 from app.config import get_settings
 from app.db.models import BrandConfig
 from app.db.session import get_db
-from app.services.ndr_schema import parse_ndr_payload
 from app.services.poller import in_quiet_hours_ist, sync_open_ndrs
 from app.services.security import OpsUser, require_ops_admin, require_ops_auth
 
@@ -108,11 +107,6 @@ async def tms_webhook_receiver(
     if not isinstance(ndr, dict) or not ndr.get("awb"):
         return {"status": "ignored"}
 
-    try:
-        parse_ndr_payload(ndr)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
-
     orchestrator = request.app.state.orchestrator
     webhook_api_key = settings.tms_api_key or "webhook-default"
     try:
@@ -125,7 +119,7 @@ async def tms_webhook_receiver(
         raise HTTPException(status_code=422, detail=f"Malformed NDR payload: {exc}") from exc
 
     auto_started = False
-    if shipment.resolution_status != "opted_out" and settings.tms_api_key and not in_quiet_hours_ist(settings):
+    if shipment.resolution_status in {"pending", "active"} and settings.tms_api_key and not in_quiet_hours_ist(settings):
         brand_cfg = (
             await db.execute(select(BrandConfig).where(BrandConfig.brand_name == shipment.brand))
         ).scalar_one_or_none()

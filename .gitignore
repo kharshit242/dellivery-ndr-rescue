@@ -1,4 +1,3 @@
-
 # Python
 __pycache__/
 *.py[cod]
@@ -19,8 +18,14 @@ ENV/
 .env.local
 .env.production
 
-# pytest
+# Test, lint & typecheck caches / coverage
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+tsconfig.tsbuildinfo
 
 # Uploads/media
 /uploads/

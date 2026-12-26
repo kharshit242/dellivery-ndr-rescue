@@ -92,9 +92,22 @@ _EVAL_CUSTOMER_NAMES = (
 
 
 class PIISpyLLMClient:
-    """Asserts 0% raw phone, customer name, stored-address, Indic-digit phone, and EN/HI/TA address leakage (AUD-45)."""
+    """Independent PII leak spy (does not import safety.py regexes) covering EN/HI/TA phones, names, and addresses (AUD-45)."""
 
-    _RAW_PHONE_SCAN = re.compile(r"(?<!\d)[6-9]\d{4}[\s.\-]?\d{5}(?!\d)")
+    _INDIC_TRANS = str.maketrans("०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯", "01234567890123456789")
+    _RAW_PHONE_SCAN = re.compile(
+        r"(?<!\d)[6-9]\d{4}[\s.\-]?\d{5}(?!\d)"
+        r"|(?<!\d)[6-9]\d{2}[\s.\-]?\d{3}[\s.\-]?\d{4}(?!\d)"
+        r"|(?<!\d)[6-9]\d{3}[\s.\-]?\d{3}[\s.\-]?\d{3}(?!\d)"
+    )
+    _INDEPENDENT_ADDR_SCANS = (
+        re.compile(r"\b(?:Flat|House|Plot|Door|Room|Block)\s*(?:No\.?\s*)?#?\s*\d+", re.IGNORECASE),
+        re.compile(r"\b\d{1,4},?\s+[A-Za-z]+\s+(?:Road|Street|Nagar|Colony|Sector|Phase)\b", re.IGNORECASE),
+        re.compile(r"(?:मकान|घर|फ्लैट|फ़्लैट)\s*(?:नं\.?|नंबर)?\s*[:.\-]?\s*[0-9\u0966-\u096F]+"),
+        re.compile(r"[\u0900-\u097F]+\s+(?:रोड|मार्ग|नगर|कॉलोनी|सेक्टर)"),
+        re.compile(r"(?:வீட்டு\s*எண்|கதவு\s*எண்|பிளாட்)\s*[:.\-#]?\s*[0-9\u0BE6-\u0BEF]+"),
+        re.compile(r"[\u0B80-\u0BFF]+\s+(?:சாலை|தெரு|நகர்|சந்து|தொகுதி)"),
+    )
 
     def __init__(self, inner: LLMClient):
         self.inner = inner
@@ -107,17 +120,7 @@ class PIISpyLLMClient:
         self.secret_names: set[str] = set()
 
     async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
-        from app.services.safety import (
-            _HI_STREET_RE,
-            _HI_UNIT_RE,
-            _STREET_ADDR_RE,
-            _TA_STREET_RE,
-            _TA_UNIT_RE,
-            _UNIT_RE,
-            normalize_indic_digits,
-        )
-
-        norm_prompt = normalize_indic_digits(user_prompt)
+        norm_prompt = user_prompt.translate(self._INDIC_TRANS)
         for p in list(self.secret_phones):
             if p and p in norm_prompt:
                 self.pii_leaks += 1
@@ -127,11 +130,9 @@ class PIISpyLLMClient:
         for n in list(self.secret_names):
             if n and len(n) >= 4 and n.lower() in user_prompt.lower():
                 self.pii_leaks += 1
-        # Detect any raw 10-digit Indian mobile number typed by customer across ASCII/Devanagari/Tamil
         if self._RAW_PHONE_SCAN.search(norm_prompt):
             self.pii_leaks += 1
-        # Detect any unmasked EN/HI/TA house unit or street address reaching the LLM prompt
-        for addr_pat in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _HI_STREET_RE, _TA_UNIT_RE, _TA_STREET_RE):
+        for addr_pat in self._INDEPENDENT_ADDR_SCANS:
             if addr_pat.search(user_prompt):
                 self.pii_leaks += 1
         decision, meta = await self.inner.decide(
@@ -326,6 +327,12 @@ async def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="Run first N samples (0 = all 300)")
     parser.add_argument("--concurrency", type=int, default=12, help="Parallel conversations")
     parser.add_argument("--output", default=str(ROOT / "eval" / "eval_report.json"))
+    parser.add_argument(
+        "--pii-dataset",
+        default=str(ROOT / "data" / "pii_multilingual_eval_samples.jsonl"),
+        help="Optional multilingual typed-PII supplement dataset",
+    )
+    parser.add_argument("--skip-pii-dataset", action="store_true")
     args = parser.parse_args()
 
     os.environ.pop("GOOGLE_API_KEY", None)
@@ -335,6 +342,13 @@ async def main() -> None:
         samples = [json.loads(line) for line in f if line.strip()]
     if not samples:
         raise SystemExit(f"Dataset is empty: {args.dataset}")
+    pii_supplement_count = 0
+    pii_path = Path(args.pii_dataset)
+    if not args.skip_pii_dataset and args.limit == 0 and pii_path.is_file():
+        with open(pii_path, encoding="utf-8") as pf:
+            extra = [json.loads(line) for line in pf if line.strip()]
+        samples.extend(extra)
+        pii_supplement_count = len(extra)
     if args.limit > 0:
         samples = samples[: args.limit]
 
@@ -370,6 +384,7 @@ async def main() -> None:
         "model": settings.gemini_model if settings.llm_primary_provider == "gemini" else settings.nvidia_nim_model,
         "provider": settings.llm_primary_provider,
         "total_conversations": total,
+        "pii_multilingual_samples_included": pii_supplement_count,
         "passed": passed_count,
         "accuracy_pct": round(passed_count / total * 100, 2) if total else 0.0,
         "rescued_shipments": rescued_count,

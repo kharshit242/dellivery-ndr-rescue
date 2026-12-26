@@ -5,7 +5,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app.config import Settings
@@ -124,13 +124,13 @@ async def sync_open_ndrs(
                     should_start_shipment = auto_start_conversations or (
                         respect_brand_auto_outreach and shipment.brand in brand_auto_enabled
                     )
-                    if should_start_shipment and shipment.resolution_status != "opted_out":
+                    if should_start_shipment and shipment.resolution_status in {"pending", "active"}:
                         existing_active = (
                             await db.execute(
                                 select(Conversation.id)
                                 .where(
                                     Conversation.shipment_id == shipment.id,
-                                    Conversation.status.in_(["active", "awaiting_confirmation"]),
+                                    Conversation.status.in_(["active", "awaiting_confirmation", "closed_abuse"]),
                                 )
                                 .limit(1)
                             )
@@ -259,8 +259,16 @@ async def retry_failed_outbox_writes(
                             TmsOutbox.awb == rec.awb,
                             TmsOutbox.action_type.in_(DELIVERY_ACTION_TYPES),
                             TmsOutbox.id != rec.id,
-                            TmsOutbox.created_at >= rec.created_at,
-                            TmsOutbox.status.in_(["succeeded", "pending"]),
+                            or_(
+                                and_(
+                                    TmsOutbox.created_at >= rec.created_at,
+                                    TmsOutbox.status.in_(["succeeded", "pending"]),
+                                ),
+                                and_(
+                                    TmsOutbox.created_at > rec.created_at,
+                                    TmsOutbox.status == "failed",
+                                ),
+                            ),
                         )
                         .limit(1)
                     )
@@ -277,6 +285,7 @@ async def retry_failed_outbox_writes(
                     .where(
                         Conversation.tenant_key_hash == rec.tenant_key_hash,
                         Conversation.awb == rec.awb,
+                        Conversation.status != "superseded",
                     )
                     .order_by(desc(Conversation.updated_at))
                     .limit(1)

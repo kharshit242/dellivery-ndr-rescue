@@ -7,7 +7,7 @@ import json
 import re
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +28,10 @@ _DEFAULT_INSECURE_SECRETS = {
 _DEFAULT_INSECURE_PASSWORDS = {
     "",
     "DelliveryOps@2026",
+}
+_DEFAULT_INSECURE_WEBHOOK_SECRETS = {
+    "",
+    "replace_with_random_webhook_secret",
 }
 _CHAT_MSG_CID_RE = re.compile(r"^/api/(?:chat|eval/conversations)/([^/]+)/messages$")
 
@@ -52,6 +56,27 @@ def validate_production_security(settings: Settings) -> None:
     if admin_pw in _DEFAULT_INSECURE_PASSWORDS or len(admin_pw) < 12:
         raise RuntimeError(
             "Refusing to start in production: OPS_ADMIN_PASSWORD must be changed from the default (>= 12 chars)."
+        )
+    raw_users = (settings.ops_users_json or "").strip()
+    if raw_users:
+        try:
+            parsed_users = json.loads(raw_users)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Refusing to start in production: OPS_USERS_JSON is not valid JSON.") from exc
+        if not isinstance(parsed_users, list):
+            raise RuntimeError("Refusing to start in production: OPS_USERS_JSON must be a JSON list.")
+        for entry in parsed_users:
+            if not isinstance(entry, dict):
+                continue
+            pw = str(entry.get("password") or "").strip()
+            if pw in _DEFAULT_INSECURE_PASSWORDS or len(pw) < 12:
+                raise RuntimeError(
+                    "Refusing to start in production: all OPS_USERS_JSON accounts require strong passwords (>= 12 chars)."
+                )
+    wh_secret = (settings.tms_webhook_secret or "").strip()
+    if wh_secret in _DEFAULT_INSECURE_WEBHOOK_SECRETS or len(wh_secret) < 16:
+        raise RuntimeError(
+            "Refusing to start in production: TMS_WEBHOOK_SECRET must be a strong random secret (>= 16 chars)."
         )
 
 
@@ -240,8 +265,11 @@ def revoke_ops_token(token: str, settings: Settings | None = None) -> bool:
     if not isinstance(jti, str) or not isinstance(exp, (int, float)):
         return False
     _prune_revoked_jtis()
-    if len(_REVOKED_JTIS) > 10000:
-        _REVOKED_JTIS.clear()
+    if len(_REVOKED_JTIS) >= 10000:
+        # Evict oldest-expiring revocations instead of wiping active revocations (AUD-01)
+        oldest = sorted(_REVOKED_JTIS.items(), key=lambda kv: kv[1])[:1000]
+        for old_jti, _ in oldest:
+            _REVOKED_JTIS.pop(old_jti, None)
     _REVOKED_JTIS[jti] = float(exp)
     return True
 
@@ -342,17 +370,26 @@ class _SlidingWindowLimiter:
     def __init__(self, max_requests: int, window_seconds: float = 60.0):
         self.max_requests = max_requests
         self.window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = {}
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _evict_stale(self, cutoff: float) -> None:
+        stale = [k for k, d in self._hits.items() if not d or d[-1] <= cutoff]
+        for k in stale:
+            self._hits.pop(k, None)
+        while len(self._hits) >= 5000:
+            self._hits.popitem(last=False)
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         dq = self._hits.get(key)
         if dq is None:
-            if len(self._hits) > 5000:
-                self._hits.clear()
+            if len(self._hits) >= 5000:
+                self._evict_stale(cutoff)
             dq = deque()
             self._hits[key] = dq
+        else:
+            self._hits.move_to_end(key)
         while dq and dq[0] <= cutoff:
             dq.popleft()
         if len(dq) >= self.max_requests:
@@ -378,6 +415,7 @@ class SecurityMiddleware:
         eval_rate_limit_per_min: int = 600,
         per_conversation_rate_limit_per_min: int = 30,
         sandbox_ndr_rate_limit_per_hour: int = 20,
+        login_rate_limit_per_5min: int = 15,
     ):
         self.app = app
         self.max_body_bytes = max_body_bytes
@@ -388,6 +426,9 @@ class SecurityMiddleware:
         )
         self.sandbox_limiter = _SlidingWindowLimiter(
             max_requests=sandbox_ndr_rate_limit_per_hour, window_seconds=3600.0
+        )
+        self.login_limiter = _SlidingWindowLimiter(
+            max_requests=login_rate_limit_per_5min, window_seconds=300.0
         )
 
     @staticmethod
@@ -472,7 +513,7 @@ class SecurityMiddleware:
             client_host = client[0] if client else None
             client_ip = _extract_ip_from_headers(headers, client_host, settings.trusted_proxy_hops)
 
-            if path.startswith("/api/eval/"):
+            if path.startswith("/api/eval/") and settings.enable_eval_hooks:
                 tenant_tag = "default"
                 if buffered_body:
                     try:
@@ -497,6 +538,17 @@ class SecurityMiddleware:
                         status_code=429,
                         content={"detail": "Rate limit exceeded. Please retry shortly."},
                         headers={**sec_headers, "Retry-After": "60"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+            # Brute-force protection on Ops login (AUD-01)
+            if method == "POST" and path == "/api/ops/auth/login":
+                if not self.login_limiter.allow(f"login:{client_ip}"):
+                    resp = JSONResponse(
+                        status_code=429,
+                        content={"detail": "Too many login attempts. Please wait 5 minutes and try again."},
+                        headers={**sec_headers, "Retry-After": "300"},
                     )
                     await resp(scope, receive, send)
                     return

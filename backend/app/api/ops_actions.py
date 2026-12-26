@@ -76,6 +76,8 @@ async def ops_human_reply(
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.opted_out:
         raise HTTPException(status_code=409, detail="Customer has opted out (STOP); outbound messaging is blocked")
+    if conv.status == "closed_abuse":
+        raise HTTPException(status_code=409, detail="Conversation closed due to abuse; outbound messaging is blocked")
 
     shipment = (await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))).scalar_one()
     if conv.mode != "human":
@@ -180,7 +182,10 @@ async def ops_manual_tms_action(
     conv = (
         await db.execute(
             select(Conversation)
-            .where(Conversation.shipment_id == shipment.id)
+            .where(
+                Conversation.shipment_id == shipment.id,
+                Conversation.status != "superseded",
+            )
             .order_by(desc(Conversation.updated_at))
             .limit(1)
         )
@@ -208,7 +213,7 @@ async def ops_manual_tms_action(
             if not dcheck.valid or dcheck.original_was_sunday or not dcheck.date_iso:
                 raise HTTPException(status_code=422, detail=f"Invalid re-attempt date/slot: {dcheck.reason}")
             outbox = await tms.schedule_reattempt(
-                db, api_key, awb, date_iso=dcheck.date_iso, slot=body.slot, note=f"Manual ops action by {user.name}"
+                db, api_key, shipment.awb, date_iso=dcheck.date_iso, slot=body.slot, note=f"Manual ops action by {user.name}"
             )
             outcome_payload = {"date": dcheck.date_iso, "slot": body.slot}
         elif body.action == "address_update":
@@ -223,7 +228,7 @@ async def ops_manual_tms_action(
             outbox = await tms.update_address(
                 db,
                 api_key,
-                awb,
+                shipment.awb,
                 line1=body.line1,
                 landmark=body.landmark,
                 city=city,
@@ -231,9 +236,9 @@ async def ops_manual_tms_action(
             )
             outcome_payload = {"line1": body.line1, "city": city, "pincode": pin.pincode}
         elif body.action == "prepaid":
-            outbox = await tms.switch_to_prepaid(db, api_key, awb)
+            outbox = await tms.switch_to_prepaid(db, api_key, shipment.awb)
         else:
-            outbox = await tms.confirm_rto(db, api_key, awb, reason=body.reason or f"Confirmed by {user.name}")
+            outbox = await tms.confirm_rto(db, api_key, shipment.awb, reason=body.reason or f"Confirmed by {user.name}")
     except TMSClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -290,6 +295,8 @@ async def trigger_outbound_voice_escalation(
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.opted_out:
         raise HTTPException(status_code=409, detail="Customer has opted out (STOP); voice simulation blocked")
+    if conv.status == "closed_abuse":
+        raise HTTPException(status_code=409, detail="Conversation closed due to abuse; voice simulation blocked")
 
     shipment = (await db.execute(select(Shipment).where(Shipment.id == conv.shipment_id))).scalar_one()
     lang = conv.detected_language if conv.detected_language in {"en", "hinglish", "hi", "ta"} else "en"

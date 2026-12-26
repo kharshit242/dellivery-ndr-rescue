@@ -240,5 +240,5 @@ class PollerState(Base):
     __tablename__ = "poller_state"
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
-    cursor_page: Mapped[int] = mapped_column(Integer, default=1)
+    cursor_page: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

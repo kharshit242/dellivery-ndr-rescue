@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -107,12 +107,25 @@ async def start_or_resume_chat_for_awb(
         raise HTTPException(status_code=400, detail="TMS_API_KEY not configured")
 
     tenant_hash = hash_api_key(settings.tms_api_key)
+    ship = (
+        await db.execute(
+            select(Shipment)
+            .where(
+                Shipment.tenant_key_hash == tenant_hash,
+                or_(Shipment.id == awb, Shipment.awb == awb),
+            )
+            .order_by(desc(Shipment.updated_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    resolved_awb = ship.awb if ship else awb
+
     existing = (
         await db.execute(
             select(Conversation)
             .where(
                 Conversation.tenant_key_hash == tenant_hash,
-                Conversation.awb == awb,
+                Conversation.awb == resolved_awb,
                 Conversation.status.in_(["active", "awaiting_confirmation"]),
             )
             .order_by(desc(Conversation.updated_at))
@@ -121,7 +134,7 @@ async def start_or_resume_chat_for_awb(
     ).scalar_one_or_none()
     if existing:
         return {
-            "awb": awb,
+            "awb": resolved_awb,
             "conversation_id": existing.id,
             "chat_token": create_chat_token(existing.id, settings),
             "resumed": True,
@@ -130,13 +143,13 @@ async def start_or_resume_chat_for_awb(
     orchestrator = request.app.state.orchestrator
     try:
         conv, replies = await orchestrator.start_conversation(
-            db, awb=awb, tms_api_key=settings.tms_api_key
+            db, awb=resolved_awb, tms_api_key=settings.tms_api_key
         )
     except TMSClientError as exc:
         raise _map_tms_error(exc) from exc
 
     return {
-        "awb": awb,
+        "awb": resolved_awb,
         "conversation_id": conv.id,
         "chat_token": create_chat_token(conv.id, settings),
         "resumed": False,

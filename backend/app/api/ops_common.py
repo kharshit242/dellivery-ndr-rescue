@@ -7,7 +7,7 @@ from typing import Literal
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -61,11 +61,15 @@ def _client_ip(request: Request) -> str:
 
 
 async def _find_ops_shipment(
-    db: AsyncSession, awb: str, tenant_hash: str
+    db: AsyncSession, shipment_ref: str, tenant_hash: str
 ) -> Shipment | None:
+    """Resolves a tenant-scoped shipment by immutable Shipment.id (preferred) or AWB (AUD-19)."""
     stmt = (
         select(Shipment)
-        .where(Shipment.tenant_key_hash == tenant_hash, Shipment.awb == awb)
+        .where(
+            Shipment.tenant_key_hash == tenant_hash,
+            or_(Shipment.id == shipment_ref, Shipment.awb == shipment_ref),
+        )
         .order_by(desc(Shipment.updated_at))
         .limit(1)
     )

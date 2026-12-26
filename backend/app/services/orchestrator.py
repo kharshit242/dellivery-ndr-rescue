@@ -49,6 +49,10 @@ from app.services.safety import (
     redact_for_logs,
     violates_no_promise_policy,
 )
+from app.services.state_machine import (
+    transition_conversation_status,
+    transition_shipment_status,
+)
 from app.services.tms_client import TMSClient, TMSClientError, hash_api_key
 from app.services.validators import (
     available_slots_for_date,
@@ -206,10 +210,8 @@ class NDROrchestrator:
                 or any(c.opted_out or c.status == "opted_out" for c in existing_convs)
             )
             if tms_opted_out or local_opted_out:
-                if shipment.resolution_status not in {"rescued", "rto"}:
-                    shipment.resolution_status = "opted_out"
-                    if not shipment.final_action:
-                        shipment.final_action = "opt_out"
+                if transition_shipment_status(shipment, "opted_out") and not shipment.final_action:
+                    shipment.final_action = "opt_out"
                 opted_conv = next(
                     (c for c in existing_convs if c.opted_out or c.status == "opted_out"),
                     None,
@@ -229,7 +231,7 @@ class NDROrchestrator:
                 else:
                     opted_conv.tms_api_key = tms_api_key
                     opted_conv.opted_out = True
-                    opted_conv.status = "opted_out"
+                    transition_conversation_status(opted_conv, "opted_out")
                 await db.commit()
                 await db.refresh(opted_conv)
                 return opted_conv, []
@@ -332,7 +334,7 @@ class NDROrchestrator:
                 if getattr(esc, "rowcount", 0) != 1:
                     await db.rollback()
                     return []
-                shipment.resolution_status = "escalated"
+                transition_shipment_status(shipment, "escalated")
                 await self._log_timeline(
                     db,
                     shipment,
@@ -436,7 +438,7 @@ class NDROrchestrator:
             pending_action = str(conv.pending_action_json.get("action") or "")
             if pending_action not in brand_cfg.allowed_actions:
                 conv.pending_action_json = None
-                conv.status = "active"
+                transition_conversation_status(conv, "active")
                 reply = msg_action_disabled(pending_action, lang)
             else:
                 reply = await self._commit_pending_action_to_tms(
@@ -523,9 +525,8 @@ class NDROrchestrator:
         except Exception as exc:
             logger.error("All LLM providers failed for conv=%s: %s", conv.id, exc)
             fallback_reply = llm_outage_fallback_reply(shipment.brand, lang)
-            conv.status = "escalated"
-            if shipment.resolution_status not in {"rescued", "rto", "opted_out"}:
-                shipment.resolution_status = "escalated"
+            transition_conversation_status(conv, "escalated")
+            transition_shipment_status(shipment, "escalated")
             db.add(
                 Message(
                     conversation_id=conv.id,
@@ -583,11 +584,10 @@ class NDROrchestrator:
         self, db: AsyncSession, conv: Conversation, shipment: Shipment, lang: str
     ) -> list[str]:
         conv.opted_out = True
-        conv.status = "opted_out"
+        transition_conversation_status(conv, "opted_out")
         conv.pending_action_json = None
         conv.resolved_at = datetime.now(UTC)
-        if shipment.resolution_status not in {"rescued", "rto"}:
-            shipment.resolution_status = "opted_out"
+        transition_shipment_status(shipment, "opted_out")
         if not shipment.final_action:
             shipment.final_action = "opt_out"
 
@@ -653,9 +653,9 @@ class NDROrchestrator:
         lang: str,
     ) -> str:
         if decision.intent == "close_politely":
-            conv.status = "closed_abuse"
+            transition_conversation_status(conv, "closed_abuse")
             conv.pending_action_json = None
-            shipment.resolution_status = "escalated"
+            transition_shipment_status(shipment, "escalated")
             await self._log_timeline(
                 db,
                 shipment,
@@ -686,7 +686,7 @@ class NDROrchestrator:
                 pending_action = str(conv.pending_action_json.get("action") or "")
                 if pending_action not in brand_cfg.allowed_actions:
                     conv.pending_action_json = None
-                    conv.status = "active"
+                    transition_conversation_status(conv, "active")
                     return msg_action_disabled(pending_action, lang)
                 return await self._commit_pending_action_to_tms(
                     db, conv, shipment, conv.pending_action_json, lang
@@ -694,7 +694,7 @@ class NDROrchestrator:
 
         if decision.intent == "reject_pending":
             conv.pending_action_json = None
-            conv.status = "active"
+            transition_conversation_status(conv, "active")
             return mask_ctx.restore(decision.reply_text) or decision.reply_text
 
         if decision.intent == "reattempt":
@@ -717,7 +717,7 @@ class NDROrchestrator:
             if "prepaid" not in brand_cfg.allowed_actions:
                 return msg_action_disabled("prepaid", lang)
             conv.pending_action_json = {"action": "prepaid", "ready_to_write": True}
-            conv.status = "awaiting_confirmation"
+            transition_conversation_status(conv, "awaiting_confirmation")
             return confirm_prepaid_prompt(shipment.cod_amount, lang)
 
         if decision.intent == "rto":
@@ -728,7 +728,7 @@ class NDROrchestrator:
                 "reason": decision.rto_reason or "Customer requested cancellation/return",
                 "ready_to_write": True,
             }
-            conv.status = "awaiting_confirmation"
+            transition_conversation_status(conv, "awaiting_confirmation")
             return confirm_rto_prompt(shipment.brand, lang)
 
         return mask_ctx.restore(decision.reply_text) or decision.reply_text
@@ -766,7 +766,7 @@ class NDROrchestrator:
             "sunday_shifted": date_check.sunday_shifted,
             "ready_to_write": True,
         }
-        conv.status = "awaiting_confirmation"
+        transition_conversation_status(conv, "awaiting_confirmation")
         return confirm_reattempt_reply(date_check.date_iso, slot, date_check.sunday_shifted, lang)
 
     async def _propose_address_update(
@@ -841,7 +841,7 @@ class NDROrchestrator:
             "pincode": pincode,
             "ready_to_write": True,
         }
-        conv.status = "awaiting_confirmation"
+        transition_conversation_status(conv, "awaiting_confirmation")
         return confirm_address_reply(str(line1), str(landmark), shipment.address_city, str(pincode), lang)
 
     async def _commit_pending_action_to_tms(

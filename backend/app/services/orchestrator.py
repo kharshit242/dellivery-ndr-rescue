@@ -11,9 +11,37 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import BrandConfig, Conversation, Message, Shipment, TimelineEvent
+from app.db.models import BrandConfig, Conversation, Message, Shipment
 from app.services.llm_client import AgentDecision, LLMClient
+from app.services.ndr_ingestion import (
+    get_brand_config,
+    log_timeline,
+    upsert_shipment_from_ndr,
+)
 from app.services.ndr_schema import parse_ndr_payload
+from app.services.orchestrator_templates import (
+    ABUSE_CLOSE_REPLIES,
+    AFFIRMATIVE_CONFIRMATIONS,
+    NO_PROMISE_REPLIES,
+    OPENING_TEMPLATES,
+    OPT_OUT_REPLIES,
+    REMINDER_TEMPLATES,
+    SYSTEM_PROMPT,
+    build_opening_message,
+    committed_action_reply,
+    confirm_address_reply,
+    confirm_prepaid_prompt,
+    confirm_reattempt_reply,
+    confirm_rto_prompt,
+    invalid_pincode_reply,
+    llm_outage_fallback_reply,
+    missing_address_reply,
+    msg_action_disabled,
+    pick_date_slot_reply,
+    placeholder_fallback_reply,
+    resolve_brand_language,
+    slot_passed_reply,
+)
 from app.services.outbox_effects import apply_tms_write_outcome
 from app.services.safety import (
     is_opt_out_message,
@@ -34,113 +62,27 @@ from app.services.validators import (
     verify_pincode_serviceability,
 )
 
+__all__ = [
+    "ABUSE_CLOSE_REPLIES",
+    "NDROrchestrator",
+    "NO_PROMISE_REPLIES",
+    "OPENING_TEMPLATES",
+    "OPT_OUT_REPLIES",
+    "REMINDER_TEMPLATES",
+    "SYSTEM_PROMPT",
+]
+
 logger = logging.getLogger("dellivery.orchestrator")
 
-# Fast-path affirmative phrases when awaiting Turn-2 confirmation (saves LLM cost & avoids misparses)
-_AFFIRMATIVE_CONFIRMATIONS = {
-    "yes", "yes correct", "yeah", "yep", "ok", "okay", "confirm", "confirmed", "correct", "sure",
-    "haan", "han", "haan sahi hai", "han sahi hai", "sahi hai", "theek hai", "thik hai", "ji haan", "ji",
-    "हाँ", "हाँ सही है", "हां", "हां सही है", "सही है", "ठीक है", "जी हाँ",
-    "ஆம்", "ஆம் சரி", "சரி", "ஆமாம்",
-}
-
-OPENING_TEMPLATES: dict[str, dict[str, str]] = {
-    "CUSTOMER_NOT_REACHABLE": {
-        "en": "Hi! We tried delivering your {brand} order ({item}, COD ₹{cod}) via Dellivery, but couldn't reach you. Would you like to reschedule delivery (today–3 days ahead, Mon–Sat: morning/afternoon/evening)? Reply STOP to opt out.",
-        "hinglish": "Hi! Aapka {brand} order ({item}, COD ₹{cod}) Dellivery se deliver nahi ho paaya kyunki phone reach nahi hua. Kya hum naya delivery slot book karein (aaj se 3 din tak, Mon–Sat: subah/dopahar/shaam)? Band karne ke liye STOP likhein.",
-        "hi": "नमस्ते! आपका {brand} ऑर्डर ({item}, COD ₹{cod}) डिलीवर नहीं हो पाया क्योंकि आपसे संपर्क नहीं हो सका। क्या आप नया डिलीवरी समय चुनना चाहेंगे (आज से 3 दिन के भीतर, सोम–शनि: सुबह/दोपहर/शाम)? संदेश बंद करने के लिए STOP लिखें।",
-        "ta": "வணக்கம்! உங்கள் {brand} ஆர்டர் ({item}, COD ₹{cod}) டெலிவரி செய்ய முயற்சித்தோம், ஆனால் தொடர்பு கொள்ள முடியவில்லை. புதிய டெலிவரி நேரத்தைத் தேர்வு செய்யலாமா (இன்று முதல் 3 நாட்களுக்குள், திங்கள்–சனி: காலை/மதியம்/மாலை)? நிறுத்த STOP என அனுப்பவும்.",
-    },
-    "ADDRESS_ISSUE": {
-        "en": "Hi! Our courier couldn't locate your address for your {brand} order ({item}, COD ₹{cod}) ({remark}). Please share your complete address with house/flat number, a nearby landmark, and 6-digit pincode. Reply STOP to opt out.",
-        "hinglish": "Hi! Aapke {brand} order ({item}, COD ₹{cod}) ka address locate nahi ho paaya ({remark}). Kripya apna poora address — house/flat number, landmark aur 6-digit pincode — share karein. Band karne ke liye STOP likhein.",
-        "hi": "नमस्ते! आपके {brand} ऑर्डर ({item}, COD ₹{cod}) के लिए पता नहीं मिल सका ({remark})। कृपया घर/फ्लैट नंबर, नज़दीकी लैंडमार्क और 6 अंकों का पिनकोड साझा करें। संदेश बंद करने के लिए STOP लिखें।",
-        "ta": "வணக்கம்! உங்கள் {brand} ஆர்டருக்கான ({item}, COD ₹{cod}) முகவரியைக் கண்டறிய முடியவில்லை ({remark}). தயவுசெய்து வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடைப் பகிரவும். நிறுத்த STOP என அனுப்பவும்.",
-    },
-    "COD_NOT_READY": {
-        "en": "Hi! Delivery of your {brand} order ({item}, COD ₹{cod}) couldn't be completed as cash wasn't ready. Would you like an online UPI/prepaid payment link instead, or a fresh delivery slot? Reply STOP to opt out.",
-        "hinglish": "Hi! Aapke {brand} order ({item}, COD ₹{cod}) ke liye cash ready nahi tha. Kya hum aapko online UPI/prepaid payment link bhejein ya naya delivery slot book karein? Band karne ke liye STOP likhein.",
-        "hi": "नमस्ते! नकद तैयार न होने के कारण आपका {brand} ऑर्डर ({item}, COD ₹{cod}) डिलीवर नहीं हो सका। क्या आप ऑनलाइन भुगतान (UPI/प्रीपेड) लिंक चाहेंगे या नया डिलीवरी समय? संदेश बंद करने के लिए STOP लिखें।",
-        "ta": "வணக்கம்! பணம் தயாராக இல்லாததால் உங்கள் {brand} ஆர்டர் ({item}, COD ₹{cod}) டெலிவரி ஆகவில்லை. ஆன்லைன் UPI/ப்ரீபெய்ட் இணைப்பு வேண்டுமா அல்லது புதிய டெலிவரி நேரம் வேண்டுமா? நிறுத்த STOP என அனுப்பவும்.",
-    },
-    "FUTURE_DELIVERY_REQUESTED": {
-        "en": "Hi! Our courier noted you requested delivery later for your {brand} order ({item}, COD ₹{cod}). Which date (today–3 days ahead, Mon–Sat) and slot (morning/afternoon/evening) works best? Reply STOP to opt out.",
-        "hinglish": "Hi! Aapne apne {brand} order ({item}, COD ₹{cod}) ki delivery baad mein karne ko kaha tha. Kaunsa din (aaj se 3 din tak, Mon–Sat) aur slot (subah/dopahar/shaam) theek rahega? Band karne ke liye STOP likhein.",
-        "hi": "नमस्ते! आपने अपने {brand} ऑर्डर ({item}, COD ₹{cod}) की डिलीवरी बाद में कराने का अनुरोध किया था। कृपया अगले 3 दिनों (सोम–शनि) में कोई तारीख और समय (सुबह/दोपहर/शाम) बताएं। संदेश बंद करने के लिए STOP लिखें।",
-        "ta": "வணக்கம்! உங்கள் {brand} ஆர்டரை ({item}, COD ₹{cod}) பிறகு டெலிவரி செய்யக் கேட்டிருந்தீர்கள். அடுத்த 3 நாட்களுக்குள் (திங்கள்–சனி) எந்த நாளும் நேரமும் (காலை/மதியம்/மாலை) வசதியாக இருக்கும்? நிறுத்த STOP என அனுப்பவும்.",
-    },
-    "CUSTOMER_REFUSED": {
-        "en": "Hi! Our courier reported your {brand} order ({item}, COD ₹{cod}) was refused ({remark}). Would you like us to re-attempt delivery or confirm returning it to {brand}? Reply STOP to opt out.",
-        "hinglish": "Hi! Aapka {brand} order ({item}, COD ₹{cod}) door par refuse hua ({remark}). Kya aap iski dobara delivery chahte hain ya hum isse {brand} ko return (cancel) kar dein? Band karne ke liye STOP likhein.",
-        "hi": "नमस्ते! आपका {brand} ऑर्डर ({item}, COD ₹{cod}) डिलीवरी के समय अस्वीकार किया गया ({remark})। क्या आप इसकी दोबारा डिलीवरी चाहते हैं या हम इसे {brand} को वापस (रद्द) कर दें? संदेश बंद करने के लिए STOP लिखें।",
-        "ta": "வணக்கம்! உங்கள் {brand} ஆர்டர் ({item}, COD ₹{cod}) மறுக்கப்பட்டதாகத் தெரிவிக்கப்பட்டது ({remark}). மீண்டும் டெலிவரி செய்யலாமா அல்லது {brand}-க்கு திருப்பி அனுப்பலாமா? நிறுத்த STOP என அனுப்பவும்.",
-    },
-}
-
-OPT_OUT_REPLIES = {
-    "en": "You have been opted out. You will not receive any further messages about this shipment.",
-    "hinglish": "Aapko opt-out kar diya gaya hai. Ab is shipment ke baare mein aapko koi aur message nahi aayega.",
-    "hi": "आपको ऑप्ट-आउट कर दिया गया है। अब इस शिपमेंट के बारे में आपको कोई और संदेश नहीं भेजा जाएगा।",
-    "ta": "நீங்கள் செய்திகளிலிருந்து நீக்கப்பட்டுவிட்டீர்கள். இந்த ஆர்டர் குறித்து இனி எந்த செய்தியும் அனுப்பப்படாது.",
-}
-
-ABUSE_CLOSE_REPLIES = {
-    "en": "I'm sorry for the inconvenience. I won't message further — if you need assistance, please reach our support team at {contact}.",
-    "hinglish": "Asuvidha ke liye maafi chahte hain. Hum aapko aur pareshan nahi karenge — kisi bhi madad ke liye humari support team {contact} par sampark karein.",
-    "hi": "असुविधा के लिए खेद है। हम आपको आगे संदेश नहीं भेजेंगे — किसी भी सहायता के लिए कृपया हमारी सपोर्ट टीम {contact} से संपर्क करें।",
-    "ta": "சிரமத்திற்கு வருந்துகிறோம். இனி தொல்லை செய்ய மாட்டோம் — உதவி தேவைப்பட்டால் எங்கள் ஆதரவுக் குழுவை {contact} இல் தொடர்பு கொள்ளவும்.",
-}
-
-NO_PROMISE_REPLIES = {
-    "en": "I'm sorry, I cannot offer any discounts, refunds, or free delivery adjustments. Would you like to schedule a delivery re-attempt, or should I mark the order for return?",
-    "hinglish": "Maafi chahte hain, hum koi discount ya refund offer nahi kar sakte. Kya aap delivery re-attempt karwana chahenge, ya main order return (RTO) mark kar doon?",
-    "hi": "क्षमा कीजिए, मैं कोई छूट या रिफंड नहीं दे सकता। क्या आप दोबारा डिलीवरी का समय तय करना चाहेंगे, या ऑर्डर वापस (रिटर्न) कराना चाहेंगे?",
-    "ta": "மன்னிக்கவும், என்னால் தள்ளுபடி அல்லது பணத்தைத் திரும்பப் பெறுவதை வழங்க முடியாது. மீண்டும் டெலிவரி செய்யலாமா அல்லது ஆர்டரைத் திருப்பி அனுப்பலாமா?",
-}
-
-REMINDER_TEMPLATES = {
-    "en": "Friendly reminder: We're waiting for your reply regarding your {brand} order ({item}). Please let us know if you'd like to reschedule, update your address, or cancel. Reply STOP to opt out.",
-    "hinglish": "Reminder: Hum aapke {brand} order ({item}) par aapke jawab ka intezaar kar rahe hain. Kripya batayein ki delivery kab karni hai ya cancel karna hai. Band karne ke liye STOP likhein.",
-    "hi": "अनुस्मारक: हम आपके {brand} ऑर्डर ({item}) पर आपके उत्तर की प्रतीक्षा कर रहे हैं। कृपया बताएं कि आप डिलीवरी कब चाहते हैं या इसे रद्द करना चाहते हैं। STOP लिखकर बंद करें।",
-    "ta": "நினைவூட்டல்: உங்கள் {brand} ஆர்டர் ({item}) குறித்த உங்கள் பதிலுக்காகக் காத்திருக்கிறோம். புதிய டெலிவரி நேரம் அல்லது ரத்து செய்யத் தெரிவிக்கவும். நிறுத்த STOP என அனுப்பவும்.",
-}
-
-SYSTEM_PROMPT = """You are Dellivery's multilingual WhatsApp NDR rescue assistant.
-STRICT RULES:
-1. Mirror the customer's EXACT language & script:
-   - 'en' -> English
-   - 'hinglish' -> Roman-script Hindi/English mix
-   - 'hi' -> Hindi in Devanagari script ONLY
-   - 'ta' -> Tamil in Tamil script ONLY
-2. NEVER promise, imply, or offer any discount, refund, cashback, or free delivery. If customer asks for a discount or refund -> intent="no_promise", politely decline and offer re-attempt or return.
-3. If customer is angry or abusive -> intent="close_politely", stay calm, never argue, apologize briefly, offer support contact.
-4. If customer goes off-topic (cricket, phones, weather, jokes) -> intent="redirect", steer briefly back to their delivery.
-5. If customer wants to opt out -> intent="opt_out".
-6. TWO-STEP CONFIRMATION:
-   - If there is NO pending_action yet and customer proposes reattempt/address_update/prepaid/rto, extract structured fields cleanly and ask them to confirm in `reply_text`.
-   - If there IS a pending_action awaiting confirmation and customer confirms (yes/correct/haan sahi hai/हाँ सही है/ஆம் சரி) -> intent="confirm_pending".
-   - If customer rejects or changes details -> intent="reject_pending" (or the new action intent with updated fields).
-   - If there IS a partial pending_action (status="needs_pincode") and customer provides a corrected pincode -> intent="address_update" with `address_pincode` filled.
-   - If customer says they never ordered it, don't want it, or asks to cancel/return it (e.g. "I never ordered this. Cancel it.", "return it", "wapas le jao", "रद्द कीजिए", "ரத்து செய்யுங்கள்") -> immediately set intent="rto" so the server asks them to confirm before writing RTO to TMS.
-7. ADDRESS EXTRACTION:
-- Keep [UNIT_1] tokens unchanged inside `address_line1` (e.g. "[UNIT_1], Shanti Apartments, Sector 21").
-  - Put house/flat/plot + building/apartment + street/sector/colony in `address_line1`.
-  - Put ONLY the landmark name in `address_landmark` (e.g. "SBI ATM", "Reliance Fresh", "Hanuman temple", "Government school" — omit words like "near", "landmark", "ke paas", "के पास", "அருகில்").
-  - Put any pincode digits mentioned (even invalid 5-digit ones like "41102") in `address_pincode` so the server can validate and reject them.
-8. Relative dates in IST: today=0, tomorrow/kal/कल/நாளை=1, day after tomorrow/parso/परसों/நாளை மறுநாள்=2. Slots: morning, afternoon, evening.
-9. Be concise (1-3 WhatsApp sentences). Never invent order details or tracking info.
-10. Never output bracketed tokens like [UNIT_1] or [REDACTED_UNIT] in reply_text."""
+_PLACEHOLDER_TOKEN_RE = re.compile(r"\[(?:SAVED_ADDRESS_LINE1|CUSTOMER_PII|REDACTED_[A-Z_]+|UNIT_\d+)\]")
+_LANDMARK_PREFIX_RE = re.compile(r"^(?:near|landmark|opp\.?|opposite|behind|beside)\s*[:\-]?\s*", re.IGNORECASE)
+_LANDMARK_SUFFIX_RE = re.compile(r"\s*(?:ke\s+paas|ke\s+pas|के\s+पास|அருகில்)\s*$", re.IGNORECASE)
 
 
 def _is_direct_confirmation(text: str) -> bool:
     cleaned = re.sub(r"[.!?,।]+", "", text.strip().lower())
     cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned in _AFFIRMATIVE_CONFIRMATIONS
-
-
-_PLACEHOLDER_TOKEN_RE = re.compile(r"\[(?:SAVED_ADDRESS_LINE1|CUSTOMER_PII|REDACTED_[A-Z_]+|UNIT_\d+)\]")
-_LANDMARK_PREFIX_RE = re.compile(r"^(?:near|landmark|opp\.?|opposite|behind|beside)\s*[:\-]?\s*", re.IGNORECASE)
-_LANDMARK_SUFFIX_RE = re.compile(r"\s*(?:ke\s+paas|ke\s+pas|के\s+पास|அருகில்)\s*$", re.IGNORECASE)
+    return cleaned in AFFIRMATIVE_CONFIRMATIONS
 
 
 def _clean_field(val: str | None) -> str | None:
@@ -165,6 +107,8 @@ class NDROrchestrator:
     def __init__(self, tms_client: TMSClient, llm_client: LLMClient):
         self.tms = tms_client
         self.llm = llm_client
+        self._start_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
+        self._reminder_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
     async def _log_timeline(
         self,
@@ -176,33 +120,10 @@ class NDROrchestrator:
         actor: str = "ai_agent",
         details: dict[str, Any] | None = None,
     ) -> None:
-        db.add(
-            TimelineEvent(
-                shipment_id=shipment.id,
-                awb=shipment.awb,
-                event_type=event_type,
-                actor=actor,
-                summary=redact_for_logs(
-                    summary, [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
-                ),
-                details_json=details or {},
-            )
-        )
-        await db.flush()
+        await log_timeline(db, shipment, event_type, summary, actor=actor, details=details)
 
     async def _get_brand_config(self, db: AsyncSession, brand_name: str) -> BrandConfig:
-        cfg = (
-            await db.execute(select(BrandConfig).where(BrandConfig.brand_name == brand_name))
-        ).scalar_one_or_none()
-        if cfg:
-            return cfg
-        return BrandConfig(
-            brand_name=brand_name,
-            tone="warm_professional",
-            allowed_actions=["reattempt", "address_update", "prepaid", "rto"],
-            supported_languages=["en", "hinglish", "hi", "ta"],
-            support_contact="support@dellivery.in",
-        )
+        return await get_brand_config(db, brand_name)
 
     @staticmethod
     def _parse_ndr_fields(ndr: dict[str, Any]) -> dict[str, Any]:
@@ -211,201 +132,43 @@ class NDROrchestrator:
     async def upsert_shipment_from_ndr(
         self, db: AsyncSession, tms_api_key: str, ndr: dict[str, Any]
     ) -> Shipment:
-        parsed = self._parse_ndr_fields(ndr)
-        tenant_hash = hash_api_key(tms_api_key)
-        awb = parsed["awb"]
-
-        existing = (
-            await db.execute(
-                select(Shipment).where(
-                    Shipment.tenant_key_hash == tenant_hash, Shipment.awb == awb
-                )
-            )
-        ).scalar_one_or_none()
-
-        if existing:
-            is_new_attempt = (
-                parsed["ndr_id"] != existing.ndr_id
-                or parsed["attempt_no"] > existing.attempt_no
-            )
-            if not is_new_attempt:
-                return existing
-
-            # A subsequent failed delivery arrived for the same AWB: update and reopen unless opted out (AUD-06)
-            existing.ndr_id = parsed["ndr_id"]
-            existing.attempt_no = max(existing.attempt_no, parsed["attempt_no"])
-            existing.reason_code = parsed["reason_code"]
-            existing.courier_remark = parsed["courier_remark"]
-            if parsed["attempted_at"] is not None:
-                existing.attempted_at = parsed["attempted_at"]
-            existing.payment_mode = parsed["payment_mode"]
-            existing.cod_amount = parsed["cod_amount"]
-            if parsed["address_line1"]:
-                existing.address_line1 = parsed["address_line1"]
-            if parsed["address_city"]:
-                existing.address_city = parsed["address_city"]
-            if parsed["address_pincode"]:
-                existing.address_pincode = parsed["address_pincode"]
-            if parsed["items_json"]:
-                existing.items_json = parsed["items_json"]
-
-            any_opted_out = (
-                existing.resolution_status == "opted_out"
-                or (
-                    await db.execute(
-                        select(Conversation.id)
-                        .where(
-                            Conversation.shipment_id == existing.id,
-                            Conversation.opted_out.is_(True),
-                        )
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                is not None
-            )
-
-            # Close stale active conversations so a fresh thread opens for this new NDR attempt (AUD-06)
-            await db.execute(
-                update(Conversation)
-                .where(
-                    Conversation.shipment_id == existing.id,
-                    Conversation.status.in_(["active", "awaiting_confirmation"]),
-                )
-                .values(status="superseded", pending_action_json=None)
-            )
-
-            if any_opted_out:
-                if existing.resolution_status not in {"rescued", "rto"}:
-                    existing.resolution_status = "opted_out"
-                await self._log_timeline(
-                    db,
-                    existing,
-                    "ndr_received_opted_out",
-                    f"New NDR {existing.ndr_id} ({existing.reason_code}, attempt #{existing.attempt_no}) recorded; outreach blocked due to STOP opt-out",
-                    actor="system",
-                    details={"ndr_id": existing.ndr_id, "reason_code": existing.reason_code, "attempt_no": existing.attempt_no},
-                )
-            else:
-                existing.resolution_status = "active"
-                existing.final_action = None
-                await self._log_timeline(
-                    db,
-                    existing,
-                    "ndr_reopened",
-                    f"Reopened shipment for new NDR {existing.ndr_id} ({existing.reason_code}, attempt #{existing.attempt_no})",
-                    actor="system",
-                    details={"ndr_id": existing.ndr_id, "reason_code": existing.reason_code, "attempt_no": existing.attempt_no},
-                )
-            await db.flush()
-            return existing
-
-        shipment = Shipment(
-            tenant_key_hash=tenant_hash,
-            ndr_id=parsed["ndr_id"],
-            awb=awb,
-            brand=parsed["brand"],
-            reason_code=parsed["reason_code"],
-            courier_remark=parsed["courier_remark"],
-            attempt_no=parsed["attempt_no"],
-            attempted_at=parsed["attempted_at"],
-            payment_mode=parsed["payment_mode"],
-            cod_amount=parsed["cod_amount"],
-            customer_name=parsed["customer_name"],
-            customer_phone=parsed["customer_phone"],
-            preferred_language=parsed["preferred_language"],
-            address_line1=parsed["address_line1"],
-            address_city=parsed["address_city"],
-            address_pincode=parsed["address_pincode"],
-            items_json=parsed["items_json"],
-            resolution_status="active",
-        )
-        db.add(shipment)
-        await db.flush()
-        await self._log_timeline(
-            db,
-            shipment,
-            "ndr_ingested",
-            f"Ingested NDR {shipment.ndr_id} ({shipment.reason_code}, attempt #{shipment.attempt_no})",
-            actor="system",
-            details={"reason_code": shipment.reason_code, "attempt_no": shipment.attempt_no},
-        )
-        return shipment
+        return await upsert_shipment_from_ndr(db, tms_api_key, ndr)
 
     def _resolve_brand_language(self, lang: str, brand_cfg: BrandConfig) -> str:
-        allowed = [
-            lang_code for lang_code in (brand_cfg.supported_languages or []) if lang_code in {"en", "hinglish", "hi", "ta"}
-        ]
-        # Never treat an empty DB language list as "all allowed" (AUD-18)
-        if not allowed:
-            return "en"
-        if lang in allowed:
-            return lang
-        return "en" if "en" in allowed else allowed[0]
+        return resolve_brand_language(lang, brand_cfg)
 
     def build_opening_message(
         self, shipment: Shipment, brand_cfg: BrandConfig | None = None
     ) -> tuple[str, str]:
-        lang = (
-            shipment.preferred_language
-            if shipment.preferred_language in {"en", "hinglish", "hi", "ta"}
-            else "en"
-        )
-        if brand_cfg is not None:
-            lang = self._resolve_brand_language(lang, brand_cfg)
-        templates = OPENING_TEMPLATES.get(
-            shipment.reason_code, OPENING_TEMPLATES["CUSTOMER_NOT_REACHABLE"]
-        )
-        tpl = templates.get(lang, templates["en"])
-        item_name = shipment.items_json[0]["name"] if shipment.items_json else "order item"
-
-        remark = shipment.courier_remark or "delivery issue"
-        if shipment.reason_code == "ADDRESS_ISSUE" and "phone" in remark.lower():
-            # Sandbox quirk: some NDRs carry "Phone switched off" even on address issues.
-            remark = "address incomplete"
-
-        text = tpl.format(
-            brand=shipment.brand,
-            item=item_name,
-            cod=shipment.cod_amount,
-            remark=remark,
-        )
-        return text, lang
+        return build_opening_message(shipment, brand_cfg)
 
     def _get_start_lock(self, tenant_hash: str, awb: str) -> asyncio.Lock:
-        locks: OrderedDict[tuple[str, str], asyncio.Lock] | None = getattr(self, "_start_locks", None)
-        if locks is None:
-            locks = OrderedDict()
-            self._start_locks = locks
         key = (tenant_hash, awb)
-        lock = locks.get(key)
+        lock = self._start_locks.get(key)
         if lock is not None:
-            locks.move_to_end(key)
+            self._start_locks.move_to_end(key)
             return lock
-        if len(locks) >= 2048:
-            for k, lk in list(locks.items()):
+        if len(self._start_locks) >= 2048:
+            for k, lk in list(self._start_locks.items()):
                 if not lk.locked():
-                    locks.pop(k, None)
+                    self._start_locks.pop(k, None)
                     break
         lock = asyncio.Lock()
-        locks[key] = lock
+        self._start_locks[key] = lock
         return lock
 
     def _get_reminder_lock(self, conversation_id: str) -> asyncio.Lock:
-        locks: OrderedDict[str, asyncio.Lock] | None = getattr(self, "_reminder_locks", None)
-        if locks is None:
-            locks = OrderedDict()
-            self._reminder_locks = locks
-        lock = locks.get(conversation_id)
+        lock = self._reminder_locks.get(conversation_id)
         if lock is not None:
-            locks.move_to_end(conversation_id)
+            self._reminder_locks.move_to_end(conversation_id)
             return lock
-        if len(locks) >= 2048:
-            for k, lk in list(locks.items()):
+        if len(self._reminder_locks) >= 2048:
+            for k, lk in list(self._reminder_locks.items()):
                 if not lk.locked():
-                    locks.pop(k, None)
+                    self._reminder_locks.pop(k, None)
                     break
         lock = asyncio.Lock()
-        locks[conversation_id] = lock
+        self._reminder_locks[conversation_id] = lock
         return lock
 
     async def start_conversation(
@@ -536,7 +299,6 @@ class NDROrchestrator:
         """
         lock = self._get_reminder_lock(conversation_id)
         if lock.locked():
-            # Another concurrent request is already processing a reminder for this conversation
             return []
 
         async with lock:
@@ -638,9 +400,7 @@ class NDROrchestrator:
         ).scalar_one()
         brand_cfg = await self._get_brand_config(db, shipment.brand)
 
-        # Cap oversized payloads to prevent prompt bloat / DoS while preserving legitimate messages
         text = text[:2000]
-
         lang = self._resolve_brand_language(
             detect_language(text, fallback=conv.detected_language), brand_cfg
         )
@@ -659,26 +419,15 @@ class NDROrchestrator:
         await self._log_timeline(
             db, shipment, "customer_replied", f"Customer replied ({lang})", actor="customer"
         )
-        # Commit inbound customer message immediately so LLM/TMS outages never lose it or hold DB locks (AUD-08, AUD-21)
         await db.commit()
 
-        # 1. Hard Opt-Out Lock: never send automated replies again (AUD-15)
         if conv.opted_out:
             return []
-
-        # 2. Pre-LLM Deterministic STOP Interceptor (M6) — honored even on closed_abuse conversations (AUD-15)
         if is_opt_out_message(text):
             return await self._execute_opt_out(db, conv, shipment, lang)
-
-        # 3. Closed-Abuse Lock: never send automated replies after closing for abuse (AUD-15)
-        if conv.status == "closed_abuse":
+        if conv.status == "closed_abuse" or conv.mode == "human":
             return []
 
-        # 3. Human Takeover Mode: pause AI so ops rep replies manually
-        if conv.mode == "human":
-            return []
-
-        # 4. Fast-Path Turn-2 Confirmation (deterministic + zero LLM latency/cost)
         if (
             conv.pending_action_json
             and conv.pending_action_json.get("ready_to_write")
@@ -688,7 +437,7 @@ class NDROrchestrator:
             if pending_action not in brand_cfg.allowed_actions:
                 conv.pending_action_json = None
                 conv.status = "active"
-                reply = self._msg_action_disabled(pending_action, lang)
+                reply = msg_action_disabled(pending_action, lang)
             else:
                 reply = await self._commit_pending_action_to_tms(
                     db, conv, shipment, conv.pending_action_json, lang
@@ -706,7 +455,6 @@ class NDROrchestrator:
             await db.commit()
             return [reply]
 
-        # 5. Mask PII pre-LLM (M6)
         masked_input, mask_ctx = mask_for_llm(text, extra_pii=extra_pii)
 
         history_rows = (
@@ -734,7 +482,7 @@ class NDROrchestrator:
                 "date": p.get("date"),
                 "slot": p.get("slot"),
             }
-            
+
         user_prompt = json.dumps(
             {
                 "today_ist": today_ist().isoformat(),
@@ -774,12 +522,7 @@ class NDROrchestrator:
             )
         except Exception as exc:
             logger.error("All LLM providers failed for conv=%s: %s", conv.id, exc)
-            fallback_reply = {
-                "en": f"I'm having trouble connecting right now, so I've flagged your message for our {shipment.brand} delivery support team. An agent will follow up shortly.",
-                "hinglish": f"Abhi technical issue aa raha hai, isliye maine aapka message hamari {shipment.brand} support team ko forward kar diya hai. Hamari team jald hi aapse sampark karegi.",
-                "hi": f"अभी तकनीकी समस्या आ रही है, इसलिए मैंने आपका संदेश हमारी {shipment.brand} सहायता टीम को भेज दिया है। हमारी टीम जल्द ही आपसे संपर्क करेगी।",
-                "ta": f"தற்போது தொழில்நுட்ப சிக்கல் உள்ளது, எனவே உங்கள் செய்தியை எங்கள் {shipment.brand} ஆதரவுக் குழுவுக்கு அனுப்பியுள்ளோம். விரைவில் எங்கள் குழு தொடர்பு கொள்ளும்.",
-            }[lang]
+            fallback_reply = llm_outage_fallback_reply(shipment.brand, lang)
             conv.status = "escalated"
             if shipment.resolution_status not in {"rescued", "rto", "opted_out"}:
                 shipment.resolution_status = "escalated"
@@ -811,19 +554,13 @@ class NDROrchestrator:
             db, conv, shipment, brand_cfg, decision, text, mask_ctx, lang
         )
 
-        # Post-LLM No-Promise Safety Guard (M6)
         if reply and violates_no_promise_policy(reply):
             logger.warning("Blocked unsafe promise in LLM output for conv=%s", conv.id)
             reply = NO_PROMISE_REPLIES.get(lang, NO_PROMISE_REPLIES["en"])
 
         if reply and _PLACEHOLDER_TOKEN_RE.search(reply):
             logger.warning("Blocked leaked placeholder token in reply for conv=%s", conv.id)
-            reply = {
-                "en": "Could you please confirm or share your preferred delivery details so I can update your shipment?",
-                "hinglish": "Kripya apni delivery details confirm ya share karein taaki main aapka shipment update kar sakoon.",
-                "hi": "कृपया अपनी डिलीवरी की जानकारी पुष्टि या साझा करें ताकि मैं आपका शिपमेंट अपडेट कर सकूँ।",
-                "ta": "உங்கள் ஆர்டரைப் புதுப்பிக்க தயவுசெய்து டெலிவரி விவரங்களை உறுதிப்படுத்தவும் அல்லது பகிரவும்.",
-            }[lang]
+            reply = placeholder_fallback_reply(lang)
 
         replies: list[str] = []
         if reply:
@@ -845,7 +582,6 @@ class NDROrchestrator:
     async def _execute_opt_out(
         self, db: AsyncSession, conv: Conversation, shipment: Shipment, lang: str
     ) -> list[str]:
-        # 1. Persist local opt-out lock FIRST so a TMS outage never allows further outreach/reminders
         conv.opted_out = True
         conv.status = "opted_out"
         conv.pending_action_json = None
@@ -876,7 +612,6 @@ class NDROrchestrator:
         )
         await db.commit()
 
-        # 2. Sync opt-out to TMS; if TMS is down, outbox row stays 'failed' for automatic retry
         try:
             outbox = await self.tms.opt_out_shipment(db, conv.tms_api_key, shipment.awb)
             await self._log_timeline(
@@ -952,7 +687,7 @@ class NDROrchestrator:
                 if pending_action not in brand_cfg.allowed_actions:
                     conv.pending_action_json = None
                     conv.status = "active"
-                    return self._msg_action_disabled(pending_action, lang)
+                    return msg_action_disabled(pending_action, lang)
                 return await self._commit_pending_action_to_tms(
                     db, conv, shipment, conv.pending_action_json, lang
                 )
@@ -964,7 +699,7 @@ class NDROrchestrator:
 
         if decision.intent == "reattempt":
             if "reattempt" not in brand_cfg.allowed_actions:
-                return self._msg_action_disabled("reattempt", lang)
+                return msg_action_disabled("reattempt", lang)
             return await self._propose_reattempt(db, conv, shipment, decision, raw_customer_text, lang)
 
         if decision.intent == "address_update" or (
@@ -973,28 +708,28 @@ class NDROrchestrator:
             and conv.pending_action_json.get("status") == "needs_pincode"
         ):
             if "address_update" not in brand_cfg.allowed_actions:
-                return self._msg_action_disabled("address_update", lang)
+                return msg_action_disabled("address_update", lang)
             return await self._propose_address_update(
                 db, conv, shipment, decision, raw_customer_text, mask_ctx, lang
             )
 
         if decision.intent == "prepaid":
             if "prepaid" not in brand_cfg.allowed_actions:
-                return self._msg_action_disabled("prepaid", lang)
+                return msg_action_disabled("prepaid", lang)
             conv.pending_action_json = {"action": "prepaid", "ready_to_write": True}
             conv.status = "awaiting_confirmation"
-            return self._confirm_prepaid_prompt(shipment.cod_amount, lang)
+            return confirm_prepaid_prompt(shipment.cod_amount, lang)
 
         if decision.intent == "rto":
             if "rto" not in brand_cfg.allowed_actions:
-                return self._msg_action_disabled("rto", lang)
+                return msg_action_disabled("rto", lang)
             conv.pending_action_json = {
                 "action": "rto",
                 "reason": decision.rto_reason or "Customer requested cancellation/return",
                 "ready_to_write": True,
             }
             conv.status = "awaiting_confirmation"
-            return self._confirm_rto_prompt(shipment.brand, lang)
+            return confirm_rto_prompt(shipment.brand, lang)
 
         return mask_ctx.restore(decision.reply_text) or decision.reply_text
 
@@ -1017,38 +752,12 @@ class NDROrchestrator:
         )
 
         if date_check.reason == "slot_already_passed":
-            open_today = available_slots_for_date(today_ist())
-            future_dates = [d for d in valid_reattempt_dates() if d > today_ist()]
-            dates_str = ", ".join(d.strftime("%a %d %b") for d in (future_dates or valid_reattempt_dates()))
-            if open_today:
-                slot_labels = {
-                    "en": {"morning": "morning", "afternoon": "afternoon", "evening": "evening"},
-                    "hinglish": {"morning": "subah", "afternoon": "dopahar", "evening": "shaam"},
-                    "hi": {"morning": "सुबह", "afternoon": "दोपहर", "evening": "शाम"},
-                    "ta": {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"},
-                }[lang]
-                open_str = ", ".join(slot_labels.get(s, s) for s in open_today)
-                return {
-                    "en": f"That {slot} slot for today has already passed. Still open today: {open_str} — or pick another date ({dates_str}, no Sundays).",
-                    "hinglish": f"Aaj ka {slot} slot nikal chuka hai. Aaj available slots: {open_str} — ya koi aur date ({dates_str}, Sunday nahi) batayein.",
-                    "hi": f"आज का {slot} समय निकल चुका है। आज उपलब्ध समय: {open_str} — या कोई अन्य तारीख ({dates_str}, रविवार छोड़कर) चुनें।",
-                    "ta": f"இன்றைய {slot} நேரம் கடந்துவிட்டது. இன்று உள்ள நேரங்கள்: {open_str} — அல்லது வேறு தேதியை ({dates_str}, ஞாயிறு தவிர) தேர்வு செய்யவும்.",
-                }[lang]
-            return {
-                "en": f"All delivery slots for today have closed. Please choose another date ({dates_str} — no Sundays) and slot (morning, afternoon, or evening).",
-                "hinglish": f"Aaj ke saare delivery slots band ho chuke hain. Kripya koi aur date ({dates_str} — Sunday nahi) aur slot (subah, dopahar, ya shaam) batayein.",
-                "hi": f"आज के सभी डिलीवरी समय समाप्त हो चुके हैं। कृपया कोई अन्य तारीख ({dates_str} — रविवार छोड़कर) और समय (सुबह, दोपहर या शाम) चुनें।",
-                "ta": f"இன்றைய அனைத்து டெலிவரி நேரங்களும் முடிந்துவிட்டன. தயவுசெய்து வேறு தேதியை ({dates_str} — ஞாயிறு தவிர) மற்றும் நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
-            }[lang]
+            return slot_passed_reply(
+                slot, available_slots_for_date(today_ist()), valid_reattempt_dates(), today_ist(), lang
+            )
 
-        if not date_check.valid or not slot:
-            dates_str = ", ".join(d.strftime("%a %d %b") for d in valid_reattempt_dates())
-            return {
-                "en": f"Please pick a delivery date ({dates_str} — no Sundays) and time slot (morning, afternoon, or evening).",
-                "hinglish": f"Kripya delivery date ({dates_str} — Sunday nahi) aur slot (subah, dopahar, ya shaam) batayein.",
-                "hi": f"कृपया डिलीवरी की तारीख ({dates_str} — रविवार छोड़कर) और समय (सुबह, दोपहर या शाम) बताएं।",
-                "ta": f"தயவுசெய்து டெலிவரி தேதி ({dates_str} — ஞாயிறு தவிர) மற்றும் நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
-            }[lang]
+        if not date_check.valid or not date_check.date_iso or not slot:
+            return pick_date_slot_reply(valid_reattempt_dates(), lang)
 
         conv.pending_action_json = {
             "action": "reattempt",
@@ -1058,22 +767,7 @@ class NDROrchestrator:
             "ready_to_write": True,
         }
         conv.status = "awaiting_confirmation"
-
-        sunday_note = ""
-        if date_check.sunday_shifted:
-            sunday_note = {
-                "en": "Note: We don't deliver on Sundays, so I moved it to Monday. ",
-                "hinglish": "Note: Sunday delivery nahi hoti, isliye Monday set kiya hai. ",
-                "hi": "ध्यान दें: रविवार को डिलीवरी नहीं होती, इसलिए सोमवार चुना गया है। ",
-                "ta": "குறிப்பு: ஞாயிற்றுக்கிழமை டெலிவரி இல்லை, எனவே திங்கட்கிழமைக்கு மாற்றப்பட்டுள்ளது. ",
-            }[lang]
-
-        return {
-            "en": f"{sunday_note}Just to confirm: re-attempt delivery on {date_check.date_iso} ({slot})? Please reply Yes to confirm.",
-            "hinglish": f"{sunday_note}Confirm karein: delivery {date_check.date_iso} ({slot}) ko schedule kar doon? Confirm karne ke liye Haan likhein.",
-            "hi": f"{sunday_note}कृपया पुष्टि करें: क्या डिलीवरी {date_check.date_iso} ({slot}) के लिए तय कर दूँ? पुष्टि के लिए हाँ लिखें।",
-            "ta": f"{sunday_note}உறுதிப்படுத்தவும்: {date_check.date_iso} ({slot}) அன்று டெலிவரி செய்யலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
-        }[lang]
+        return confirm_reattempt_reply(date_check.date_iso, slot, date_check.sunday_shifted, lang)
 
     async def _propose_address_update(
         self,
@@ -1093,7 +787,6 @@ class NDROrchestrator:
         )
 
         fb_line1, fb_landmark, fb_pin = extract_address_parts(raw_customer_text)
-
         new_line1 = _clean_field(mask_ctx.restore(decision.address_line1)) or fb_line1
         new_landmark = _clean_landmark(mask_ctx.restore(decision.address_landmark)) or fb_landmark
         raw_pin = fb_pin or _clean_field(decision.address_pincode)
@@ -1102,7 +795,6 @@ class NDROrchestrator:
         landmark = new_landmark or prev.get("landmark")
         pincode = raw_pin or prev.get("pincode")
 
-        # Validate pincode FIRST if the customer provided one (catches 5-digit pincodes like 41102 on Turn 1)
         if raw_pin:
             if db.in_transaction():
                 await db.commit()
@@ -1128,12 +820,7 @@ class NDROrchestrator:
                     "status": "needs_pincode",
                     "ready_to_write": False,
                 }
-                return {
-                    "en": f"Pincode {pin_res.pincode} is invalid or not serviceable. Please share a valid 6-digit pincode for your address.",
-                    "hinglish": f"Pincode {pin_res.pincode} galat ya unserviceable hai. Kripya sahi 6-digit pincode share karein.",
-                    "hi": f"पिनकोड {pin_res.pincode} अमान्य या अनुपलब्ध है। कृपया सही 6 अंकों का पिनकोड बताएं।",
-                    "ta": f"பின்கோடு {pin_res.pincode} தவறானது அல்லது சேவைக்கு உட்படாதது. தயவுசெய்து சரியான 6 இலக்க பின்கோடை அனுப்பவும்.",
-                }[lang]
+                return invalid_pincode_reply(pin_res.pincode, lang)
             pincode = pin_res.pincode
 
         if not line1 or not landmark or not pincode:
@@ -1144,12 +831,7 @@ class NDROrchestrator:
                 "pincode": pincode,
                 "ready_to_write": False,
             }
-            return {
-                "en": "Please share your complete address including house/flat number, a nearby landmark, and a valid 6-digit pincode.",
-                "hinglish": "Kripya poora address — house/flat number, landmark aur 6-digit pincode — share karein.",
-                "hi": "कृपया पूरा पता — घर/फ्लैट नंबर, नज़दीकी लैंडमार्क और 6 अंकों का पिनकोड — साझा करें।",
-                "ta": "தயவுசெய்து வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடை முழுமையாகப் பகிரவும்.",
-            }[lang]
+            return missing_address_reply(lang)
 
         conv.pending_action_json = {
             "action": "address_update",
@@ -1160,12 +842,7 @@ class NDROrchestrator:
             "ready_to_write": True,
         }
         conv.status = "awaiting_confirmation"
-        return {
-            "en": f"Please confirm your updated address: {line1}, near {landmark}, {shipment.address_city} - {pincode}. Reply Yes to confirm.",
-            "hinglish": f"Kripya naya address confirm karein: {line1}, {landmark} ke paas, {shipment.address_city} - {pincode}. Confirm karne ke liye Haan likhein.",
-            "hi": f"कृपया नया पता पुष्टि करें: {line1}, {landmark} के पास, {shipment.address_city} - {pincode}। पुष्टि के लिए हाँ लिखें।",
-            "ta": f"புதிய முகவரியை உறுதிப்படுத்தவும்: {line1}, {landmark} அருகில், {shipment.address_city} - {pincode}. உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
-        }[lang]
+        return confirm_address_reply(str(line1), str(landmark), shipment.address_city, str(pincode), lang)
 
     async def _commit_pending_action_to_tms(
         self,
@@ -1181,17 +858,11 @@ class NDROrchestrator:
         )
         await db.commit()
 
+        pay_link = ""
         if action == "reattempt":
             outbox = await self.tms.schedule_reattempt(
                 db, conv.tms_api_key, shipment.awb, date_iso=pending["date"], slot=pending["slot"]
             )
-            reply = {
-                "en": f"Done! Your delivery is rescheduled for {pending['date']} ({pending['slot']}).",
-                "hinglish": f"Done! Aapki delivery {pending['date']} ({pending['slot']}) ke liye schedule ho gayi hai.",
-                "hi": f"धन्यवाद! आपकी डिलीवरी {pending['date']} ({pending['slot']}) के लिए तय कर दी गई है।",
-                "ta": f"நன்றி! உங்கள் டெலிவரி {pending['date']} ({pending['slot']}) அன்று மறுஅட்டவணை செய்யப்பட்டுள்ளது.",
-            }[lang]
-
         elif action == "address_update":
             outbox = await self.tms.update_address(
                 db,
@@ -1202,37 +873,17 @@ class NDROrchestrator:
                 city=pending["city"],
                 pincode=pending["pincode"],
             )
-            reply = {
-                "en": f"Done! Your address has been updated (pincode {pending['pincode']}) for the next delivery attempt.",
-                "hinglish": f"Done! Aapka naya address (pincode {pending['pincode']}) update ho gaya hai.",
-                "hi": f"धन्यवाद! आपका नया पता (पिनकोड {pending['pincode']}) अपडेट कर दिया गया है।",
-                "ta": f"நன்றி! உங்கள் புதிய முகவரி (பின்கோடு {pending['pincode']}) புதுப்பிக்கப்பட்டது.",
-            }[lang]
-
         elif action == "prepaid":
             outbox = await self.tms.switch_to_prepaid(db, conv.tms_api_key, shipment.awb)
-            pay_link = (outbox.response_payload or {}).get("payment_link") or ""
-            link_suffix = f" Link: {pay_link}" if pay_link else ""
-            reply = {
-                "en": f"Done! Your order is switched to prepaid and the payment link has been triggered.{link_suffix}",
-                "hinglish": f"Done! Aapka order prepaid kar diya gaya hai aur online payment link bhej diya gaya hai.{link_suffix}",
-                "hi": f"धन्यवाद! आपका ऑर्डर प्रीपेड में बदल दिया गया है और ऑनलाइन भुगतान लिंक भेज दिया गया है।{link_suffix}",
-                "ta": f"நன்றி! உங்கள் ஆர்டர் ப்ரீபெய்டாக மாற்றப்பட்டு ஆன்லைன் கட்டண இணைப்பு அனுப்பப்பட்டுள்ளது.{link_suffix}",
-            }[lang]
-
+            pay_link = str((outbox.response_payload or {}).get("payment_link") or "")
         elif action == "rto":
             outbox = await self.tms.confirm_rto(
                 db, conv.tms_api_key, shipment.awb, reason=pending.get("reason", "Customer refused")
             )
-            reply = {
-                "en": f"Understood. Your order has been marked for return to {shipment.brand}.",
-                "hinglish": f"Theek hai, aapka order {shipment.brand} ko return (cancel) mark kar diya gaya hai.",
-                "hi": f"ठीक है, आपका ऑर्डर {shipment.brand} को वापस (रिटर्न) करने के लिए दर्ज कर दिया गया है।",
-                "ta": f"புரிந்தது. உங்கள் ஆர்டர் {shipment.brand}-க்கு திருப்பி அனுப்பப்படுவதாகப் பதிவு செய்யப்பட்டது.",
-            }[lang]
         else:
             raise ValueError(f"Unsupported pending action: {action}")
 
+        reply = committed_action_reply(action, pending, shipment.brand, pay_link, lang)
         apply_tms_write_outcome(
             shipment=shipment,
             conv=conv,
@@ -1252,52 +903,3 @@ class NDROrchestrator:
             },
         )
         return reply
-
-    @staticmethod
-    def _confirm_prepaid_prompt(cod_amount: int, lang: str) -> str:
-        return {
-            "en": f"Shall I switch your ₹{cod_amount} COD order to prepaid and send you the online payment link? Reply Yes to confirm.",
-            "hinglish": f"Kya main aapka ₹{cod_amount} COD order prepaid karke online payment link bhej doon? Confirm karne ke liye Haan likhein.",
-            "hi": f"क्या मैं आपके ₹{cod_amount} COD ऑर्डर को प्रीपेड में बदलकर ऑनलाइन भुगतान लिंक भेज दूँ? पुष्टि के लिए हाँ लिखें।",
-            "ta": f"உங்கள் ₹{cod_amount} COD ஆர்டரை ஆன்லைன் ப்ரீபெய்டாக மாற்றி கட்டண இணைப்பை அனுப்பலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
-        }[lang]
-
-    @staticmethod
-    def _confirm_rto_prompt(brand: str, lang: str) -> str:
-        return {
-            "en": f"Just to confirm: should I cancel this delivery and return the shipment to {brand}? Reply Yes to confirm.",
-            "hinglish": f"Confirm karein: kya main is order ko cancel karke {brand} ko return mark kar doon? Confirm karne ke liye Haan likhein.",
-            "hi": f"कृपया पुष्टि करें: क्या मैं इस ऑर्डर को रद्द करके {brand} को वापस भेज दूँ? पुष्टि के लिए हाँ लिखें।",
-            "ta": f"உறுதிப்படுத்தவும்: இந்த ஆர்டரை ரத்து செய்து {brand}-க்கு திருப்பி அனுப்பலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
-        }[lang]
-
-    @staticmethod
-    def _msg_action_disabled(action: str, lang: str) -> str:
-        messages: dict[str, dict[str, str]] = {
-            "prepaid": {
-                "en": "Online prepaid switching isn't enabled for this brand. Would you like to reschedule the COD delivery instead?",
-                "hinglish": "Is brand ke liye online prepaid switch available nahi hai. Kya aap COD delivery reschedule karna chahenge?",
-                "hi": "इस ब्रांड के लिए ऑनलाइन प्रीपेड विकल्प उपलब्ध नहीं है। क्या आप COD डिलीवरी का नया समय चुनना चाहेंगे?",
-                "ta": "இந்த பிராண்டிற்கு ஆன்லைன் ப்ரீபெய்ட் வசதி இல்லை. COD டெலிவரி நேரத்தை மாற்றலாமா?",
-            },
-            "reattempt": {
-                "en": "Automated re-attempt scheduling isn't enabled for this brand. Please contact support or let us know if you'd like another available option.",
-                "hinglish": "Is brand ke liye automated re-attempt scheduling enabled nahi hai. Kripya support se sampark karein ya koi aur available option batayein.",
-                "hi": "इस ब्रांड के लिए स्वचालित री-अटेम्प्ट शेड्यूलिंग उपलब्ध नहीं है। कृपया सपोर्ट से संपर्क करें या कोई अन्य उपलब्ध विकल्प बताएं।",
-                "ta": "இந்த பிராண்டிற்கு தானியங்கி மறுடெலிவரி திட்டமிடல் இல்லை. தயவுசெய்து ஆதரவுக் குழுவைத் தொடர்பு கொள்ளவும் அல்லது வேறு விருப்பத்தைத் தெரிவிக்கவும்.",
-            },
-            "address_update": {
-                "en": "Automated address updates aren't enabled for this brand. Would you like to reschedule delivery to the current address or contact support?",
-                "hinglish": "Is brand ke liye automated address update enabled nahi hai. Kya aap current address par re-attempt karna chahenge ya support se sampark karenge?",
-                "hi": "इस ब्रांड के लिए स्वचालित पता अपडेट उपलब्ध नहीं है। क्या आप मौजूदा पते पर दोबारा डिलीवरी चाहते हैं या सपोर्ट से संपर्क करेंगे?",
-                "ta": "இந்த பிராண்டிற்கு தானியங்கி முகவரி புதுப்பிப்பு இல்லை. தற்போதைய முகவரியில் மீண்டும் டெலிவரி செய்யலாமா அல்லது ஆதரவுக் குழுவைத் தொடர்பு கொள்ளலாமா?",
-            },
-            "rto": {
-                "en": "Automated return confirmation isn't enabled for this brand. Please contact support so our team can assist you.",
-                "hinglish": "Is brand ke liye automated return confirmation enabled nahi hai. Kripya support se sampark karein taaki humari team madad kar sake.",
-                "hi": "इस ब्रांड के लिए स्वचालित रिटर्न पुष्टि उपलब्ध नहीं है। कृपया सपोर्ट से संपर्क करें ताकि हमारी टीम आपकी सहायता कर सके।",
-                "ta": "இந்த பிராண்டிற்கு தானியங்கி திருப்பி அனுப்பும் உறுதிப்படுத்தல் இல்லை. எங்கள் குழு உதவுவதற்கு ஆதரவுக் குழுவைத் தொடர்பு கொள்ளவும்.",
-            },
-        }
-        group = messages.get(action, messages["prepaid"])
-        return group.get(lang, group["en"])

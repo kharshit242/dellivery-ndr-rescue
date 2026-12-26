@@ -25,7 +25,9 @@ export const metadata: Metadata = {
     "Multilingual AI NDR recovery console and WhatsApp-style customer simulator for Indian D2C COD deliveries.",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: Readonly<{ children: React.ReactNode }>) {
   return (
     <html
       lang="en"

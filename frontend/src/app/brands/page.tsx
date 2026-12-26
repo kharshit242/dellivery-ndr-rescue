@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
+import AppShell from "@/components/AppShell";
 
-export default function BrandsRedirectPage() {
-  redirect("/?tab=brands");
+export default function BrandsPage() {
+  return <AppShell initialTab="brands" />;
 }

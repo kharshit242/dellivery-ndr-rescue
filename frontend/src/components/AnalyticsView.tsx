@@ -214,17 +214,21 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           icon={<CheckCircle2 className="h-4 w-4 text-[#34D399]" />}
           label="Resolved"
           value={String(metrics?.resolved ?? 0)}
-          sub={`${rescuedBooked} booked · ${metrics?.rto ?? 0} RTO`}
+          sub={`${rescuedBooked} booked · ${metrics?.rto ?? 0} RTO · Delivered: N/A (mock TMS)`}
         />
         <MetricCard
           icon={<Activity className="h-4 w-4 text-[#34D399]" />}
           label="Booked Rescue %"
-          value={(metrics?.resolved ?? 0) > 0 ? `${metrics?.rescued_pct ?? 0}%` : "—"}
+          value={
+            (metrics?.resolved ?? 0) + (metrics?.escalated ?? 0) > 0
+              ? `${inclEscRate ?? metrics?.rescued_pct ?? 0}%`
+              : "—"
+          }
           valueClass="text-[#34D399]"
           badge={lowSample ? "Low sample" : undefined}
           sub={
             inclEscRate !== undefined
-              ? `${inclEscRate}% incl. ${metrics?.escalated ?? 0} escalated · TMS booking rate`
+              ? `Incl. ${metrics?.escalated ?? 0} escalated (${metrics?.rescued_pct ?? 0}% excl. esc.)`
               : `${metrics?.escalated ?? 0} escalated · TMS booking rate`
           }
         />

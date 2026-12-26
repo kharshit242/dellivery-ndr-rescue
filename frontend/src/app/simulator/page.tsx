@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
+import AppShell from "@/components/AppShell";
 
-export default function SimulatorRedirectPage() {
-  redirect("/?tab=chat");
+export default function SimulatorPage() {
+  return <AppShell initialTab="chat" />;
 }

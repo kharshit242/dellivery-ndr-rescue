@@ -5,19 +5,34 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Protocol
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings, get_settings
+from app.db.models import RevokedToken
+from app.db.session import get_db
+
+OPS_SESSION_COOKIE_NAME = "dellivery_ops_session"
+_SCRYPT_PREFIX = "scrypt$"
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_DKLEN = 32
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 _ENC_PREFIX = "enc:v1:"
 _DEFAULT_INSECURE_SECRETS = {
@@ -52,8 +67,14 @@ def validate_production_security(settings: Settings) -> None:
         raise RuntimeError(
             "Refusing to start in production: APP_SECRET_KEY must be a strong random secret (>= 32 chars)."
         )
+    admin_hash = (settings.ops_admin_password_hash or "").strip()
     admin_pw = (settings.ops_admin_password or "").strip()
-    if admin_pw in _DEFAULT_INSECURE_PASSWORDS or len(admin_pw) < 12:
+    if admin_hash:
+        if not is_valid_scrypt_hash(admin_hash):
+            raise RuntimeError(
+                "Refusing to start in production: OPS_ADMIN_PASSWORD_HASH must be a valid scrypt$ hash."
+            )
+    elif admin_pw in _DEFAULT_INSECURE_PASSWORDS or len(admin_pw) < 12:
         raise RuntimeError(
             "Refusing to start in production: OPS_ADMIN_PASSWORD must be changed from the default (>= 12 chars)."
         )
@@ -68,8 +89,14 @@ def validate_production_security(settings: Settings) -> None:
         for entry in parsed_users:
             if not isinstance(entry, dict):
                 continue
+            pw_hash = str(entry.get("password_hash") or "").strip()
             pw = str(entry.get("password") or "").strip()
-            if pw in _DEFAULT_INSECURE_PASSWORDS or len(pw) < 12:
+            if pw_hash:
+                if not is_valid_scrypt_hash(pw_hash):
+                    raise RuntimeError(
+                        "Refusing to start in production: OPS_USERS_JSON password_hash entries must be valid scrypt$ hashes."
+                    )
+            elif pw in _DEFAULT_INSECURE_PASSWORDS or len(pw) < 12:
                 raise RuntimeError(
                     "Refusing to start in production: all OPS_USERS_JSON accounts require strong passwords (>= 12 chars)."
                 )
@@ -181,9 +208,56 @@ def _verify_signed_token(token: str, settings: Settings) -> dict[str, Any] | Non
 
 
 # --- Ops Console Auth, Per-Agent RBAC & Revocation (AUD-01) ---
+# --- Password Hashing (stdlib scrypt — zero extra runtime dependencies) ---
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=_SCRYPT_DKLEN
+    )
+    return f"{_SCRYPT_PREFIX}{_b64url_encode(salt)}${_b64url_encode(dk)}"
+
+
+def is_valid_scrypt_hash(value: str) -> bool:
+    if not value or not value.startswith(_SCRYPT_PREFIX):
+        return False
+    parts = value.split("$")
+    if len(parts) != 3:
+        return False
+    try:
+        salt = _b64url_decode(parts[1])
+        dk = _b64url_decode(parts[2])
+    except Exception:
+        return False
+    return len(salt) >= 16 and len(dk) == _SCRYPT_DKLEN
+
+
+def verify_password(candidate: str, stored_or_hash: str) -> bool:
+    if not candidate or not stored_or_hash:
+        return False
+    if stored_or_hash.startswith(_SCRYPT_PREFIX):
+        parts = stored_or_hash.split("$")
+        if len(parts) != 3:
+            return False
+        try:
+            salt = _b64url_decode(parts[1])
+            expected = _b64url_decode(parts[2])
+            derived = hashlib.scrypt(
+                candidate.encode("utf-8"),
+                salt=salt,
+                n=_SCRYPT_N,
+                r=_SCRYPT_R,
+                p=_SCRYPT_P,
+                dklen=len(expected),
+            )
+        except Exception:
+            return False
+        return hmac.compare_digest(derived, expected)
+    return hmac.compare_digest(candidate, stored_or_hash)
+
 
 def _configured_ops_accounts(settings: Settings) -> list[tuple[str, str, str, str]]:
-    """Returns configured (email_lower, password, display_name, role) tuples."""
+    """Returns configured (email_lower, password_or_scrypt_hash, display_name, role) tuples."""
     accounts: list[tuple[str, str, str, str]] = []
     seen_emails: set[str] = set()
 
@@ -198,26 +272,27 @@ def _configured_ops_accounts(settings: Settings) -> list[tuple[str, str, str, st
                 if not isinstance(entry, dict):
                     continue
                 email = str(entry.get("email") or "").strip().lower()
-                password = str(entry.get("password") or "")
+                credential = str(entry.get("password_hash") or entry.get("password") or "")
                 name = str(entry.get("name") or email).strip()
                 role = str(entry.get("role") or "ops_agent").strip().lower()
                 if role not in {"ops_admin", "ops_agent"}:
                     role = "ops_agent"
-                if email and password and email not in seen_emails:
+                if email and credential and email not in seen_emails:
                     seen_emails.add(email)
-                    accounts.append((email, password, name, role))
+                    accounts.append((email, credential, name, role))
 
     admin_email = settings.ops_admin_email.strip().lower()
-    if admin_email and settings.ops_admin_password and admin_email not in seen_emails:
-        accounts.append((admin_email, settings.ops_admin_password, settings.ops_admin_name, "ops_admin"))
+    admin_credential = (settings.ops_admin_password_hash or "").strip() or settings.ops_admin_password
+    if admin_email and admin_credential and admin_email not in seen_emails:
+        accounts.append((admin_email, admin_credential, settings.ops_admin_name, "ops_admin"))
     return accounts
 
 
 def authenticate_ops_user(email: str, password: str, settings: Settings | None = None) -> OpsUser | None:
     cfg = settings or get_settings()
     target_email = email.strip().lower()
-    for acc_email, acc_password, acc_name, acc_role in _configured_ops_accounts(cfg):
-        if hmac.compare_digest(target_email, acc_email) and hmac.compare_digest(password, acc_password):
+    for acc_email, acc_credential, acc_name, acc_role in _configured_ops_accounts(cfg):
+        if hmac.compare_digest(target_email, acc_email) and verify_password(password, acc_credential):
             return OpsUser(email=acc_email, name=acc_name, role=acc_role)
     return None
 
@@ -281,9 +356,75 @@ def _extract_bearer(request: Request) -> str:
     return ""
 
 
-async def require_ops_auth(request: Request) -> OpsUser:
-    token = _extract_bearer(request)
-    user = verify_ops_token(token, get_settings())
+def extract_ops_token(request: Request) -> tuple[str, bool]:
+    """Returns (token, from_cookie), preferring Authorization Bearer over HttpOnly cookie (AUD-01)."""
+    bearer = _extract_bearer(request)
+    if bearer:
+        return bearer, False
+    cookie = (request.cookies.get(OPS_SESSION_COOKIE_NAME) or "").strip()
+    return (cookie, True) if cookie else ("", False)
+
+
+async def persist_revoked_token(
+    db: AsyncSession, token: str, settings: Settings | None = None
+) -> bool:
+    """Persists token revocation in DB (survives restarts & multiple replicas) + L1 cache (AUD-01, AUD-42)."""
+    cfg = settings or get_settings()
+    data = _verify_signed_token(token, cfg)
+    if not data or data.get("typ") != "ops":
+        return False
+    jti = data.get("jti")
+    exp = data.get("exp")
+    if not isinstance(jti, str) or not isinstance(exp, (int, float)):
+        return False
+
+    revoke_ops_token(token, cfg)
+    now_dt = datetime.now(UTC)
+    exp_dt = datetime.fromtimestamp(float(exp), tz=UTC)
+    try:
+        await db.execute(delete(RevokedToken).where(RevokedToken.expires_at <= now_dt))
+        db.add(RevokedToken(jti=jti, expires_at=exp_dt, revoked_at=now_dt))
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+    return True
+
+
+async def verify_ops_token_with_db(
+    db: AsyncSession, token: str, settings: Settings | None = None
+) -> OpsUser | None:
+    """Verifies signature, expiry, L1 revocation cache, and persistent DB revocation table."""
+    cfg = settings or get_settings()
+    user = verify_ops_token(token, cfg)
+    if user is None:
+        return None
+    data = _verify_signed_token(token, cfg)
+    jti = data.get("jti") if data else None
+    if isinstance(jti, str):
+        hit = (
+            await db.execute(select(RevokedToken.jti).where(RevokedToken.jti == jti).limit(1))
+        ).scalar_one_or_none()
+        if hit is not None:
+            exp = data.get("exp") if data else None
+            if isinstance(exp, (int, float)):
+                _REVOKED_JTIS[jti] = float(exp)
+            return None
+    return user
+
+
+async def require_ops_auth(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> OpsUser:
+    token, from_cookie = extract_ops_token(request)
+    if from_cookie and request.method.upper() in _STATE_CHANGING_METHODS:
+        xrw = (request.headers.get("X-Requested-With") or "").strip()
+        if not xrw:
+            raise HTTPException(
+                status_code=403,
+                detail="Missing X-Requested-With CSRF protection header for cookie-authenticated request.",
+            )
+    user = await verify_ops_token_with_db(db, token, get_settings()) if token else None
     if not user:
         raise HTTPException(
             status_code=401,
@@ -326,18 +467,28 @@ def verify_chat_token(token: str, conversation_id: str, settings: Settings | Non
     return bool(data and data.get("typ") == "chat" and data.get("cid") == conversation_id)
 
 
-def require_chat_or_ops_access(request: Request, conversation_id: str) -> None:
+async def require_chat_or_ops_access(
+    request: Request,
+    conversation_id: str,
+    db: AsyncSession | None = None,
+) -> None:
     """Allows either a valid signed chat token for this conversation OR an authenticated Ops user."""
     settings = get_settings()
     chat_token = (request.headers.get("X-Chat-Token") or "").strip()
     if chat_token and verify_chat_token(chat_token, conversation_id, settings):
         return
     bearer = _extract_bearer(request)
-    if bearer and (
-        verify_chat_token(bearer, conversation_id, settings)
-        or verify_ops_token(bearer, settings) is not None
-    ):
+    if bearer and verify_chat_token(bearer, conversation_id, settings):
         return
+    ops_token, _ = extract_ops_token(request)
+    if ops_token:
+        user = (
+            await verify_ops_token_with_db(db, ops_token, settings)
+            if db is not None
+            else verify_ops_token(ops_token, settings)
+        )
+        if user is not None:
+            return
     raise HTTPException(status_code=401, detail="Missing or invalid chat session token")
 
 
@@ -365,6 +516,12 @@ def extract_client_ip(request: Request, settings: Settings | None = None) -> str
 
 
 # --- Sliding Window Rate Limiters & Pure-ASGI Security Middleware (AUD-20, AUD-36) ---
+
+class RateLimiterProtocol(Protocol):
+    """Pluggable backend interface so Redis can replace the in-memory limiter when scaling >1 replica (AUD-20, AUD-42)."""
+
+    def allow(self, key: str) -> bool: ...
+
 
 class _SlidingWindowLimiter:
     def __init__(self, max_requests: int, window_seconds: float = 60.0):

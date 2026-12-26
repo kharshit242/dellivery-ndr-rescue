@@ -100,10 +100,13 @@ const sampleMetrics: OpsMetrics = {
   in_progress: 2,
   resolved: 0,
   rescued: 0,
+  delivered: null,
+  delivered_tracking_available: false,
   rto: 0,
   escalated: 0,
   opted_out: 0,
   rescued_pct: 0,
+  rescue_rate_incl_escalated_pct: 0,
   median_time_to_resolve_mins: 0,
   estimated_rto_savings_inr: 0,
   llm_total_cost_inr: 0,
@@ -116,8 +119,9 @@ const sampleMetrics: OpsMetrics = {
 };
 
 describe("Pass 2 frontend audit regressions", () => {
-  it("clears chat_tokens and sim_session on Ops sign-out and caps token cache to 25 (AUD-01)", () => {
+  it("keeps raw Ops token out of sessionStorage and clears chat/sim tokens on sign-out (AUD-01)", () => {
     setOpsSession("ops-tok", { email: "fatima@dellivery.in", name: "Fatima", role: "ops_admin" });
+    expect(window.sessionStorage.getItem("dellivery_ops_token")).toBeNull();
     saveSimulatorSession("conv-1", "DLV-1");
     for (let i = 0; i < 30; i++) {
       saveChatToken(`conv-${i}`, `tok-${i}`);
@@ -229,8 +233,17 @@ describe("Pass 2 frontend audit regressions", () => {
     expect((screen.getByRole("button", { name: /Voice Preview/i }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("clears stale evalReport on { available: false } and renders zero inline styles in AnalyticsView (AUD-36, AUD-45)", async () => {
-    vi.spyOn(api, "getMetrics").mockResolvedValue(sampleMetrics);
+  it("clears stale evalReport on { available: false }, shows delivered N/A, and renders zero inline styles (AUD-36, AUD-44, AUD-45)", async () => {
+    vi.spyOn(api, "getMetrics").mockResolvedValue({
+      ...sampleMetrics,
+      resolved: 4,
+      rescued: 3,
+      rescued_booked: 3,
+      rto: 1,
+      escalated: 1,
+      rescued_pct: 75,
+      rescue_rate_incl_escalated_pct: 60,
+    });
     const evalSpy = vi
       .spyOn(api, "getEvalReport")
       .mockResolvedValueOnce({ total_conversations: 300, passed: 300, accuracy_pct: 100 })
@@ -238,6 +251,8 @@ describe("Pass 2 frontend audit regressions", () => {
 
     const { container } = render(<AnalyticsView onBackToOps={vi.fn()} />);
     await screen.findByText(/100% Accuracy \(300 \/ 300\)/i);
+    expect(screen.getByText("60%")).toBeTruthy();
+    expect(screen.getByText(/Delivered: N\/A \(mock TMS\)/i)).toBeTruthy();
     expect(container.querySelector("[style]")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));

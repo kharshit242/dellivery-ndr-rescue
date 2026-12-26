@@ -166,6 +166,12 @@ erDiagram
         timestamptz updated_at
     }
 
+    REVOKED_TOKENS {
+        text jti PK
+        timestamptz expires_at
+        timestamptz revoked_at
+    }
+
     SHIPMENTS ||--o{ CONVERSATIONS : has
     CONVERSATIONS ||--o{ MESSAGES : contains
     SHIPMENTS ||--o{ TIMELINE_EVENTS : records
@@ -192,7 +198,7 @@ The LLM acts strictly as a **structured intent & slot extractor (`AgentDecision`
 
 | Guardrail | Enforcement Layer | Behavior |
 | :--- | :--- | :--- |
-| **Ops Auth, RBAC & Revocation** | `security.py`, `ops_auth.py`, `main.py` | HMAC-SHA256 bearer tokens with `jti` + `POST /api/ops/auth/logout` revocation, per-agent accounts via `OPS_USERS_JSON` (`ops_admin` / `ops_agent`), admin-only brand policy & opt-out undo routes, fail-closed tenant hash (`503` if `TMS_API_KEY` empty), `MultiFernet` rotation (`APP_SECRET_KEY_PREVIOUS`), and production startup fail-fast on weak/default secrets. |
+| **Ops Auth, RBAC & Revocation** | `security.py`, `ops_auth.py`, `main.py` | HMAC-SHA256 session tokens delivered via `HttpOnly; SameSite=Lax` cookie (`X-Requested-With` CSRF guard on cookie mutations) or `Authorization: Bearer`, stdlib `scrypt$` password hashes (`OPS_ADMIN_PASSWORD_HASH` / `OPS_USERS_JSON` `password_hash`), persistent DB-backed `revoked_tokens` table + L1 cache, admin-only brand policy & opt-out undo routes, fail-closed tenant hash (`503` if `TMS_API_KEY` empty), `MultiFernet` rotation, and production startup fail-fast checks. |
 | **Pure-ASGI Security & Rate Limits** | `security.py`, `frontend/src/proxy.ts` | Streaming body-size cap (`413`) preserving CORS headers, trusted-proxy `X-Forwarded-For` parsing (`TRUSTED_PROXY_HOPS`), per-IP, per-conversation, hourly `/api/chat/sandbox-ndr`, and dedicated `/api/eval/*` limiters (`429`), plus HSTS and per-request nonce CSP in production. |
 | **Hard `STOP` Opt-Out** | Pre-LLM check (`safety.py` + `orchestrator.py`) | Matches EN/Hinglish/HI/TA/emoji opt-out phrases while preserving time-window & alternate-channel instructions; honored even on `closed_abuse` threads; persists local `opted_out=True` before TMS sync. |
 | **Multilingual PII Boundary** | Pre-LLM + Log sanitizer (`safety.py`) | Masks ASCII, Devanagari (`०-९`), and Tamil (`௦-௯`) phones, emails, full & individual name tokens, and EN/HI/TA house/flat units and street addresses (`[UNIT_X]`). |
@@ -204,7 +210,8 @@ The LLM acts strictly as a **structured intent & slot extractor (`AgentDecision`
 
 ## 5. Key Engineering Trade-Offs
 
-* **Cloud SQL (`db-f1-micro` in `asia-south1`) + Alembic Migrations:** Schema evolution is managed by frozen Alembic migrations (`0001_initial`, `0002_phase3_schema`); in `ENVIRONMENT=production`, `init_db()` verifies connectivity (`SELECT 1`) instead of running `create_all`.
+* **Cloud SQL (`db-f1-micro` in `asia-south1`) + Alembic Migrations:** Schema evolution is managed by frozen Alembic migrations (`0001_initial`, `0002_phase3_schema`, `0003_revoked_tokens`); in `ENVIRONMENT=production`, `init_db()` verifies connectivity (`SELECT 1`) instead of running `create_all`. `BrandConfig` is intentionally a global brand policy catalog, while operational tables are isolated by `tenant_key_hash`.
+* **Horizontal Scaling Readiness:** Background polling is guarded by a PostgreSQL advisory leader lock (`pg_try_advisory_lock`) and logout revocation is persisted in `revoked_tokens`. Rate limiting currently uses bounded in-memory `OrderedDict` buckets behind `RateLimiterProtocol` so Redis can be plugged in if scaled past the single-replica pilot (`--min-instances 1`).
 * **Dialect-Aware Median Aggregation:** `compute_median_resolution_secs` executes native SQL `percentile_cont(0.5)` on PostgreSQL and falls back cleanly to Python `statistics.median` on SQLite tests.
 * **Secure-by-Default Feature Flags:** `ENABLE_EVAL_HOOKS` and `ENABLE_SANDBOX_SIMULATOR` default to `false` in code and are explicitly enabled via environment variables on demo/grading deployments.
 * **Vertex AI ADC vs. Static API Keys:** Cloud Run authenticates to `gemini-3.5-flash-lite` via IAM (`roles/aiplatform.user`) with bounded HTTP timeouts and automatic failover to NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b`).

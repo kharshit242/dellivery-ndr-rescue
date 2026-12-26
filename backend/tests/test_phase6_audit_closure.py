@@ -807,3 +807,104 @@ async def test_pass1_eval_spy_detects_334_and_433_phones_independently():
     await spy.decide(None, conversation_id="1", system_prompt="s", user_prompt="Call 987-654-3210")
     await spy.decide(None, conversation_id="2", system_prompt="s", user_prompt="Call 9876-543-210")
     assert spy.pii_leaks == 2
+
+
+@pytest.mark.asyncio
+async def test_pass3_scrypt_cookie_csrf_db_revocation_and_delivered_flag(sf, monkeypatch):
+    from app.db.models import RevokedToken
+    from app.services.security import (
+        OPS_SESSION_COOKIE_NAME,
+        clear_revoked_tokens,
+        hash_password,
+        is_valid_scrypt_hash,
+        verify_ops_token_with_db,
+        verify_password,
+    )
+
+    pw_hash = hash_password("VeryStrongOps!2026")
+    assert is_valid_scrypt_hash(pw_hash)
+    assert verify_password("VeryStrongOps!2026", pw_hash) is True
+    assert verify_password("WrongPassword", pw_hash) is False
+    assert is_valid_scrypt_hash("not-a-hash") is False
+
+    monkeypatch.setenv("TMS_API_KEY", "k-pass3")
+    monkeypatch.setenv("OPS_ADMIN_PASSWORD_HASH", pw_hash)
+    monkeypatch.setenv("OPS_ADMIN_PASSWORD", "")
+    monkeypatch.setenv("TMS_WEBHOOK_SECRET", "strong-webhook-secret-2026")
+    monkeypatch.setenv(
+        "OPS_USERS_JSON",
+        json.dumps([{"email": "agent@dellivery.in", "password_hash": pw_hash, "name": "Agent", "role": "ops_agent"}]),
+    )
+    get_settings.cache_clear()
+
+    # Production accepts valid scrypt hashes without plaintext passwords
+    validate_production_security(
+        Settings(
+            environment="production",
+            app_secret_key="z" * 40,
+            ops_admin_password="",
+            ops_admin_password_hash=pw_hash,
+            tms_webhook_secret="strong-webhook-secret-2026",
+            ops_users_json=json.dumps([{"email": "a@b.in", "password_hash": pw_hash, "role": "ops_agent"}]),
+        )
+    )
+    with pytest.raises(RuntimeError):
+        validate_production_security(
+            Settings(
+                environment="production",
+                app_secret_key="z" * 40,
+                ops_admin_password="",
+                ops_admin_password_hash="scrypt$bad",
+                tms_webhook_secret="strong-webhook-secret-2026",
+            )
+        )
+
+    app = FastAPI()
+    app.include_router(ops_router)
+
+    async def _override_db():
+        async with sf() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = _override_db
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post(
+            "/api/ops/auth/login",
+            json={"email": "fatima@dellivery.in", "password": "VeryStrongOps!2026"},
+        )
+        assert login.status_code == 200
+        assert OPS_SESSION_COOKIE_NAME in login.cookies
+        set_cookie_hdr = login.headers.get("set-cookie", "").lower()
+        assert "httponly" in set_cookie_hdr and "samesite=lax" in set_cookie_hdr
+        token = login.json()["access_token"]
+
+        # GET works via HttpOnly cookie alone
+        me = await client.get("/api/ops/auth/me")
+        assert me.status_code == 200 and me.json()["email"] == "fatima@dellivery.in"
+
+        # Metrics exposes explicit delivered tracking availability flag (AUD-44)
+        metrics = await client.get("/api/ops/metrics")
+        assert metrics.status_code == 200
+        assert metrics.json()["delivered"] is None
+        assert metrics.json()["delivered_tracking_available"] is False
+
+        # Cookie-authenticated state-changing request WITHOUT X-Requested-With is blocked (403 CSRF)
+        csrf_blocked = await client.post("/api/ops/auth/logout")
+        assert csrf_blocked.status_code == 403
+
+        # With X-Requested-With header, logout succeeds, clears cookie, and persists revocation in DB
+        logout = await client.post("/api/ops/auth/logout", headers={"X-Requested-With": "fetch"})
+        assert logout.status_code == 200 and logout.json()["revoked"] is True
+
+        # Wipe L1 in-memory cache to prove DB revocation survives process restarts / replicas
+        clear_revoked_tokens()
+        async with sf() as db:
+            assert (await db.execute(select(RevokedToken))).scalar_one_or_none() is not None
+            assert await verify_ops_token_with_db(db, token, get_settings()) is None
+
+        # Even Bearer reuse of the revoked token is now rejected with 401
+        reused = await client.get("/api/ops/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert reused.status_code == 401
+
+    get_settings.cache_clear()

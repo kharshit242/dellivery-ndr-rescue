@@ -40,8 +40,9 @@ class Settings(BaseSettings):
     app_secret_key_previous: str = ""  # Comma-separated prior keys for MultiFernet rotation
     ops_admin_email: str = "fatima@dellivery.in"
     ops_admin_password: str = "DelliveryOps@2026"
+    ops_admin_password_hash: str = ""  # Optional scrypt$<salt_b64>$<dk_b64> (takes precedence over plaintext)
     ops_admin_name: str = "Fatima (NDR Desk)"
-    ops_users_json: str = ""  # Optional JSON list of per-agent accounts [{email,password,name,role}]
+    ops_users_json: str = ""  # Optional JSON list of per-agent accounts [{email,password|password_hash,name,role}]
     ops_token_ttl_hours: int = 12
     tms_key_retention_hours: int = 48  # Grace TTL after resolution before clearing stored TMS key
 

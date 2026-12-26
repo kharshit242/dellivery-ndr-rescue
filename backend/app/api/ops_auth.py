@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,22 +17,39 @@ from app.config import get_settings
 from app.db.models import Conversation, LlmUsageLog, Shipment
 from app.db.session import get_db
 from app.services.security import (
+    OPS_SESSION_COOKIE_NAME,
     OpsUser,
     authenticate_ops_user,
     create_ops_token,
+    extract_ops_token,
+    persist_revoked_token,
     require_ops_auth,
-    revoke_ops_token,
 )
 
 router = APIRouter()
 
 
+def _is_secure_request(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return get_settings().environment.lower() == "production" or proto == "https"
+
+
 @router.post("/ops/auth/login")
-async def ops_login(body: OpsLoginReq):
-    user = authenticate_ops_user(body.email, body.password, get_settings())
+async def ops_login(body: OpsLoginReq, request: Request, response: Response):
+    settings = get_settings()
+    user = authenticate_ops_user(body.email, body.password, settings)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    token, expires_in = create_ops_token(user, get_settings())
+    token, expires_in = create_ops_token(user, settings)
+    response.set_cookie(
+        key=OPS_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=expires_in,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_request(request),
+        path="/api",
+    )
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -49,11 +66,19 @@ async def ops_me(user: OpsUser = Depends(require_ops_auth)):
 @router.post("/ops/auth/logout")
 async def ops_logout(
     request: Request,
+    response: Response,
     user: OpsUser = Depends(require_ops_auth),
+    db: AsyncSession = Depends(get_db),
 ):
-    auth = (request.headers.get("Authorization") or "").strip()
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    revoked = revoke_ops_token(token, get_settings())
+    token, _ = extract_ops_token(request)
+    revoked = await persist_revoked_token(db, token, get_settings())
+    response.delete_cookie(
+        key=OPS_SESSION_COOKIE_NAME,
+        path="/api",
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_request(request),
+    )
     return {"status": "logged_out", "revoked": revoked, "email": user.email}
 
 
@@ -140,6 +165,8 @@ async def get_ops_metrics(
         "resolved": resolved,
         "rescued": rescued,
         "rescued_booked": rescued,
+        "delivered": None,
+        "delivered_tracking_available": False,
         "rto": rto,
         "escalated": escalated,
         "opted_out": opted_out,

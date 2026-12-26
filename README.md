@@ -14,7 +14,7 @@ Multilingual WhatsApp-style AI agent and Ops Console that recovers failed Indian
 All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveals, brand policies, and manual TMS overrides require Ops authentication, with role-based access control (`ops_admin` / `ops_agent` via `OPS_USERS_JSON`), server-side `POST /api/ops/auth/logout` token revocation, fail-closed tenant isolation, and `MultiFernet` encryption at rest for stored TMS credentials:
 
 - **Demo Ops Console Email:** `fatima@dellivery.in`
-- **Ops Console Password:** `NdrOps-2026-Prod` *(live Cloud Run pilot credential; local default `DelliveryOps@2026` is rejected when `ENVIRONMENT=production`)*
+- **Ops Console Password:** Stored in Cloud Run Secret Manager / provided out-of-band *(never committed; local dev default `DelliveryOps@2026` is rejected when `ENVIRONMENT=production`; supports `scrypt$` hashes via `OPS_ADMIN_PASSWORD_HASH` or `OPS_USERS_JSON` `password_hash`)*
 - **Customer Simulator (`/?tab=chat`):** Open without Ops login when `ENABLE_SANDBOX_SIMULATOR=true` (defaults to `false` in code) to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
 - **Automated Evaluation Hooks (`/api/eval/*`):** Enabled explicitly via `ENABLE_EVAL_HOOKS=true` (defaults to `false` in code) so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
 
@@ -70,7 +70,7 @@ alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-Run quality, security, and test gates (**48 backend tests, ~83% branch coverage**, 0 ruff/mypy/bandit/pip-audit issues):
+Run quality, security, and test gates (**49 backend tests, ~83% branch coverage**, 0 ruff/mypy/bandit/pip-audit issues):
 ```bash
 ruff check backend/app backend/tests backend/alembic eval/run_eval.py
 PYTHONPATH=backend mypy backend/app backend/alembic eval/run_eval.py --ignore-missing-imports
@@ -88,7 +88,7 @@ npx tsc --noEmit && npm run lint && npm test && npm run build
 npm run dev
 ```
 
-Optional headless browser smoke test (verifies login gate, simulator tab, `/analytics` redirect, nonce CSP headers, and 390×844 mobile viewport):
+Optional headless browser smoke test (verifies login gate + inline validation, direct `/simulator`, `/analytics`, `/brands` App Router pages, nonce `style-src` CSP headers, and 360×800 / 390×844 mobile viewports):
 ```bash
 BASE_URL=http://127.0.0.1:3000 node frontend/e2e/smoke.mjs
 ```
@@ -106,4 +106,4 @@ BASE_URL=http://127.0.0.1:3000 node frontend/e2e/smoke.mjs
 
 ## AI Usage Log
 - **Tools used:** Gemini (architecture, backend/frontend implementation, modular refactoring, security hardening, and test generation) + Claude Code (read-only 46-item application & browser audit plus follow-up re-audit).
-- **Engineering verification:** Remediated and verified across 48 backend pytest tests (~83% branch coverage), 13 frontend Vitest + React Testing Library tests, Playwright headless browser smoke check (`frontend/e2e/smoke.mjs`), `ruff`, `mypy` (`check_untyped_defs = true`), `bandit`, `pip-audit -r backend/requirements.lock`, `npm audit`, `tsc`, `eslint`, Next.js 16 nonce-CSP production build, Alembic `0001_initial` → `0002_phase3_schema` round-trip verification (SQLite + PostgreSQL 16 in CI), and SHA-pinned GitHub Actions CI. The pilot is scoped as single-replica (`--min-instances 1`) with Redis/Cloud Scheduler documented for future horizontal scaling.
+- **Engineering verification:** Remediated and verified across 49 backend pytest tests (~83% branch coverage), 13 frontend Vitest + React Testing Library tests, Playwright headless browser smoke check (`frontend/e2e/smoke.mjs`), `ruff`, `mypy` (`check_untyped_defs = true`), `bandit`, `pip-audit -r backend/requirements.lock`, `npm audit`, `tsc`, `eslint`, Next.js 16 nonce-CSP production build, Alembic `0001_initial` → `0002_phase3_schema` → `0003_revoked_tokens` round-trip verification (SQLite + PostgreSQL 16 in CI), and SHA-pinned GitHub Actions CI. The pilot runs with `HttpOnly` cookie sessions (`X-Requested-With` CSRF guard), `scrypt$` password-hash support, DB-backed token revocation, and a PostgreSQL advisory poller lock (`RateLimiterProtocol` ready for Redis if scaled beyond `--min-instances 1`).

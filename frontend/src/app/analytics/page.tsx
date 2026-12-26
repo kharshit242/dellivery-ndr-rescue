@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
+import AppShell from "@/components/AppShell";
 
-export default function AnalyticsRedirectPage() {
-  redirect("/?tab=analytics");
+export default function AnalyticsPage() {
+  return <AppShell initialTab="analytics" />;
 }

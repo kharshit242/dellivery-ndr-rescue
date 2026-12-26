@@ -11,9 +11,10 @@ from app.db.session import get_db
 from app.services.security import (
     OpsUser,
     create_chat_token,
+    extract_ops_token,
     require_chat_or_ops_access,
     require_ops_auth,
-    verify_ops_token,
+    verify_ops_token_with_db,
 )
 from app.services.tms_client import TMSClientError, hash_api_key
 
@@ -56,9 +57,8 @@ async def create_sandbox_ndr_and_start_chat(
     """Demo simulator: mints a fresh synthetic NDR in TMS sandbox and issues a scoped chat token."""
     settings = get_settings()
     if not settings.enable_sandbox_simulator:
-        auth = (request.headers.get("Authorization") or "").strip()
-        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not verify_ops_token(bearer, settings):
+        ops_token, _ = extract_ops_token(request)
+        if not ops_token or not await verify_ops_token_with_db(db, ops_token, settings):
             raise HTTPException(
                 status_code=403,
                 detail="Sandbox simulator is disabled. Set ENABLE_SANDBOX_SIMULATOR=true or authenticate as Ops.",
@@ -163,7 +163,7 @@ async def get_chat_thread(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    require_chat_or_ops_access(request, conversation_id)
+    await require_chat_or_ops_access(request, conversation_id, db)
 
     conv = (
         await db.execute(select(Conversation).where(Conversation.id == conversation_id))
@@ -209,7 +209,7 @@ async def send_customer_chat_message(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    require_chat_or_ops_access(request, conversation_id)
+    await require_chat_or_ops_access(request, conversation_id, db)
 
     orchestrator = request.app.state.orchestrator
     try:

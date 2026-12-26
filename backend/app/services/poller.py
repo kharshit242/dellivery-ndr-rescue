@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, desc, func, or_, select
+from sqlalchemy import and_, desc, func, or_, select, text
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app.config import Settings
@@ -391,6 +392,32 @@ async def purge_expired_conversation_keys(
     return {"cleared": cleared}
 
 
+@asynccontextmanager
+async def _postgres_poller_lock(session_factory=AsyncSessionLocal):
+    """Advisory leader lock on PostgreSQL pinned to one autocommit connection (AUD-42)."""
+    bind = session_factory.kw.get("bind") if hasattr(session_factory, "kw") else None
+    if bind is None:
+        from app.db.session import engine as default_engine
+
+        bind = default_engine
+    if bind is None or bind.dialect.name != "postgresql":
+        yield True
+        return
+    async with bind.connect() as conn:
+        autocommit_conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        acquired = bool(
+            (await autocommit_conn.execute(text("SELECT pg_try_advisory_lock(hashtext('dellivery_ndr_poller'))"))).scalar()
+        )
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    await autocommit_conn.execute(text("SELECT pg_advisory_unlock(hashtext('dellivery_ndr_poller'))"))
+                except Exception:
+                    logger.warning("Failed to release Postgres poller advisory lock")
+
+
 async def run_poll_cycle(
     settings: Settings,
     tms_client: TMSClient,
@@ -402,86 +429,91 @@ async def run_poll_cycle(
 ) -> dict[str, object]:
     """
     Executes ingestion (with DB-persisted cursor), reminder sweep, outbox retry, and key cleanup
-    in isolated try/except stages so an error in one stage never blocks the others (AUD-04, AUD-05).
+    in isolated try/except stages under a PostgreSQL advisory lock (AUD-04, AUD-05, AUD-42).
     """
-    effective_start = start_page
-    if effective_start is None and settings.tms_api_key:
-        try:
-            effective_start = await _load_cursor_page(settings.tms_api_key, session_factory=session_factory)
-        except Exception:
-            effective_start = 1
-    next_page = effective_start or 1
-    sync_res: dict[str, int | None] | None = None
-    rem_res: dict[str, int] | None = None
-    outbox_res: dict[str, int] | None = None
+    async with _postgres_poller_lock(session_factory) as lock_acquired:
+        if not lock_acquired:
+            logger.debug("Skipping poll cycle: another replica holds dellivery_ndr_poller lock")
+            return {"skipped_lock_held": True}
 
-    if settings.tms_api_key:
+        effective_start = start_page
+        if effective_start is None and settings.tms_api_key:
+            try:
+                effective_start = await _load_cursor_page(settings.tms_api_key, session_factory=session_factory)
+            except Exception:
+                effective_start = 1
+        next_page = effective_start or 1
+        sync_res: dict[str, int | None] | None = None
+        rem_res: dict[str, int] | None = None
+        outbox_res: dict[str, int] | None = None
+
+        if settings.tms_api_key:
+            try:
+                outside_quiet_hours = not _in_quiet_hours_ist(settings)
+                should_auto_start = settings.auto_start_outreach and outside_quiet_hours
+                sync_res = await sync_open_ndrs(
+                    tms_client,
+                    orchestrator,
+                    api_key=settings.tms_api_key,
+                    start_page=next_page,
+                    max_pages=max_pages,
+                    auto_start_conversations=should_auto_start,
+                    respect_brand_auto_outreach=outside_quiet_hours,
+                    session_factory=session_factory,
+                )
+                next_page = int(sync_res.get("next_page") or 1)
+                await _save_cursor_page(settings.tms_api_key, next_page, session_factory=session_factory)
+                logger.info(
+                    "NDR poll cycle synced %d records (skipped=%d, next_page=%d)",
+                    sync_res["ingested"],
+                    sync_res["skipped"],
+                    next_page,
+                )
+            except TMSClientError as exc:
+                logger.warning("Transient TMS error during NDR sync stage: %s", exc)
+            except Exception as exc:
+                logger.exception("Unexpected error during NDR sync stage: %s", exc)
+
         try:
-            outside_quiet_hours = not _in_quiet_hours_ist(settings)
-            should_auto_start = settings.auto_start_outreach and outside_quiet_hours
-            sync_res = await sync_open_ndrs(
-                tms_client,
+            rem_res = await process_no_reply_reminders(
                 orchestrator,
-                api_key=settings.tms_api_key,
-                start_page=next_page,
-                max_pages=max_pages,
-                auto_start_conversations=should_auto_start,
-                respect_brand_auto_outreach=outside_quiet_hours,
+                delay_minutes=settings.reminder_delay_minutes,
                 session_factory=session_factory,
             )
-            next_page = int(sync_res.get("next_page") or 1)
-            await _save_cursor_page(settings.tms_api_key, next_page, session_factory=session_factory)
-            logger.info(
-                "NDR poll cycle synced %d records (skipped=%d, next_page=%d)",
-                sync_res["ingested"],
-                sync_res["skipped"],
-                next_page,
-            )
-        except TMSClientError as exc:
-            logger.warning("Transient TMS error during NDR sync stage: %s", exc)
+            if rem_res["reminded"] or rem_res["escalated"]:
+                logger.info("Reminder sweep: %s", rem_res)
         except Exception as exc:
-            logger.exception("Unexpected error during NDR sync stage: %s", exc)
+            logger.exception("Unexpected error during reminder sweep stage: %s", exc)
 
-    try:
-        rem_res = await process_no_reply_reminders(
-            orchestrator,
-            delay_minutes=settings.reminder_delay_minutes,
-            session_factory=session_factory,
-        )
-        if rem_res["reminded"] or rem_res["escalated"]:
-            logger.info("Reminder sweep: %s", rem_res)
-    except Exception as exc:
-        logger.exception("Unexpected error during reminder sweep stage: %s", exc)
+        try:
+            outbox_res = await retry_failed_outbox_writes(
+                tms_client,
+                default_api_key=settings.tms_api_key or "",
+                session_factory=session_factory,
+            )
+            if outbox_res["retried"] or outbox_res["superseded"]:
+                logger.info("Outbox retry sweep: %s", outbox_res)
+        except Exception as exc:
+            logger.exception("Unexpected error during outbox retry stage: %s", exc)
 
-    try:
-        outbox_res = await retry_failed_outbox_writes(
-            tms_client,
-            default_api_key=settings.tms_api_key or "",
-            session_factory=session_factory,
-        )
-        if outbox_res["retried"] or outbox_res["superseded"]:
-            logger.info("Outbox retry sweep: %s", outbox_res)
-    except Exception as exc:
-        logger.exception("Unexpected error during outbox retry stage: %s", exc)
+        purge_res: dict[str, int] | None = None
+        try:
+            purge_res = await purge_expired_conversation_keys(
+                retention_hours=settings.tms_key_retention_hours,
+                session_factory=session_factory,
+            )
+            if purge_res["cleared"]:
+                logger.info("Purged expired conversation TMS keys: %s", purge_res)
+        except Exception as exc:
+            logger.exception("Unexpected error during conversation key cleanup stage: %s", exc)
 
-    purge_res: dict[str, int] | None = None
-    try:
-        purge_res = await purge_expired_conversation_keys(
-            retention_hours=settings.tms_key_retention_hours,
-            session_factory=session_factory,
-        )
-        if purge_res["cleared"]:
-            logger.info("Purged expired conversation TMS keys: %s", purge_res)
-    except Exception as exc:
-        logger.exception("Unexpected error during conversation key cleanup stage: %s", exc)
-
-    return {
-        "sync": sync_res,
-        "reminders": rem_res,
-        "outbox": outbox_res,
-        "key_purge": purge_res,
-        "next_page": next_page,
-    }
+        return {
+            "sync": sync_res,
+            "reminders": rem_res,
+            "outbox": outbox_res,
+            "key_purge": purge_res,
+            "next_page": next_page,
+        }
 
 
 async def background_poll_loop(

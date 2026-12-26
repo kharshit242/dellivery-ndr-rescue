@@ -6,18 +6,21 @@ import {
   ChatMessage,
   DeliverySlot,
   formatActionLabel,
-  formatISODateShort,
-  formatISTTime,
   getAvailableIstSlotsForDate,
   getDefaultIstReattemptDate,
   getIstReattemptBounds,
-  humanizeTimelineEvent,
   OpsMetrics,
   ShipmentDetail,
   ShipmentSummary,
   validateIstReattemptInput,
   VoiceCallResponse,
 } from "@/lib/api";
+import {
+  buildChatFeed,
+  ChatFeedItem,
+  getChatStatusBadge,
+  getPendingStateBanner,
+} from "./opsViewHelpers";
 
 export const PAGE_SIZE = 50;
 export const LOAD_MORE_STEP = 100;
@@ -25,10 +28,7 @@ const PHONE_REVEAL_TTL_MS = 60_000;
 
 export type ManualActionType = "reattempt" | "address_update" | "prepaid" | "rto";
 export type RightPanelTab = "timeline" | "details" | "action" | "outbox";
-
-export type ChatFeedItem =
-  | { kind: "msg"; id: string; at: number; msg: ChatMessage }
-  | { kind: "divider"; id: string; at: number; label: string; tone: "amber" | "teal" | "rose" };
+export type { ChatFeedItem };
 
 export function useOpsConsole() {
   const [metrics, setMetrics] = useState<OpsMetrics | null>(null);
@@ -716,139 +716,23 @@ export function useOpsConsole() {
     }
   };
 
-  const chatFeed = useMemo<ChatFeedItem[]>(() => {
-    if (!detail) return [];
-    const items: ChatFeedItem[] = detail.messages.map((m) => ({
-      kind: "msg",
-      id: m.id,
-      at: m.created_at ? new Date(m.created_at).getTime() : 0,
-      msg: m,
-    }));
+  const chatFeed = useMemo<ChatFeedItem[]>(() => buildChatFeed(detail), [detail]);
 
-    const dividerEvents = new Set([
-      "human_takeover",
-      "ai_resumed",
-      "voice_call_simulated",
-      "voice_call_initiated",
-      "escalated_no_reply",
-      "escalated_abuse",
-      "opted_out",
-    ]);
-    for (const ev of detail.timeline) {
-      if (!dividerEvents.has(ev.event_type)) continue;
-      const h = humanizeTimelineEvent(ev);
-      const tone: "amber" | "teal" | "rose" =
-        ev.event_type === "opted_out" || ev.event_type === "escalated_abuse"
-          ? "rose"
-          : ev.event_type === "ai_resumed" ||
-            ev.event_type === "voice_call_simulated" ||
-            ev.event_type === "voice_call_initiated"
-          ? "teal"
-          : "amber";
-      items.push({
-        kind: "divider",
-        id: `div-${ev.id}`,
-        at: ev.created_at ? new Date(ev.created_at).getTime() : 0,
-        label: `${h.title} · ${formatISTTime(ev.created_at)}`,
-        tone,
-      });
-    }
-    return items.sort((a, b) => a.at - b.at);
-  }, [detail]);
+  const chatStatusBadge = useMemo(
+    () =>
+      getChatStatusBadge(detail, {
+        isOptedOut,
+        isClosedAbuse: Boolean(isClosedAbuse),
+        isResolved,
+        isEscalated,
+      }),
+    [detail, isOptedOut, isClosedAbuse, isResolved, isEscalated]
+  );
 
-  const chatStatusBadge = useMemo(() => {
-    if (!detail) return null;
-    if (!detail.conversation) {
-      return {
-        label: "Pending",
-        cls: "border-[rgba(56,189,248,0.25)] bg-[rgba(56,189,248,0.12)] text-[#38BDF8]",
-        dot: "bg-[#38BDF8]",
-      };
-    }
-    if (isOptedOut) {
-      return { label: "Opted Out", cls: "border-[#27272A] bg-[#18181B] text-[#A1A1AA]", dot: "bg-[#71717A]" };
-    }
-    if (isClosedAbuse) {
-      return { label: "Closed", cls: "border-[#27272A] bg-[#18181B] text-[#A1A1AA]", dot: "bg-[#71717A]" };
-    }
-    if (detail.shipment.resolution_status === "rto") {
-      return {
-        label: "RTO",
-        cls: "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]",
-        dot: "bg-[#F43F5E]",
-      };
-    }
-    if (isResolved) {
-      return {
-        label: "Resolved",
-        cls: "border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] text-[#34D399]",
-        dot: "bg-[#10B981]",
-      };
-    }
-    if (isEscalated) {
-      return {
-        label: "Escalated",
-        cls: "border-[rgba(245,158,11,0.25)] bg-[rgba(245,158,11,0.12)] text-[#FBBF24]",
-        dot: "bg-[#F59E0B]",
-      };
-    }
-    if (detail.conversation.mode === "human") {
-      return {
-        label: "Human Active",
-        cls: "border-[#3F3F46] bg-[#18181B] text-[#FAFAFA]",
-        dot: "bg-[#F59E0B] animate-pulse",
-      };
-    }
-    return {
-      label: "AI Active",
-      cls: "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]",
-      dot: "bg-[#14B8A6] animate-pulse",
-    };
-  }, [detail, isOptedOut, isClosedAbuse, isResolved, isEscalated]);
-
-  const pendingStateBanner = useMemo(() => {
-    const p = detail?.conversation?.pending_action;
-    if (!p || typeof p !== "object" || isTerminalChat) return null;
-    const action = String(p.action || "");
-    const ready = Boolean(p.ready_to_write);
-    const prefix = isEscalated
-      ? "Pending action (awaiting ops / expired)"
-      : ready
-      ? "Ready for TMS Write"
-      : "Collecting details";
-
-    if (action === "reattempt") {
-      const dateStr = formatISODateShort(String(p.date || ""));
-      const slotRaw = String(p.slot || "");
-      const slotStr = slotRaw ? slotRaw[0].toUpperCase() + slotRaw.slice(1) : "";
-      return {
-        amber: isEscalated,
-        text: ready
-          ? `${prefix}: Re-attempt ${dateStr}${slotStr ? `, ${slotStr}` : ""}${isEscalated ? "" : " — awaiting customer confirmation"}`
-          : `${prefix}: Re-attempt date & slot`,
-      };
-    }
-    if (action === "address_update") {
-      if (ready) {
-        return {
-          amber: isEscalated,
-          text: `${prefix}: ${String(p.line1 || "")}, ${String(p.pincode || "")}${isEscalated ? "" : " — awaiting confirmation"}`,
-        };
-      }
-      const missing: string[] = [];
-      if (!p.line1) missing.push("house/flat");
-      if (!p.landmark) missing.push("landmark");
-      if (!p.pincode) missing.push("6-digit pincode");
-      return { amber: isEscalated, text: `${prefix}: Address missing ${missing.join(", ")}` };
-    }
-    if (action === "prepaid") {
-      return { amber: isEscalated, text: `${prefix}: Switch COD → Prepaid UPI link` };
-    }
-    if (action === "rto") {
-      return { amber: isEscalated, text: `${prefix}: Confirm Return (RTO)` };
-    }
-    return null;
-  }, [detail?.conversation?.pending_action, isEscalated, isTerminalChat]);
+  const pendingStateBanner = useMemo(
+    () => getPendingStateBanner(detail, { isEscalated, isTerminalChat }),
+    [detail, isEscalated, isTerminalChat]
+  );
 
   const reminderAlreadySent = Boolean(detail?.conversation?.reminder_sent_at);
   const voiceRecommended = Boolean(

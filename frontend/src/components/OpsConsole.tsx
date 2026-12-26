@@ -55,10 +55,14 @@ export default function OpsConsole({ opsRole = "ops_admin", onOpenCustomerChat }
             <span className="text-[#27272A]">·</span>
             <RibbonMetric
               label="Booked Rescue"
-              value={(ops.metrics?.resolved ?? 0) > 0 ? `${ops.metrics?.rescued_pct ?? 0}%` : "—"}
+              value={
+                (ops.metrics?.resolved ?? 0) + (ops.metrics?.escalated ?? 0) > 0
+                  ? `${ops.metrics?.rescue_rate_incl_escalated_pct ?? ops.metrics?.rescued_pct ?? 0}%`
+                  : "—"
+              }
               badge={ops.lowSample ? "low n" : undefined}
               valueClass="text-[#34D399]"
-              title={`${ops.metrics?.rescued_booked ?? ops.metrics?.rescued ?? 0} booked of ${ops.metrics?.resolved ?? 0} resolved (${ops.metrics?.rescue_rate_incl_escalated_pct ?? 0}% incl. ${ops.metrics?.escalated ?? 0} escalated)`}
+              title={`${ops.metrics?.rescued_booked ?? ops.metrics?.rescued ?? 0} booked of ${(ops.metrics?.resolved ?? 0) + (ops.metrics?.escalated ?? 0)} outcomes incl. ${ops.metrics?.escalated ?? 0} escalated (${ops.metrics?.rescued_pct ?? 0}% excl. escalated; delivered N/A in mock TMS)`}
               active={ops.statusFilter === "rescued"}
               onClick={() => {
                 ops.setContactFilter("all");

@@ -55,7 +55,7 @@ class Base(DeclarativeBase):
 
 
 class BrandConfig(Base):
-    """G2: Per-brand tone, allowed actions, and supported languages."""
+    """G2: Per-brand tone, allowed actions, and supported languages (global brand policy catalog)."""
 
     __tablename__ = "brand_configs"
 
@@ -242,3 +242,13 @@ class PollerState(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     cursor_page: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class RevokedToken(Base):
+    """Persistent server-side ops session token revocation list across restarts/replicas (AUD-01, AUD-42)."""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    revoked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

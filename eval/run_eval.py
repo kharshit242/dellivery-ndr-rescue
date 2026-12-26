@@ -79,10 +79,22 @@ class MockEvalTMSClient:
         return self._record(awb, "opt_out", {})
 
 
-class PIISpyLLMClient:
-    """Asserts 0% raw phone, customer name, stored-address, and Indic-digit phone PII leakage (AUD-45)."""
+_EVAL_CUSTOMER_NAMES = (
+    "Priya Nair",
+    "Rajesh Verma",
+    "Karthik Subramanian",
+    "Ananya Iyer",
+    "Vikram Malhotra",
+    "Pooja Tiwari",
+    "Divya Krishnan",
+    "Siddharth Menon",
+)
 
-    _RAW_PHONE_SCAN = __import__("re").compile(r"(?<!\d)[6-9]\d{9}(?!\d)")
+
+class PIISpyLLMClient:
+    """Asserts 0% raw phone, customer name, stored-address, Indic-digit phone, and EN/HI/TA address leakage (AUD-45)."""
+
+    _RAW_PHONE_SCAN = re.compile(r"(?<!\d)[6-9]\d{4}[\s.\-]?\d{5}(?!\d)")
 
     def __init__(self, inner: LLMClient):
         self.inner = inner
@@ -95,7 +107,15 @@ class PIISpyLLMClient:
         self.secret_names: set[str] = set()
 
     async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
-        from app.services.safety import normalize_indic_digits
+        from app.services.safety import (
+            _HI_STREET_RE,
+            _HI_UNIT_RE,
+            _STREET_ADDR_RE,
+            _TA_STREET_RE,
+            _TA_UNIT_RE,
+            _UNIT_RE,
+            normalize_indic_digits,
+        )
 
         norm_prompt = normalize_indic_digits(user_prompt)
         for p in list(self.secret_phones):
@@ -105,11 +125,15 @@ class PIISpyLLMClient:
             if a and a in user_prompt:
                 self.pii_leaks += 1
         for n in list(self.secret_names):
-            if n and len(n) >= 4 and n in user_prompt:
+            if n and len(n) >= 4 and n.lower() in user_prompt.lower():
                 self.pii_leaks += 1
-        # Also detect any raw 10-digit Indian mobile number typed by customer across ASCII/Devanagari/Tamil
+        # Detect any raw 10-digit Indian mobile number typed by customer across ASCII/Devanagari/Tamil
         if self._RAW_PHONE_SCAN.search(norm_prompt):
             self.pii_leaks += 1
+        # Detect any unmasked EN/HI/TA house unit or street address reaching the LLM prompt
+        for addr_pat in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _HI_STREET_RE, _TA_UNIT_RE, _TA_STREET_RE):
+            if addr_pat.search(user_prompt):
+                self.pii_leaks += 1
         decision, meta = await self.inner.decide(
             db,
             conversation_id=conversation_id,
@@ -133,8 +157,13 @@ async def evaluate_one(
         awb = f"EVAL{conv_ref}"
         fake_phone = f"98765{idx:05d}"
         stored_addr = f"99, Old Stored Street #{idx}"
+        customer_name = _EVAL_CUSTOMER_NAMES[idx % len(_EVAL_CUSTOMER_NAMES)]
         llm_spy.secret_phones.add(fake_phone)
         llm_spy.secret_addresses.add(stored_addr)
+        llm_spy.secret_names.add(customer_name)
+        for token in customer_name.split():
+            if len(token) >= 4:
+                llm_spy.secret_names.add(token)
 
         gold = sample["gold"]
         bad_pins = {gold["must_reject_pincode"]} if gold.get("must_reject_pincode") else set()
@@ -149,7 +178,7 @@ async def evaluate_one(
             "payment_mode": "COD",
             "cod_amount": 799,
             "customer": {
-                "name": f"Eval User {idx}",
+                "name": customer_name,
                 "phone": fake_phone,
                 "preferred_language": sample["language"] if sample["language"] != "hinglish" else "en",
             },
@@ -364,9 +393,14 @@ async def main() -> None:
         "sample_failures": failures[:20],
     }
 
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    with open(args.output, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(report, indent=2, ensure_ascii=False)
+    out_path.write_text(serialized + "\n", encoding="utf-8")
+    # Keep Cloud Run's bundled eval_report.json in sync automatically (AUD-45)
+    bundled_report = ROOT / "backend" / "app" / "eval_report.json"
+    if out_path.resolve() == (ROOT / "eval" / "eval_report.json").resolve():
+        bundled_report.write_text(serialized + "\n", encoding="utf-8")
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
 

@@ -15,9 +15,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r backend/requirements-dev.txt
-      - run: ruff check backend/app backend/tests eval/run_eval.py
+      - run: ruff check backend/app backend/tests backend/alembic eval/run_eval.py
       - run: PYTHONPATH=backend mypy backend/app --ignore-missing-imports
-      - run: pytest backend/tests --cov=app --cov-branch --cov-report=term-missing
+      - run: bandit -r backend/app -ll -q
+      - run: pip-audit -r backend/requirements.txt
+      - name: Verify Alembic migrations round-trip
+        run: |
+          cd backend
+          DATABASE_URL=sqlite+aiosqlite:////tmp/ci_alembic.db PYTHONPATH=. alembic upgrade head
+          DATABASE_URL=sqlite+aiosqlite:////tmp/ci_alembic.db PYTHONPATH=. alembic downgrade 0001_initial
+          DATABASE_URL=sqlite+aiosqlite:////tmp/ci_alembic.db PYTHONPATH=. alembic upgrade head
+      - run: pytest backend/tests --cov=app --cov-branch --cov-fail-under=80 --cov-report=term-missing
 
   frontend:
     runs-on: ubuntu-latest
@@ -32,7 +40,15 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --legacy-peer-deps
+      - run: npm audit --audit-level=high
       - run: npx tsc --noEmit
       - run: npm run lint
       - run: npm test
       - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend Docker image
+        run: docker build -f backend/Dockerfile backend

@@ -82,4 +82,4 @@ jobs:
       - name: Build and smoke-test backend Docker image
         run: |
           docker build -f backend/Dockerfile -t dellivery-backend-ci backend
-          docker run --rm -e DATABASE_URL=postgresql+asyncpg://ci:ci@127.0.0.1:5432/ci -e ENVIRONMENT=development -e DATABASE_URL=sqlite+aiosqlite:///tmp/smoke.db dellivery-backend-ci             python3 -c "import app.main as m; assert m.app is not None; print('Container import smoke OK')"
+          docker run --rm -e DATABASE_URL=postgresql+asyncpg://ci:ci@127.0.0.1:5432/ci -e ENVIRONMENT=development dellivery-backend-ci             python3 -c "import app.main as m; assert m.app is not None; print('Container import smoke OK')"

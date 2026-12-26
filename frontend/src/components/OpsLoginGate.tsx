@@ -57,7 +57,7 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="name@dellivery.in"
-              className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#A1A1AA]/70 focus:border-[#14B8A6] focus:outline-none"
+              className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#14B8A6] focus:outline-none"
             />
           </label>
 
@@ -69,7 +69,7 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter ops password"
-              className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#A1A1AA]/70 focus:border-[#14B8A6] focus:outline-none"
+              className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#14B8A6] focus:outline-none"
             />
           </label>
 
@@ -99,7 +99,7 @@ export default function OpsLoginGate({ onSuccess, onOpenSimulator }: Props) {
           <button
             type="button"
             onClick={onOpenSimulator}
-            className="inline-flex items-center gap-1 font-medium text-[#2DD4BF] hover:underline whitespace-nowrap"
+            className="inline-flex min-h-[28px] items-center gap-1 rounded px-1.5 font-medium text-[#2DD4BF] hover:underline whitespace-nowrap"
           >
             <UserRound className="h-3.5 w-3.5" /> Customer Simulator
           </button>

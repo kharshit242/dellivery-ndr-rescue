@@ -81,6 +81,15 @@ export function useOpsConsole() {
 
   const [voiceCall, setVoiceCall] = useState<VoiceCallResponse | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [undoOptOutOpen, setUndoOptOutOpen] = useState(false);
+  const [undoOptOutReason, setUndoOptOutReason] = useState("");
+  const [undoOptOutError, setUndoOptOutError] = useState<string | null>(null);
+  const [undoOptOutSubmitting, setUndoOptOutSubmitting] = useState(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectedAwbRef = useRef<string | null>(selectedAwb);
+  const detailReqSeqRef = useRef(0);
+  const shipmentIdByAwbRef = useRef<Record<string, string>>({});
 
   const [manualAction, setManualAction] = useState<ManualActionType>("reattempt");
   const [manualDate, setManualDate] = useState<string>(getDefaultIstReattemptDate);
@@ -94,7 +103,20 @@ export function useOpsConsole() {
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 4000);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 4000);
+  }, []);
+
+  const resolveShipmentRef = useCallback((awb: string) => {
+    return shipmentIdByAwbRef.current[awb] || awb;
+  }, []);
+
+  const stopVoiceSpeech = useCallback(() => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
   }, []);
 
   useEffect(() => {
@@ -127,6 +149,9 @@ export function useOpsConsole() {
           limit: String(limitToFetch),
           offset: "0",
         });
+        for (const item of list.items) {
+          shipmentIdByAwbRef.current[item.awb] = item.id;
+        }
         setShipments((prev) => {
           if (opts?.silent && prev.length > limitToFetch) {
             const refreshedByAwb = new Map(list.items.map((x) => [x.awb, x]));
@@ -153,19 +178,26 @@ export function useOpsConsole() {
     await Promise.all([loadMetrics(), loadQueue({ silent: true })]);
   }, [loadMetrics, loadQueue]);
 
-  const loadDetail = useCallback(async (awb: string, force = false) => {
-    if (!force && sendingRef.current) return;
-    try {
-      const d = await api.getShipmentDetail(awb);
+  const loadDetail = useCallback(
+    async (awb: string, force = false) => {
       if (!force && sendingRef.current) return;
-      setDetail(d);
-      setDetailError(null);
-      setDetailStale(false);
-    } catch (err) {
-      setDetailStale(true);
-      setDetailError(err instanceof Error ? err.message : `Failed to load shipment ${awb}.`);
-    }
-  }, []);
+      const reqSeq = ++detailReqSeqRef.current;
+      try {
+        const d = await api.getShipmentDetail(resolveShipmentRef(awb));
+        if (selectedAwbRef.current !== awb || reqSeq !== detailReqSeqRef.current) return;
+        if (!force && sendingRef.current) return;
+        shipmentIdByAwbRef.current[d.shipment.awb] = d.shipment.id;
+        setDetail(d);
+        setDetailError(null);
+        setDetailStale(false);
+      } catch (err) {
+        if (selectedAwbRef.current !== awb || reqSeq !== detailReqSeqRef.current) return;
+        setDetailStale(true);
+        setDetailError(err instanceof Error ? err.message : `Failed to load shipment ${awb}.`);
+      }
+    },
+    [resolveShipmentRef]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -204,6 +236,9 @@ export function useOpsConsole() {
       })
       .then((list) => {
         if (cancelled) return;
+        for (const item of list.items) {
+          shipmentIdByAwbRef.current[item.awb] = item.id;
+        }
         setShipments(list.items);
         setTotalMatching(list.total_matching ?? list.count);
         setSelectedAwb((prev) => prev ?? (list.items.length > 0 ? list.items[0].awb : null));
@@ -224,19 +259,33 @@ export function useOpsConsole() {
   }, [statusFilter, contactFilter, reasonFilter, langFilter, debouncedSearch]);
 
   useEffect(() => {
-    if (!selectedAwb) return;
+    selectedAwbRef.current = selectedAwb;
     let cancelled = false;
-    api
-      .getShipmentDetail(selectedAwb)
-      .then((d) => {
+    if (!selectedAwb) {
+      Promise.resolve().then(() => {
         if (!cancelled) {
+          setDetail(null);
+          setDetailError(null);
+          setDetailStale(false);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    const reqSeq = ++detailReqSeqRef.current;
+    api
+      .getShipmentDetail(resolveShipmentRef(selectedAwb))
+      .then((d) => {
+        if (!cancelled && reqSeq === detailReqSeqRef.current && selectedAwbRef.current === selectedAwb) {
+          shipmentIdByAwbRef.current[d.shipment.awb] = d.shipment.id;
           setDetail(d);
           setDetailError(null);
           setDetailStale(false);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && reqSeq === detailReqSeqRef.current && selectedAwbRef.current === selectedAwb) {
           setDetailStale(true);
           setDetailError(err instanceof Error ? err.message : `Failed to load shipment ${selectedAwb}.`);
         }
@@ -244,14 +293,16 @@ export function useOpsConsole() {
     return () => {
       cancelled = true;
     };
-  }, [selectedAwb]);
+  }, [selectedAwb, resolveShipmentRef]);
 
   useEffect(() => {
     const timers = revealTimersRef.current;
     return () => {
       Object.values(timers).forEach((t) => clearTimeout(t));
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      stopVoiceSpeech();
     };
-  }, []);
+  }, [stopVoiceSpeech]);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -305,7 +356,12 @@ export function useOpsConsole() {
     };
     const handlePopState = () => {
       const nextAwb = new URLSearchParams(window.location.search).get("awb");
+      selectedAwbRef.current = nextAwb;
       setSelectedAwb(nextAwb);
+      setDetail(null);
+      setDetailError(null);
+      setDetailStale(false);
+      setMutationError(null);
       setChatInput("");
       setManualLine1("");
       setManualLandmark("");
@@ -313,8 +369,13 @@ export function useOpsConsole() {
       setManualError(null);
       setManualAction("reattempt");
       setManualDate(getDefaultIstReattemptDate());
+      setManualSlot("evening");
       setVoiceCall(null);
+      stopVoiceSpeech();
       setConfirmRtoArmed(false);
+      setUndoOptOutOpen(false);
+      setUndoOptOutReason("");
+      setUndoOptOutError(null);
       setMoreMenuOpen(false);
     };
     document.addEventListener("mousedown", handleClick);
@@ -325,7 +386,7 @@ export function useOpsConsole() {
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("popstate", handlePopState);
     };
-  }, []);
+  }, [stopVoiceSpeech]);
 
   // Derived conversation state
   const isEscalated = Boolean(
@@ -348,6 +409,11 @@ export function useOpsConsole() {
   const handleSelectShipment = (awb: string) => {
     const changed = awb !== selectedAwb;
     if (changed) {
+      selectedAwbRef.current = awb;
+      setDetail(null);
+      setDetailError(null);
+      setDetailStale(false);
+      setMutationError(null);
       setChatInput("");
       setManualLine1("");
       setManualLandmark("");
@@ -355,9 +421,14 @@ export function useOpsConsole() {
       setManualError(null);
       setManualAction("reattempt");
       setManualDate(getDefaultIstReattemptDate());
+      setManualSlot("evening");
+      setUndoOptOutOpen(false);
+      setUndoOptOutReason("");
+      setUndoOptOutError(null);
     }
     setSelectedAwb(awb);
     setVoiceCall(null);
+    stopVoiceSpeech();
     setConfirmRtoArmed(false);
     setMoreMenuOpen(false);
     if (typeof window !== "undefined") {
@@ -406,7 +477,7 @@ export function useOpsConsole() {
     if (revealingPhone) return;
     setRevealingPhone(true);
     try {
-      const res = await api.revealPhone(awb);
+      const res = await api.revealPhone(resolveShipmentRef(awb));
       if (revealTimersRef.current[awb]) {
         clearTimeout(revealTimersRef.current[awb]);
       }
@@ -423,7 +494,7 @@ export function useOpsConsole() {
       flash("Phone revealed for 60s (audit logged)");
       await loadDetail(awb, true);
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Could not reveal phone number.");
+      setMutationError(e instanceof Error ? e.message : "Could not reveal phone number.");
     } finally {
       setRevealingPhone(false);
     }
@@ -449,7 +520,7 @@ export function useOpsConsole() {
       flash(`Pulled ${res.ingested} latest NDRs from TMS sandbox`);
       await loadListAndMetrics();
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Sync failed");
+      setMutationError(e instanceof Error ? e.message : "Sync failed");
     } finally {
       setSyncing(false);
     }
@@ -457,12 +528,12 @@ export function useOpsConsole() {
 
   const handleStartOutreach = async (awb: string) => {
     try {
-      await api.startChatForAwb(awb);
+      await api.startChatForAwb(resolveShipmentRef(awb));
       flash(`AI WhatsApp outreach started for ${awb}`);
       await loadListAndMetrics();
       await loadDetail(awb, true);
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Could not start outreach");
+      setMutationError(e instanceof Error ? e.message : "Could not start outreach");
     }
   };
 
@@ -479,7 +550,7 @@ export function useOpsConsole() {
       await loadDetail(detail.shipment.awb, true);
       await loadListAndMetrics();
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Could not change takeover mode.");
+      setMutationError(e instanceof Error ? e.message : "Could not change takeover mode.");
     }
   };
 
@@ -513,7 +584,7 @@ export function useOpsConsole() {
         prev ? { ...prev, messages: prev.messages.filter((m) => m.id !== tempId) } : prev
       );
       setChatInput(trimmed);
-      flash(e instanceof Error ? e.message : "Reply failed");
+      setMutationError(e instanceof Error ? e.message : "Reply failed");
     } finally {
       sendingRef.current = false;
       setSendingReply(false);
@@ -533,25 +604,37 @@ export function useOpsConsole() {
       await loadDetail(detail.shipment.awb, true);
       await loadListAndMetrics();
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Failed to send reminder.");
+      setMutationError(e instanceof Error ? e.message : "Failed to send reminder.");
     }
   };
 
-  const handleUndoOptOut = async () => {
-    if (!detail?.conversation) return;
+  const handleOpenUndoOptOut = () => {
     setMoreMenuOpen(false);
-    const reason = window.prompt(
-      "Enter audited reason for reversing STOP opt-out (customer must have explicitly re-consented):",
-      "Customer confirmed re-consent on support call"
-    );
-    if (!reason || reason.trim().length < 3) return;
+    setUndoOptOutReason("");
+    setUndoOptOutError(null);
+    setUndoOptOutOpen(true);
+  };
+
+  const handleSubmitUndoOptOut = async () => {
+    if (!detail?.conversation) return;
+    const trimmed = undoOptOutReason.trim();
+    if (trimmed.length < 3) {
+      setUndoOptOutError("Please enter an explicit customer re-consent reason (at least 3 characters).");
+      return;
+    }
+    setUndoOptOutSubmitting(true);
+    setUndoOptOutError(null);
     try {
-      await api.undoOptOut(detail.conversation.id, reason.trim());
+      await api.undoOptOut(detail.conversation.id, trimmed);
+      setUndoOptOutOpen(false);
+      setUndoOptOutReason("");
       flash("Opt-out reversed (audit logged)");
       await loadDetail(detail.shipment.awb, true);
       await loadListAndMetrics();
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Could not reverse opt-out.");
+      setUndoOptOutError(e instanceof Error ? e.message : "Could not reverse opt-out.");
+    } finally {
+      setUndoOptOutSubmitting(false);
     }
   };
 
@@ -570,7 +653,7 @@ export function useOpsConsole() {
       }
       await loadDetail(detail.shipment.awb, true);
     } catch (e) {
-      flash(e instanceof Error ? e.message : "Voice preview blocked");
+      setMutationError(e instanceof Error ? e.message : "Voice preview blocked");
     }
   };
 
@@ -613,7 +696,7 @@ export function useOpsConsole() {
       } else if (manualAction === "rto") {
         payload.reason = "Confirmed by NDR ops agent";
       }
-      const res = await api.manualTmsAction(detail.shipment.awb, payload);
+      const res = await api.manualTmsAction(detail.shipment.id || detail.shipment.awb, payload);
       setConfirmRtoArmed(false);
       setManualError(null);
       if (manualAction === "address_update") {
@@ -645,6 +728,7 @@ export function useOpsConsole() {
     const dividerEvents = new Set([
       "human_takeover",
       "ai_resumed",
+      "voice_call_simulated",
       "voice_call_initiated",
       "escalated_no_reply",
       "escalated_abuse",
@@ -656,7 +740,9 @@ export function useOpsConsole() {
       const tone: "amber" | "teal" | "rose" =
         ev.event_type === "opted_out" || ev.event_type === "escalated_abuse"
           ? "rose"
-          : ev.event_type === "ai_resumed" || ev.event_type === "voice_call_initiated"
+          : ev.event_type === "ai_resumed" ||
+            ev.event_type === "voice_call_simulated" ||
+            ev.event_type === "voice_call_initiated"
           ? "teal"
           : "amber";
       items.push({
@@ -831,8 +917,19 @@ export function useOpsConsole() {
     revealedPhones,
     revealingPhone,
     voiceCall,
-    setVoiceCall,
+    dismissVoiceCall: () => {
+      stopVoiceSpeech();
+      setVoiceCall(null);
+    },
     toast,
+    mutationError,
+    dismissMutationError: () => setMutationError(null),
+    undoOptOutOpen,
+    setUndoOptOutOpen,
+    undoOptOutReason,
+    setUndoOptOutReason,
+    undoOptOutError,
+    undoOptOutSubmitting,
     manualAction,
     setManualAction,
     manualDate,
@@ -853,6 +950,8 @@ export function useOpsConsole() {
     chatFeed,
     isEscalated,
     isOptedOut,
+    isClosedAbuse: Boolean(isClosedAbuse),
+    isResolved,
     isTerminalChat,
     chatStatusBadge,
     pendingStateBanner,
@@ -874,7 +973,8 @@ export function useOpsConsole() {
     handleTakeoverToggle,
     handleHumanReply,
     handleReminder,
-    handleUndoOptOut,
+    handleOpenUndoOptOut,
+    handleSubmitUndoOptOut,
     handleVoiceCall,
     handleManualAction,
   };

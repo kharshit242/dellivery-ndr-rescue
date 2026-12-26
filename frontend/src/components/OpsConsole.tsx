@@ -8,16 +8,21 @@ import OpsQueuePane from "./ops/OpsQueuePane";
 import { useOpsConsole } from "./ops/useOpsConsole";
 
 interface Props {
+  opsRole?: string;
   onOpenCustomerChat: (convId: string, awb: string) => void;
 }
 
-export default function OpsConsole({ onOpenCustomerChat }: Props) {
+export default function OpsConsole({ opsRole = "ops_admin", onOpenCustomerChat }: Props) {
   const ops = useOpsConsole();
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {ops.toast && (
-        <div className="fixed bottom-4 right-4 z-50 rounded-lg border border-[#3F3F46] bg-[#18181B] px-3.5 py-2 text-xs font-medium text-[#FAFAFA] shadow-2xl">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 rounded-lg border border-[#3F3F46] bg-[#18181B] px-3.5 py-2 text-xs font-medium text-[#FAFAFA] shadow-2xl"
+        >
           {ops.toast}
         </div>
       )}
@@ -111,6 +116,25 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         </div>
       )}
 
+      {ops.mutationError && (
+        <div
+          role="alert"
+          className="shrink-0 flex items-center justify-between gap-2 border-b border-[rgba(244,63,94,0.35)] bg-[rgba(244,63,94,0.14)] px-4 py-2 text-xs text-[#FDA4AF]"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>{ops.mutationError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={ops.dismissMutationError}
+            className="rounded border border-[rgba(244,63,94,0.4)] px-2.5 py-0.5 text-[11px] font-semibold text-[#FAFAFA] hover:bg-[rgba(244,63,94,0.2)] min-h-[28px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* 3-Pane Full-Height Workspace */}
       <div className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col lg:flex-row">
         <OpsQueuePane
@@ -151,16 +175,19 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         />
 
         <OpsChatPane
+          isAdmin={opsRole === "ops_admin"}
           detail={ops.detail}
           showDetailSkeleton={ops.showDetailSkeleton}
           chatStatusBadge={ops.chatStatusBadge}
           pendingStateBanner={ops.pendingStateBanner}
           voiceCall={ops.voiceCall}
-          onDismissVoiceCall={() => ops.setVoiceCall(null)}
+          onDismissVoiceCall={ops.dismissVoiceCall}
           chatFeed={ops.chatFeed}
           chatScrollRef={ops.chatScrollRef}
           isEscalated={ops.isEscalated}
           isOptedOut={ops.isOptedOut}
+          isClosedAbuse={ops.isClosedAbuse}
+          isResolved={ops.isResolved}
           isTerminalChat={ops.isTerminalChat}
           reminderAlreadySent={ops.reminderAlreadySent}
           voiceRecommended={ops.voiceRecommended}
@@ -171,10 +198,17 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           chatInput={ops.chatInput}
           onChatInputChange={ops.setChatInput}
           sendingReply={ops.sendingReply}
+          undoOptOutOpen={ops.undoOptOutOpen}
+          undoOptOutReason={ops.undoOptOutReason}
+          undoOptOutError={ops.undoOptOutError}
+          undoOptOutSubmitting={ops.undoOptOutSubmitting}
+          onUndoOptOutReasonChange={(v) => ops.setUndoOptOutReason(v)}
+          onCloseUndoOptOut={() => ops.setUndoOptOutOpen(false)}
+          onSubmitUndoOptOut={ops.handleSubmitUndoOptOut}
           onStartOutreach={ops.handleStartOutreach}
           onTakeoverToggle={ops.handleTakeoverToggle}
           onVoiceCall={ops.handleVoiceCall}
-          onUndoOptOut={ops.handleUndoOptOut}
+          onUndoOptOut={ops.handleOpenUndoOptOut}
           onReminder={ops.handleReminder}
           onHumanReply={ops.handleHumanReply}
           onOpenCustomerChat={onOpenCustomerChat}
@@ -207,11 +241,20 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
             ops.setManualError(null);
           }}
           manualLine1={ops.manualLine1}
-          onManualLine1Change={ops.setManualLine1}
+          onManualLine1Change={(v) => {
+            ops.setManualLine1(v);
+            ops.setManualError(null);
+          }}
           manualLandmark={ops.manualLandmark}
-          onManualLandmarkChange={ops.setManualLandmark}
+          onManualLandmarkChange={(v) => {
+            ops.setManualLandmark(v);
+            ops.setManualError(null);
+          }}
           manualPincode={ops.manualPincode}
-          onManualPincodeChange={ops.setManualPincode}
+          onManualPincodeChange={(v) => {
+            ops.setManualPincode(v);
+            ops.setManualError(null);
+          }}
           manualError={ops.manualError}
           confirmRtoArmed={ops.confirmRtoArmed}
           manualSubmitting={ops.manualSubmitting}
@@ -266,7 +309,7 @@ function RibbonMetric({
       type="button"
       onClick={onClick}
       title={title}
-      className={`rounded-md px-1.5 py-0.5 transition ${
+      className={`inline-flex min-h-[24px] items-center rounded-md px-1.5 py-0.5 transition ${
         active
           ? "bg-[rgba(20,184,166,0.12)] ring-1 ring-[rgba(20,184,166,0.28)]"
           : "hover:bg-[#18181B]"

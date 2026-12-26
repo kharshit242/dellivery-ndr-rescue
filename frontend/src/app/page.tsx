@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { BarChart3, Headset, LogOut, Sliders, Truck, UserRound } from "lucide-react";
 import AnalyticsView from "@/components/AnalyticsView";
 import BrandConfigsTab from "@/components/BrandConfigsTab";
@@ -9,6 +11,7 @@ import OpsConsole from "@/components/OpsConsole";
 import OpsLoginGate from "@/components/OpsLoginGate";
 import {
   api,
+  ApiError,
   clearOpsSession,
   clearSimulatorSession,
   getOpsToken,
@@ -33,10 +36,24 @@ function parseAwbFromUrl(): string | null {
   return new URLSearchParams(window.location.search).get("awb");
 }
 
+function parseTabParam(raw: string | null): AppTab {
+  if (raw === "chat" || raw === "brands" || raw === "analytics" || raw === "ops") return raw;
+  return "ops";
+}
+
 export default function HomePage() {
-  const [tab, setTabState] = useState<AppTab>("ops");
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-[#09090B]" />}>
+      <HomePageInner />
+    </Suspense>
+  );
+}
+
+function HomePageInner() {
+  const searchParams = useSearchParams();
+  const [tab, setTabState] = useState<AppTab>(() => parseTabParam(searchParams.get("tab")));
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
-  const [activeAwb, setActiveAwb] = useState<string | null>(null);
+  const [activeAwb, setActiveAwb] = useState<string | null>(() => searchParams.get("awb"));
   const [opsUser, setOpsUser] = useState<OpsUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
 
@@ -63,6 +80,8 @@ export default function HomePage() {
     };
     const onAuthExpired = () => {
       setOpsUser(null);
+      setActiveConvId(null);
+      setActiveAwb(null);
     };
     window.addEventListener("popstate", onPopState);
     window.addEventListener(OPS_AUTH_EXPIRED_EVENT, onAuthExpired);
@@ -89,9 +108,11 @@ export default function HomePage() {
           .then((u) => {
             if (!cancelled) setOpsUser(u);
           })
-          .catch(() => {
-            clearOpsSession();
-            if (!cancelled) setOpsUser(null);
+          .catch((err) => {
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              clearOpsSession();
+              if (!cancelled) setOpsUser(null);
+            }
           })
           .finally(() => {
             if (!cancelled) setAuthChecked(true);
@@ -115,9 +136,11 @@ export default function HomePage() {
     navigateTab("chat", awb);
   };
 
-  const handleLogout = () => {
-    void api.logout();
+  const handleLogout = async () => {
+    await api.logout();
     setOpsUser(null);
+    setActiveConvId(null);
+    setActiveAwb(null);
   };
 
   const requiresOpsAuth = tab === "ops" || tab === "brands" || tab === "analytics";
@@ -148,24 +171,28 @@ export default function HomePage() {
               className="flex flex-wrap items-center gap-1 rounded-lg border border-[#27272A] bg-[#09090B] p-0.5 max-w-full"
             >
               <NavTab
+                href="/?tab=ops"
                 active={tab === "ops"}
                 onClick={() => navigateTab("ops")}
                 icon={<Headset className="h-3.5 w-3.5" />}
                 label="Ops Desk"
               />
               <NavTab
+                href="/?tab=chat"
                 active={tab === "chat"}
-                onClick={() => navigateTab("chat")}
+                onClick={() => navigateTab("chat", activeAwb)}
                 icon={<UserRound className="h-3.5 w-3.5" />}
                 label="Simulator"
               />
               <NavTab
+                href="/?tab=brands"
                 active={tab === "brands"}
                 onClick={() => navigateTab("brands")}
                 icon={<Sliders className="h-3.5 w-3.5" />}
                 label="Policies"
               />
               <NavTab
+                href="/?tab=analytics"
                 active={tab === "analytics"}
                 onClick={() => navigateTab("analytics")}
                 icon={<BarChart3 className="h-3.5 w-3.5" />}
@@ -173,8 +200,9 @@ export default function HomePage() {
               />
             </nav>
 
+            <div className="flex min-w-[96px] items-center justify-end gap-2 pl-1">
             {opsUser && (
-              <div className="flex items-center gap-2 pl-1">
+              <>
                 <span className="hidden md:inline text-[11px] text-[#A1A1AA] truncate max-w-[140px]">
                   {opsUser.name}
                 </span>
@@ -187,8 +215,9 @@ export default function HomePage() {
                   <LogOut className="h-3.5 w-3.5 text-[#A1A1AA]" />
                   <span className="hidden sm:inline">Sign Out</span>
                 </button>
-              </div>
+              </>
             )}
+            </div>
           </div>
         </div>
       </header>
@@ -206,7 +235,7 @@ export default function HomePage() {
           />
         ) : (
           <>
-            {tab === "ops" && <OpsConsole onOpenCustomerChat={openSimulator} />}
+            {tab === "ops" && <OpsConsole opsRole={opsUser?.role} onOpenCustomerChat={openSimulator} />}
             {tab === "chat" && (
               <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden mx-auto w-full max-w-[1600px] p-3.5">
                 <CustomerSimulator
@@ -217,9 +246,16 @@ export default function HomePage() {
                     setActiveConvId(id);
                     setActiveAwb(awb);
                     saveSimulatorSession(id, awb);
+                    if (typeof window !== "undefined") {
+                      const params = new URLSearchParams(window.location.search);
+                      params.set("tab", "chat");
+                      params.set("awb", awb);
+                      window.history.replaceState({ tab: "chat", awb }, "", `${window.location.pathname}?${params.toString()}`);
+                    }
                   }}
                   onClearConv={() => {
                     setActiveConvId(null);
+                    setActiveAwb(null);
                     clearSimulatorSession();
                   }}
                 />
@@ -227,7 +263,7 @@ export default function HomePage() {
             )}
             {tab === "brands" && (
               <div className="flex-1 min-h-0 overflow-y-auto mx-auto w-full max-w-[1400px] p-4">
-                <BrandConfigsTab />
+                <BrandConfigsTab opsRole={opsUser?.role} />
               </div>
             )}
             {tab === "analytics" && (
@@ -243,20 +279,28 @@ export default function HomePage() {
 }
 
 function NavTab({
+  href,
   active,
   onClick,
   icon,
   label,
 }: {
+  href: string;
   active: boolean;
   onClick: () => void;
   icon: React.ReactNode;
   label: string;
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
+    <Link
+      href={href}
+      aria-current={active ? "page" : undefined}
+      onClick={(e) => {
+        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
       className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium transition whitespace-nowrap min-h-[28px] ${
         active
           ? "border-[#3F3F46] bg-[#18181B] text-[#FAFAFA]"
@@ -265,6 +309,6 @@ function NavTab({
     >
       <span className={active ? "text-[#14B8A6]" : "text-[#A1A1AA]"}>{icon}</span>
       <span>{label}</span>
-    </button>
+    </Link>
   );
 }

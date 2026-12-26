@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, Save } from "lucide-react";
 import { api, BrandConfigItem, formatActionLabel, formatTone } from "@/lib/api";
 
@@ -16,7 +16,14 @@ const TONE_OPTIONS = [
 ];
 const CONTACT_RE = /^(?:[^@\s]+@[^@\s]+\.[^@\s]+|[+\d][\d\s\-()]{6,20})$/;
 
-export default function BrandConfigsTab() {
+interface BrandConfigsProps {
+  opsRole?: string;
+}
+
+export default function BrandConfigsTab({ opsRole = "ops_admin" }: BrandConfigsProps) {
+  const isAdmin = opsRole === "ops_admin";
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const [brands, setBrands] = useState<BrandConfigItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState<string | null>(null);
@@ -38,7 +45,12 @@ export default function BrandConfigsTab() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     loadBrands();
+    return () => {
+      mountedRef.current = false;
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    };
   }, [loadBrands]);
 
   const toggleItem = (
@@ -84,15 +96,20 @@ export default function BrandConfigsTab() {
     setCardErrors((prev) => ({ ...prev, [b.brand_name]: "" }));
     setError(null);
     try {
-      await api.updateBrand(b.brand_name, {
+      const updated = await api.updateBrand(b.brand_name, {
         tone: b.tone,
         allowed_actions: b.allowed_actions,
         supported_languages: b.supported_languages,
         support_contact: b.support_contact.trim(),
         auto_outreach_enabled: Boolean(b.auto_outreach_enabled),
       });
+      if (!mountedRef.current) return;
+      setBrands((prev) => prev.map((x) => (x.brand_name === updated.brand_name ? updated : x)));
       setSavedMsg(`Saved ${b.brand_name} policy configuration`);
-      setTimeout(() => setSavedMsg(null), 3000);
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setSavedMsg(null);
+      }, 3000);
     } catch (err) {
       setCardErrors((prev) => ({
         ...prev,
@@ -113,11 +130,24 @@ export default function BrandConfigsTab() {
           </p>
         </div>
         {savedMsg && (
-          <div className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-3 py-1.5 text-xs font-medium text-[#34D399]">
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-md border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-3 py-1.5 text-xs font-medium text-[#34D399]"
+          >
             {savedMsg}
           </div>
         )}
       </div>
+
+      {!isAdmin && (
+        <div
+          role="note"
+          className="rounded-lg border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-3.5 py-2 text-xs text-[#FBBF24]"
+        >
+          Read-only view (ops_agent). Saving brand policy changes requires an Ops Admin account.
+        </div>
+      )}
 
       {error && (
         <div
@@ -162,8 +192,9 @@ export default function BrandConfigsTab() {
                 <button
                   type="button"
                   onClick={() => handleSave(b)}
-                  disabled={saving === b.brand_name}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#FAFAFA] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#E4E4E7] disabled:opacity-50 transition min-h-[28px]"
+                  disabled={!isAdmin || saving === b.brand_name}
+                  title={!isAdmin ? "Requires ops_admin role" : undefined}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#FAFAFA] px-3 py-1.5 text-xs font-semibold text-[#09090B] hover:bg-[#E4E4E7] disabled:cursor-not-allowed disabled:opacity-40 transition min-h-[28px]"
                 >
                   <Save className="h-3.5 w-3.5" /> {saving === b.brand_name ? "Saving…" : "Save"}
                 </button>
@@ -191,7 +222,7 @@ export default function BrandConfigsTab() {
                     className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                   >
                     {!TONE_OPTIONS.some((opt) => opt.value === b.tone) && (
-                      <option value={b.tone}>{formatTone(b.tone)}</option>
+                      <option value={b.tone}>{formatTone(b.tone)} (Legacy — pick canonical tone)</option>
                     )}
                     {TONE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -203,6 +234,7 @@ export default function BrandConfigsTab() {
                 <label className="space-y-1">
                   <span className="text-[11px] text-[#A1A1AA]">Support Contact</span>
                   <input
+                    maxLength={120}
                     value={b.support_contact}
                     onChange={(e) => {
                       setCardErrors((prev) => ({ ...prev, [b.brand_name]: "" }));

@@ -476,15 +476,25 @@ export function clearOpsSession(): void {
   try {
     window.sessionStorage.removeItem(OPS_TOKEN_KEY);
     window.sessionStorage.removeItem(OPS_USER_KEY);
+    window.sessionStorage.removeItem(CHAT_TOKENS_KEY);
+    window.sessionStorage.removeItem(SIM_SESSION_KEY);
   } catch {}
 }
+
+const MAX_CHAT_TOKENS = 25;
 
 export function saveChatToken(convId: string, token: string): void {
   if (typeof window === "undefined" || !convId || !token) return;
   try {
     const raw = window.sessionStorage.getItem(CHAT_TOKENS_KEY);
     const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    delete map[convId];
     map[convId] = token;
+    const keys = Object.keys(map);
+    while (keys.length > MAX_CHAT_TOKENS) {
+      const oldest = keys.shift();
+      if (oldest) delete map[oldest];
+    }
     window.sessionStorage.setItem(CHAT_TOKENS_KEY, JSON.stringify(map));
   } catch {}
 }
@@ -548,10 +558,16 @@ export function parseApiErrorMessage(status: number, rawBody: string): string {
         return parsed.detail.trim();
       }
       if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
-        const first = parsed.detail[0] as { msg?: string; loc?: unknown[] };
-        if (first?.msg) {
-          const field = Array.isArray(first.loc) ? String(first.loc[first.loc.length - 1] ?? "") : "";
-          return field ? `${field}: ${first.msg}` : first.msg;
+        const msgs = (parsed.detail as Array<{ msg?: string; loc?: unknown[] }>)
+          .slice(0, 3)
+          .map((item) => {
+            if (!item?.msg) return "";
+            const field = Array.isArray(item.loc) ? String(item.loc[item.loc.length - 1] ?? "") : "";
+            return field ? `${field}: ${item.msg}` : item.msg;
+          })
+          .filter(Boolean);
+        if (msgs.length > 0) {
+          return msgs.join("; ");
         }
       }
       if (typeof parsed.message === "string" && parsed.message.trim()) {

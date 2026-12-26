@@ -33,8 +33,11 @@ interface Props {
   onDismissVoiceCall: () => void;
   chatFeed: ChatFeedItem[];
   chatScrollRef: RefObject<HTMLDivElement | null>;
+  isAdmin?: boolean;
   isEscalated: boolean;
   isOptedOut: boolean;
+  isClosedAbuse?: boolean;
+  isResolved?: boolean;
   isTerminalChat: boolean;
   reminderAlreadySent: boolean;
   voiceRecommended: boolean;
@@ -45,6 +48,13 @@ interface Props {
   chatInput: string;
   onChatInputChange: (v: string) => void;
   sendingReply: boolean;
+  undoOptOutOpen?: boolean;
+  undoOptOutReason?: string;
+  undoOptOutError?: string | null;
+  undoOptOutSubmitting?: boolean;
+  onUndoOptOutReasonChange?: (v: string) => void;
+  onCloseUndoOptOut?: () => void;
+  onSubmitUndoOptOut?: () => void;
   onStartOutreach: (awb: string) => void;
   onTakeoverToggle: () => void;
   onVoiceCall: () => void;
@@ -63,8 +73,11 @@ export default function OpsChatPane({
   onDismissVoiceCall,
   chatFeed,
   chatScrollRef,
+  isAdmin = true,
   isEscalated,
   isOptedOut,
+  isClosedAbuse = false,
+  isResolved = false,
   isTerminalChat,
   reminderAlreadySent,
   voiceRecommended,
@@ -75,6 +88,13 @@ export default function OpsChatPane({
   chatInput,
   onChatInputChange,
   sendingReply,
+  undoOptOutOpen = false,
+  undoOptOutReason = "",
+  undoOptOutError = null,
+  undoOptOutSubmitting = false,
+  onUndoOptOutReasonChange,
+  onCloseUndoOptOut,
+  onSubmitUndoOptOut,
   onStartOutreach,
   onTakeoverToggle,
   onVoiceCall,
@@ -140,7 +160,7 @@ export default function OpsChatPane({
             </div>
 
             {/* Right Controls */}
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {!detail.conversation ? (
                 <button
                   type="button"
@@ -176,7 +196,7 @@ export default function OpsChatPane({
                   <button
                     type="button"
                     onClick={onVoiceCall}
-                    disabled={isOptedOut}
+                    disabled={isOptedOut || isClosedAbuse || isResolved}
                     title="Preview simulated outbound voice script via browser TTS (no real phone call is placed)"
                     className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] disabled:opacity-40 transition min-h-[28px]"
                   >
@@ -191,6 +211,8 @@ export default function OpsChatPane({
                       type="button"
                       onClick={onToggleMoreMenu}
                       aria-label="More conversation actions"
+                      aria-expanded={moreMenuOpen}
+                      aria-haspopup="menu"
                       className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#27272A] bg-[#18181B] text-[#F4F4F5] hover:border-[#3F3F46] hover:bg-[#27272A] transition"
                     >
                       <MoreHorizontal className="h-4 w-4" />
@@ -201,10 +223,12 @@ export default function OpsChatPane({
                         {isOptedOut && (
                           <button
                             type="button"
+                            disabled={!isAdmin}
+                            title={!isAdmin ? "Requires ops_admin role" : undefined}
                             onClick={onUndoOptOut}
-                            className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#FBBF24] hover:bg-[#27272A]"
+                            className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[#FBBF24] hover:bg-[#27272A] disabled:cursor-not-allowed disabled:opacity-40"
                           >
-                            <span>Reverse Opt-Out (Audited)</span>
+                            <span>{isAdmin ? "Reverse Opt-Out (Audited)" : "Reverse Opt-Out (Admin Only)"}</span>
                           </button>
                         )}
                         <button
@@ -258,9 +282,58 @@ export default function OpsChatPane({
             </div>
           )}
 
+          {/* Inline Audited Opt-Out Reversal Dialog (AUD-15) */}
+          {undoOptOutOpen && (
+            <div
+              role="dialog"
+              aria-label="Reverse customer opt-out"
+              className="shrink-0 border-b border-[rgba(245,158,11,0.3)] bg-[#18181B] px-4 py-3 text-xs space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#FBBF24]">Reverse STOP Opt-Out (Audit Logged)</span>
+                <button
+                  type="button"
+                  aria-label="Cancel opt-out reversal"
+                  onClick={onCloseUndoOptOut}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <input
+                aria-label="Customer re-consent justification"
+                maxLength={300}
+                value={undoOptOutReason}
+                onChange={(e) => onUndoOptOutReasonChange?.(e.target.value)}
+                placeholder="Enter how the customer explicitly re-consented (min 3 chars)…"
+                className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-xs text-[#FAFAFA] placeholder:text-[#A1A1AA] focus:border-[#14B8A6] focus:outline-none"
+              />
+              {undoOptOutError && (
+                <div role="alert" className="text-[11px] text-[#FDA4AF]">{undoOptOutError}</div>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onCloseUndoOptOut}
+                  className="rounded-md border border-[#27272A] px-2.5 py-1 text-[11px] text-[#D4D4D8] hover:bg-[#27272A] min-h-[28px]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={undoOptOutSubmitting}
+                  onClick={onSubmitUndoOptOut}
+                  className="rounded-md bg-[#FAFAFA] px-3 py-1 text-[11px] font-semibold text-[#09090B] hover:bg-[#E4E4E7] disabled:opacity-50 min-h-[28px]"
+                >
+                  {undoOptOutSubmitting ? "Saving…" : "Confirm Reversal"}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Voice Call Playback Banner */}
           {voiceCall && (
-            <div className="shrink-0 border-b border-[#27272A] bg-[#18181B] px-4 py-2 text-xs text-[#F4F4F5]">
+            <div role="status" aria-live="polite" className="shrink-0 border-b border-[#27272A] bg-[#18181B] px-4 py-2 text-xs text-[#F4F4F5]">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-[#FAFAFA] tabular-nums">
                   <Volume2 className="h-3.5 w-3.5 text-[#14B8A6]" />
@@ -356,11 +429,16 @@ export default function OpsChatPane({
             <div className="shrink-0 border-t border-[#27272A] bg-[#111216] px-3 py-2.5">
               {isOptedOut ? (
                 <div className="rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-center text-xs text-[#A1A1AA]">
-                  Customer opted out via STOP. Outbound messaging is permanently locked.
+                  Customer opted out via STOP. Outbound messaging is locked unless reversed by an Ops Admin.
+                </div>
+              ) : isClosedAbuse ? (
+                <div className="rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-center text-xs text-[#A1A1AA]">
+                  Conversation closed due to customer abuse. Outbound messaging is disabled.
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
                   <input
+                    maxLength={1000}
                     value={chatInput}
                     disabled={sendingReply}
                     onChange={(e) => onChatInputChange(e.target.value)}

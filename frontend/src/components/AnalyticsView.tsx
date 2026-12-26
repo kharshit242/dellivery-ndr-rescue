@@ -23,7 +23,8 @@ interface Props {
 export default function AnalyticsView({ onBackToOps }: Props) {
   const [metrics, setMetrics] = useState<OpsMetrics | null>(null);
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
 
@@ -37,12 +38,16 @@ export default function AnalyticsView({ onBackToOps }: Props) {
     ]);
     if (mRes.status === "fulfilled") {
       setMetrics(mRes.value);
+      setStale(false);
     } else {
+      setStale(true);
       setError(mRes.reason instanceof Error ? mRes.reason.message : "Failed to load live analytics.");
     }
     if (repRes.status === "fulfilled") {
       if (repRes.value && repRes.value.total_conversations) {
         setEvalReport(repRes.value);
+      } else {
+        setEvalReport(null);
       }
     } else {
       setEvalError(
@@ -58,13 +63,17 @@ export default function AnalyticsView({ onBackToOps }: Props) {
       if (cancelled) return;
       if (mRes.status === "fulfilled") {
         setMetrics(mRes.value);
+        setStale(false);
         setError(null);
       } else {
+        setStale(true);
         setError(mRes.reason instanceof Error ? mRes.reason.message : "Failed to load live analytics.");
       }
       if (repRes.status === "fulfilled") {
         if (repRes.value && repRes.value.total_conversations) {
           setEvalReport(repRes.value);
+        } else {
+          setEvalReport(null);
         }
         setEvalError(null);
       } else {
@@ -72,6 +81,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           repRes.reason instanceof Error ? repRes.reason.message : "Failed to load offline eval report."
         );
       }
+      setLoading(false);
     });
     return () => {
       cancelled = true;
@@ -81,15 +91,8 @@ export default function AnalyticsView({ onBackToOps }: Props) {
   const contactedCount = metrics?.contacted ?? 0;
   const uncontacted =
     metrics?.uncontacted ?? Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
-  const pendingCount = Math.max(0, (metrics?.total_shipments ?? 0) - contactedCount);
-  const rawActiveCount = metrics?.by_status?.active ?? 0;
-  const activeContacted = Math.max(0, rawActiveCount - pendingCount);
-  const inProgressCount = metrics?.in_progress ?? activeContacted;
-  const statusRows = [
-    ...(pendingCount > 0 ? [["pending", pendingCount] as const] : []),
-    ...(activeContacted > 0 ? [["active", activeContacted] as const] : []),
-    ...Object.entries(metrics?.by_status ?? {}).filter(([status]) => status !== "active"),
-  ];
+  const inProgressCount = metrics?.in_progress ?? 0;
+  const statusRows = Object.entries(metrics?.by_status ?? {}).sort((a, b) => b[1] - a[1]);
   const lowSample = (metrics?.resolved ?? 0) < 5;
   const totalShipments = metrics?.total_shipments || 1;
   const rescuedBooked = metrics?.rescued_booked ?? metrics?.rescued ?? 0;
@@ -132,7 +135,7 @@ export default function AnalyticsView({ onBackToOps }: Props) {
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>{error}</span>
+            <span>{error}{stale && metrics ? " (Showing cached data)" : ""}</span>
           </div>
           <button
             type="button"
@@ -183,6 +186,22 @@ export default function AnalyticsView({ onBackToOps }: Props) {
         )}
       </div>
 
+      {/* Loading skeleton prevents CLS on initial mount (AUD-29) */}
+      {loading && !metrics ? (
+        <div aria-busy="true" aria-label="Loading analytics" className="space-y-3 animate-pulse">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+            {[1, 2, 3, 4, 5, 6].map((n) => (
+              <div key={n} className="h-[88px] rounded-xl border border-[#27272A] bg-[#18181B]" />
+            ))}
+          </div>
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+            {[1, 2, 3].map((n) => (
+              <div key={n} className="h-52 rounded-xl border border-[#27272A] bg-[#18181B]" />
+            ))}
+          </div>
+        </div>
+      ) : (
+      <>
       {/* Detailed Live KPI Cards (AUD-44: explicitly labels Booked Rescues & includes escalations) */}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
         <MetricCard
@@ -205,8 +224,8 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           badge={lowSample ? "Low sample" : undefined}
           sub={
             inclEscRate !== undefined
-              ? `${inclEscRate}% incl. ${metrics?.escalated ?? 0} escalated`
-              : `${metrics?.escalated ?? 0} escalated · Target >70%`
+              ? `${inclEscRate}% incl. ${metrics?.escalated ?? 0} escalated · TMS booking rate`
+              : `${metrics?.escalated ?? 0} escalated · TMS booking rate`
           }
         />
         <MetricCard
@@ -302,6 +321,8 @@ export default function AnalyticsView({ onBackToOps }: Props) {
           </div>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }
@@ -359,6 +380,15 @@ function Row({
   );
 }
 
+const BAR_FILL_HEX: Record<string, string> = {
+  "bg-[#14B8A6]": "#14B8A6",
+  "bg-[#34D399]": "#34D399",
+  "bg-[#FBBF24]": "#FBBF24",
+  "bg-[#F43F5E]": "#F43F5E",
+  "bg-[#71717A]": "#71717A",
+  "bg-[#38BDF8]": "#38BDF8",
+};
+
 function BarRow({
   label,
   count,
@@ -370,6 +400,8 @@ function BarRow({
   pct: number;
   barClass: string;
 }) {
+  const fill = BAR_FILL_HEX[barClass] || "#14B8A6";
+  const clamped = Math.min(100, Math.max(4, pct));
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between text-[11px]">
@@ -378,12 +410,14 @@ function BarRow({
           {count} ({pct}%)
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#27272A]">
-        <div
-          className={`h-full rounded-full ${barClass}`}
-          style={{ width: `${Math.max(4, pct)}%` }}
-        />
-      </div>
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 100 6"
+        preserveAspectRatio="none"
+        className="block h-1.5 w-full rounded-full bg-[#27272A]"
+      >
+        <rect x="0" y="0" width={clamped} height="6" rx="3" fill={fill} />
+      </svg>
     </div>
   );
 }

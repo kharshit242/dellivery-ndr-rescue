@@ -198,8 +198,20 @@ export default function CustomerSimulator({
   }, []);
 
   useEffect(() => {
-    if (!activeConvId) return;
     let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      setInput("");
+      setMessages([]);
+      setMeta(null);
+      setError(null);
+      setPollWarning(null);
+    });
+    if (!activeConvId) {
+      return () => {
+        cancelled = true;
+      };
+    }
     api
       .getChatThread(activeConvId)
       .then((data) => {
@@ -408,8 +420,11 @@ export default function CustomerSimulator({
                   ? `Starting chat for ${switchingAwb}…`
                   : `Select from ${customers.length} loaded (${totalCustomers} total)…`}
               </option>
+              {activeAwb && !customers.some((c) => c.awb === activeAwb) && (
+                <option value={activeAwb}>{activeAwb} (Current selection)</option>
+              )}
               {customers.map((c) => (
-                <option key={c.awb} value={c.awb}>
+                <option key={c.id} value={c.awb}>
                   {c.customer_name} · {c.brand} ({c.awb}) · {c.resolution_status.toUpperCase()}
                 </option>
               ))}
@@ -589,13 +604,17 @@ export default function CustomerSimulator({
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>{error || pollWarning}</span>
               </div>
-              {activeConvId && (
+              {(activeConvId || isOpsAuthenticated) && (
                 <button
                   type="button"
                   onClick={() => {
-                    loadThread(activeConvId, true).catch((err) => {
-                      setError(err instanceof Error ? err.message : "Retry failed.");
-                    });
+                    setError(null);
+                    if (isOpsAuthenticated) void refreshCustomers();
+                    if (activeConvId) {
+                      loadThread(activeConvId, true).catch((err) => {
+                        setError(err instanceof Error ? err.message : "Retry failed.");
+                      });
+                    }
                   }}
                   className="shrink-0 rounded border border-[rgba(244,63,94,0.4)] px-2 py-0.5 text-[11px] font-medium text-[#FAFAFA] hover:bg-[rgba(244,63,94,0.2)] min-h-[26px]"
                 >
@@ -679,6 +698,7 @@ export default function CustomerSimulator({
           <div className="shrink-0 border-t border-[#27272A] bg-[#09090B] p-3 flex gap-2">
             <input
               aria-label="Type customer message"
+              maxLength={4000}
               value={input}
               disabled={!activeConvId || sending}
               onChange={(e) => setInput(e.target.value)}

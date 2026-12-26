@@ -25,7 +25,7 @@ function getTimelineDotColor(
   eventType: string,
   tone: keyof typeof DOT_COLORS
 ): string {
-  if (eventType === "outbound_sent" || eventType === "ai_resumed" || eventType === "voice_call_initiated") {
+  if (eventType === "outbound_sent" || eventType === "ai_resumed" || eventType === "voice_call_simulated" || eventType === "voice_call_initiated") {
     return "bg-[#14B8A6]";
   }
   if (eventType === "ndr_ingested") {
@@ -129,7 +129,7 @@ export default function OpsDetailPanel({
         )
       ) : (
         <>
-          <div className="shrink-0 grid grid-cols-4 border-b border-[#27272A] bg-[#09090B] px-1">
+          <div role="tablist" aria-label="Shipment inspection panels" className="shrink-0 grid grid-cols-4 border-b border-[#27272A] bg-[#09090B] px-1">
             <RightTabButton
               active={rightTab === "timeline"}
               onClick={() => onChangeRightTab("timeline")}
@@ -187,8 +187,10 @@ export default function OpsDetailPanel({
             <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span
+                  tabIndex={0}
+                  aria-label="Masked before LLM: prompts and logs replace phone, name, and address units with redacted tokens"
                   title="Ops sees full details here; LLM prompts & logs replace phone, name, and address units with tokens like [REDACTED_PHONE] and [UNIT_1]."
-                  className="inline-flex items-center gap-1 rounded-full border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[10px] font-medium text-[#34D399] cursor-help"
+                  className="inline-flex items-center gap-1 rounded-full border border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] px-2 py-0.5 text-[10px] font-medium text-[#34D399] cursor-help focus:outline-none focus:ring-1 focus:ring-[#14B8A6]"
                 >
                   <Lock className="h-2.5 w-2.5" /> Masked before LLM
                 </span>
@@ -321,7 +323,7 @@ export default function OpsDetailPanel({
                 })}
               </div>
 
-              {manualAction === "reattempt" && (
+              {!isOptedOut && manualAction === "reattempt" && (
                 <div className="space-y-2">
                   <div className="flex gap-2">
                     <input
@@ -357,13 +359,19 @@ export default function OpsDetailPanel({
                       })}
                     </select>
                   </div>
-                  <p className="text-[11px] text-[#A1A1AA]">
-                    Today to +3 days IST, Mon–Sat only (Sundays &amp; passed same-day slots are blocked).
-                  </p>
+                  {availableSlotsForManualDate.length === 0 ? (
+                    <p role="note" className="text-[11px] text-[#FBBF24]">
+                      All delivery slots for this date have closed. Pick tomorrow or a later Mon–Sat date.
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-[#A1A1AA]">
+                      Today to +3 days IST, Mon–Sat only (Sundays &amp; passed same-day slots are blocked).
+                    </p>
+                  )}
                 </div>
               )}
 
-              {manualAction === "address_update" && (
+              {!isOptedOut && manualAction === "address_update" && (
                 <div className="space-y-2">
                   <input
                     value={manualLine1}
@@ -395,7 +403,7 @@ export default function OpsDetailPanel({
                 </div>
               )}
 
-              {manualAction === "prepaid" && (
+              {!isOptedOut && manualAction === "prepaid" && (
                 <p className="rounded-md border border-[#27272A] bg-[#18181B] p-2.5 text-[11px] text-[#A1A1AA]">
                   Converts this ₹{detail.shipment.cod_amount} COD order to Prepaid and triggers an online payment link in TMS.
                 </p>
@@ -422,10 +430,14 @@ export default function OpsDetailPanel({
               <button
                 type="button"
                 onClick={onSubmitManualAction}
-                disabled={manualSubmitting || (isOptedOut && manualAction !== "rto")}
+                disabled={
+                  manualSubmitting ||
+                  (isOptedOut && manualAction !== "rto") ||
+                  (manualAction === "reattempt" && availableSlotsForManualDate.length === 0)
+                }
                 className={`w-full rounded-md py-2 font-semibold transition disabled:opacity-50 ${
                   manualAction === "rto"
-                    ? "bg-[#E11D48] text-[#FAFAFA] hover:bg-[#F43F5E]"
+                    ? "bg-[#BE123C] text-[#FAFAFA] hover:bg-[#9F1239]"
                     : "bg-[#FAFAFA] text-[#09090B] hover:bg-[#E4E4E7]"
                 }`}
               >
@@ -503,6 +515,8 @@ function RightTabButton({
   return (
     <button
       type="button"
+      role="tab"
+      aria-selected={active}
       onClick={onClick}
       className={`inline-flex items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 text-[11px] font-medium transition whitespace-nowrap ${
         active

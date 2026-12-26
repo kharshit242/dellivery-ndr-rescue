@@ -1,6 +1,6 @@
 "use client";
 
-import type { RefObject } from "react";
+import { useRef, type RefObject } from "react";
 import { Filter, RefreshCw, Search, X } from "lucide-react";
 import {
   formatISTTime,
@@ -84,6 +84,7 @@ export default function OpsQueuePane({
   onSelectShipment,
   onLoadMore,
 }: Props) {
+  const filterBtnRef = useRef<HTMLButtonElement | null>(null);
   return (
     <aside className="flex flex-col border-b border-[#27272A] lg:w-[264px] lg:shrink-0 lg:border-b-0 lg:border-r lg:border-[#27272A] bg-[#09090B] min-h-[340px] lg:min-h-0">
       {/* Sidebar Search + Filter Popover + Sync Icon */}
@@ -101,6 +102,7 @@ export default function OpsQueuePane({
           </div>
 
           <button
+            ref={filterBtnRef}
             type="button"
             onClick={onToggleFilterOpen}
             aria-label="Filter shipment queue"
@@ -138,7 +140,11 @@ export default function OpsQueuePane({
 
         {/* Clean Filter Popover */}
         {filterOpen && (
-          <div className="absolute left-2.5 right-2.5 top-12 z-40 rounded-lg border border-[#27272A] bg-[#18181B] p-3 shadow-2xl space-y-2.5 text-xs">
+          <div
+            role="dialog"
+            aria-label="Filter shipment queue"
+            className="absolute left-2.5 right-2.5 top-12 z-40 rounded-lg border border-[#27272A] bg-[#18181B] p-3 shadow-2xl space-y-2.5 text-xs"
+          >
             <div className="flex items-center justify-between">
               <span className="font-semibold text-[#FAFAFA]">Filter Queue</span>
               <div className="flex items-center gap-2">
@@ -154,7 +160,10 @@ export default function OpsQueuePane({
                 <button
                   type="button"
                   aria-label="Close filter popover"
-                  onClick={onCloseFilter}
+                  onClick={() => {
+                    onCloseFilter();
+                    filterBtnRef.current?.focus();
+                  }}
                   className="inline-flex h-7 w-7 items-center justify-center rounded text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -279,6 +288,7 @@ export default function OpsQueuePane({
             <button
               type="button"
               key={s.id}
+              aria-current={selected ? "true" : undefined}
               onClick={() => onSelectShipment(s.awb)}
               className={`w-full text-left px-3 py-2.5 transition border-l-[3px] ${
                 selected

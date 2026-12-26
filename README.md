@@ -13,8 +13,8 @@ Multilingual WhatsApp-style AI agent and Ops Console that recovers failed Indian
 
 All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveals, brand policies, and manual TMS overrides require Ops authentication, with role-based access control (`ops_admin` / `ops_agent` via `OPS_USERS_JSON`), server-side `POST /api/ops/auth/logout` token revocation, fail-closed tenant isolation, and `MultiFernet` encryption at rest for stored TMS credentials:
 
-- **Demo Ops Console Email:** `fatima@dellivery.in`
-- **Ops Console Password:** Stored in Cloud Run Secret Manager / provided out-of-band *(never committed; local dev default `DelliveryOps@2026` is rejected when `ENVIRONMENT=production`; supports `scrypt$` hashes via `OPS_ADMIN_PASSWORD_HASH` or `OPS_USERS_JSON` `password_hash`)*
+- **Hackathon Evaluation Ops Email:** `test@dellivery.com`
+- **Hackathon Evaluation Ops Password:** `Oc6dsF89z7MxI_56yr4bfc47` *(synthetic sandbox demo only, stored hashed via `OPS_ADMIN_PASSWORD_HASH` (`scrypt$`) on Cloud Run; rotate before connecting any real customer data. Local dev default `DelliveryOps@2026` is rejected when `ENVIRONMENT=production`.)*
 - **Customer Simulator (`/?tab=chat`):** Open without Ops login when `ENABLE_SANDBOX_SIMULATOR=true` (defaults to `false` in code) to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
 - **Automated Evaluation Hooks (`/api/eval/*`):** Enabled explicitly via `ENABLE_EVAL_HOOKS=true` (defaults to `false` in code) so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
 
@@ -34,7 +34,7 @@ Evaluated via `eval/run_eval.py` against 306 multilingual conversations (300 pil
 
 ---
 
-## Feature Completion Matrix
+## Feature Status
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |

@@ -11,18 +11,18 @@ Multilingual WhatsApp-style AI agent and Ops Console that recovers failed Indian
 
 ## Test Logins & Access (Incognito-Ready)
 
-All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveals, brand policies, and manual TMS overrides require Ops authentication, with strict per-tenant isolation and Fernet encryption at rest for stored TMS credentials:
+All Ops Console endpoints (`/api/ops/*`), customer transcripts, PII phone reveals, brand policies, and manual TMS overrides require Ops authentication, with role-based access control (`ops_admin` / `ops_agent` via `OPS_USERS_JSON`), server-side `POST /api/ops/auth/logout` token revocation, fail-closed tenant isolation, and `MultiFernet` encryption at rest for stored TMS credentials:
 
-- **Ops Console Email:** `fatima@dellivery.in`
-- **Ops Console Password:** `DelliveryOps@2026`
-- **Customer Simulator (`/?tab=chat`):** Open without Ops login to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
-- **Automated Evaluation Hooks (`/api/eval/*`):** Open when `ENABLE_EVAL_HOOKS=true` so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
+- **Demo Ops Console Email:** `fatima@dellivery.in`
+- **Demo Ops Console Password:** `DelliveryOps@2026` *(rejected at startup in `ENVIRONMENT=production` unless overridden with a strong password and ≥32-char `APP_SECRET_KEY`)*
+- **Customer Simulator (`/?tab=chat`):** Open without Ops login when `ENABLE_SANDBOX_SIMULATOR=true` (defaults to `false` in code) to mint an isolated synthetic sandbox NDR and chat via a signed per-conversation `X-Chat-Token`.
+- **Automated Evaluation Hooks (`/api/eval/*`):** Enabled explicitly via `ENABLE_EVAL_HOOKS=true` (defaults to `false` in code) so the automated grading harness can test arbitrary fresh sandbox tenant keys synchronously.
 
 ---
 
 ## 300-Conversation Offline Benchmark & Unit Economics
 
-Evaluated via `eval/run_eval.py` against all 300 multilingual pilot conversations (`Vertex AI gemini-3.5-flash-lite`, zero-leak multilingual PII spy checking stored phones, names, addresses, and typed ASCII/Devanagari/Tamil mobile numbers):
+Evaluated via `eval/run_eval.py` against all 300 multilingual pilot conversations (`Vertex AI gemini-3.5-flash-lite`, plus `data/pii_multilingual_eval_samples.jsonl` and a zero-leak multilingual PII spy scanning stored phones, names, addresses, typed ASCII/Devanagari/Tamil mobile numbers, and EN/HI/TA house/street addresses):
 
 | Metric | Result | Target |
 | :--- | :--- | :--- |
@@ -39,16 +39,16 @@ Evaluated via `eval/run_eval.py` against all 300 multilingual pilot conversation
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
 | **M1** | Discovery note (`docs/discovery.md`) | Complete |
-| **M2** | Resilient TMS client: per-key 24 RPM rate limiter, backoff/jitter, non-JSON guard, cross-action versioned `Idempotency-Key` outbox, stale-write superseding, per-item savepoint poller | Complete |
-| **M3** | Multilingual AI agent (`en`, `hinglish`, `hi`, `ta`): 2-step propose-then-confirm, Sunday + same-day IST slot cutoffs, live pincode serviceability, graceful LLM outage fallback | Complete |
-| **M4** | Per-shipment audit timeline, outbox inspection, server-derived actor identity, audited opt-out undo, multi-attempt NDR reopening | Complete |
-| **M5** | Authenticated Ops Desk: KPI ribbon, SQL-paged queue with offset "Load More", human takeover & hand-back, sticky 60s `POST` phone reveal, draft resets on AWB switch, URL routing (`/analytics`, `/brands`, `/simulator`), mobile-responsive layout | Complete |
-| **M6** | Hard `STOP` / opt-out (local-first lock + emoji/Indic recall + delivery-instruction precision), multilingual PII masking (ASCII/Devanagari/Tamil), strict no-promise guard | Complete |
-| **G1** | Live token & INR unit-economics dashboard + dynamic `eval_report.json` loader | Complete |
-| **G2** | Per-brand rescue policies (tone, strict enum actions/languages, support contact) | Complete |
+| **M2** | Resilient TMS client: per-key 24 RPM rate limiter, backoff/jitter, non-JSON guard, cross-action versioned `Idempotency-Key` outbox, stale-write superseding, `rejected` 4xx handling, savepoint poller with DB-persisted cursor (`poller_state`) | Complete |
+| **M3** | Multilingual AI agent (`en`, `hinglish`, `hi`, `ta`): 2-step propose-then-confirm, Sunday + same-day IST slot cutoffs, live pincode serviceability, bounded LLM timeouts (10s/15s), graceful LLM outage fallback | Complete |
+| **M4** | Per-shipment audit timeline, centralized state machine, outbox inspection, server-derived actor identity, audited opt-out undo (`ops_admin`), multi-attempt NDR reopening | Complete |
+| **M5** | Authenticated Ops Desk: modular 3-pane workspace with CLS loading skeletons, per-source error/stale banners, SQL-paged queue with offset "Load More", human takeover & hand-back, sticky 60s `POST` phone reveal, opt-out action locks, client-side IST slot cutoffs, Back/Forward history sync, URL routing (`/analytics`, `/brands`, `/simulator`), mobile-responsive layout | Complete |
+| **M6** | Hard `STOP` / opt-out (local-first lock + emoji/Indic recall + delivery-instruction precision + `closed_abuse` support), multilingual PII masking (ASCII/Devanagari/Tamil phones & EN/HI/TA addresses), strict clause-level no-promise guard | Complete |
+| **G1** | Live token & INR unit-economics dashboard (Postgres `percentile_cont(0.5)` median) + dynamic `eval_report.json` loader | Complete |
+| **G2** | Per-brand rescue policies (canonical tones, strict enum actions/languages, support contact, per-brand `auto_outreach_enabled` toggle honoring IST quiet hours) | Complete |
 | **Bonus 1** | Simulated outbound multilingual voice script preview (Browser Web Speech TTS, explicitly labeled as simulated, blocked on `STOP`) | Complete |
-| **Bonus 2** | Automatic no-reply reminder (max 1/1 atomic lock) + ops escalation + automatic failed-outbox retry sweep | Complete |
-| **Bonus 3** | Header-authenticated TMS webhook ingestion (`X-Webhook-Secret`, strict `422` validation) | Complete |
+| **Bonus 2** | Automatic no-reply reminder (max 1/1 atomic lock) + ops escalation + automatic failed-outbox retry sweep + 48h grace-TTL credential purge | Complete |
+| **Bonus 3** | Header-authenticated TMS webhook ingestion (`X-Webhook-Secret`, strict `422` validation, optional per-brand auto-outreach) | Complete |
 
 ---
 
@@ -56,9 +56,8 @@ Evaluated via `eval/run_eval.py` against all 300 multilingual pilot conversation
 
 ### Prerequisites
 - Python 3.12+, Node.js 22+
-- A sandbox `TMS_API_KEY` from `POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants`
+- A sandbox `TMS_API_KEY` from `POST [https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants](https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants)`
 - Vertex AI ADC (`gcloud auth application-default login`) or `GEMINI_API_KEY` (and optional `NVIDIA_NIM_API_KEY` fallback)
-- Optional: unzip the pilot pack into `data/` before running `eval/run_eval.py`
 
 ### 1. Backend (FastAPI + Alembic + Pytest)
 ```bash
@@ -71,28 +70,40 @@ alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-Run quality & test suite (30 tests, 80% branch coverage, 0 ruff/mypy errors):
+Run quality, security, and test gates (**45 tests, 82.62% branch coverage**, 0 ruff/mypy/bandit/pip-audit issues):
 ```bash
-ruff check backend/app backend/tests eval/run_eval.py
+ruff check backend/app backend/tests backend/alembic eval/run_eval.py
 PYTHONPATH=backend mypy backend/app --ignore-missing-imports
-pytest backend/tests --cov=app --cov-branch --cov-report=term-missing
+bandit -r backend/app -ll -q
+pip-audit -r backend/requirements.txt
+pytest backend/tests --cov=app --cov-branch --cov-fail-under=80 --cov-report=term-missing
 ```
 
-### 2. Frontend (Next.js + Vitest)
+### 2. Frontend (Next.js 16 + Vitest + React Testing Library)
 ```bash
 cd frontend
 npm ci --legacy-peer-deps
-npm test
-npx tsc --noEmit && npm run lint && npm run build
+npm audit --audit-level=high
+npx tsc --noEmit && npm run lint && npm test && npm run build
 npm run dev
 ```
 
-### 3. Automated Eval Contract
+Optional headless browser smoke test (verifies login gate, simulator tab, `/analytics` redirect, nonce CSP headers, and 390×844 mobile viewport):
+```bash
+BASE_URL=http://127.0.0.1:3000 node frontend/e2e/smoke.mjs
+```
+
+### 3. Production Deployment & Migration Notes
+- Docker builds install exact pinned runtime versions from `backend/requirements.lock` and bundle `alembic/` migrations.
+- In `ENVIRONMENT=production`, startup enforces strong `APP_SECRET_KEY` (≥32 chars) and non-default `OPS_ADMIN_PASSWORD` (≥12 chars), and skips `Base.metadata.create_all`. Run `alembic upgrade head` in a pre-deploy step (if upgrading an older pilot DB originally created via `create_all`, run `alembic stamp 0001_initial && alembic upgrade head` once).
+- For demo/grading deployments, explicitly set `ENABLE_EVAL_HOOKS=true` and `ENABLE_SANDBOX_SIMULATOR=true`.
+
+### 4. Automated Eval Contract
 - `POST /api/eval/conversations` `{"awb": "...", "tms_api_key": "..."}` → `{"conversation_id": "...", "messages": [{"text": "..."}]}`
 - `POST /api/eval/conversations/{conversation_id}/messages` `{"text": "..."}` → `{"messages": [{"text": "..."}]}` (synchronous TMS write-back before HTTP 200)
 
 ---
 
 ## AI Usage Log
-- **Tools used:** Gemini (architecture, backend/frontend implementation, security hardening, and test generation) + Claude Code (read-only 46-item application & browser audit on commit `457f3f0`).
-- **Engineering verification:** All 46 audit findings were systematically triaged and remediated with regression tests (30 backend pytest tests at 80% branch coverage, 3 Vitest frontend tests, 0 ruff/mypy/tsc/eslint errors, Alembic initial migration, GitHub Actions CI, and live Cloud Run + Vercel production verification).
+- **Tools used:** Gemini (architecture, backend/frontend implementation, modular refactoring, security hardening, and test generation) + Claude Code (read-only 46-item application & browser audit).
+- **Engineering verification:** All 46 audit findings (`AUD-01`–`AUD-46`) were remediated and verified across 45 backend pytest tests (82.62% branch coverage), 8 frontend Vitest + React Testing Library tests, strict `mypy` (`check_untyped_defs = true`), `ruff`, `bandit`, `pip-audit`, `npm audit`, `tsc`, `eslint`, Next.js 16 nonce-CSP production build, Alembic `0001_initial` → `0002_phase3_schema` round-trip verification, pinned `backend/requirements.lock`, and GitHub Actions CI gates.

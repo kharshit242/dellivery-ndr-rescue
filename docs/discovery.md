@@ -30,11 +30,11 @@ Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first deliv
 - Resilient TMS integration: 50/page polling + authenticated webhook ingestion, per-key rate limiting (≤24 RPM), backoff retries, non-JSON 2xx rejection, and crash-safe `tms_outbox` `Idempotency-Key` writes with automatic retry sweeps.
 - Hybrid multilingual agent (English, Hinglish, Hindi Devanagari, Tamil) covering re-attempt slots (today to +3 days IST, no Sundays), address updates (house no + landmark + live pincode check), prepaid link switching, and confirmed RTOs.
 - Mandatory 2-step confirmation before TMS mutations; atomic max-1 reminder; local-first `STOP` opt-out; polite closure on abuse; pre-LLM PII masking and concept-level no-promise guard.
-- Live Ops Console (queue, filters, timeline, human takeover, brand-policy-enforced manual overrides, outbound voice fallback, KPIs) + per-brand configuration + 300-conversation eval harness.
+- Live Ops Console with Ops authentication, role-based access control (`ops_admin` / `ops_agent`), server-side logout revocation, fail-closed tenant isolation, `MultiFernet` credential encryption at rest, audited phone reveal, queue/filters, timeline, human takeover, brand-policy-enforced manual overrides, simulated voice preview, KPIs, per-brand configuration (including per-brand auto-outreach), and 300-conversation eval harness.
 
 **Out of Scope**
 - Official Meta WhatsApp Business API template approval / TRAI DLT telecom onboarding (simulated via WhatsApp-style web chat and browser voice playback for the 5-day pilot).
-- Ops SSO/RBAC login wall (intentionally omitted in the pilot so evaluators can test incognito; pre-production requirement before live PII access).
+- Enterprise SAML/OIDC SSO identity provider integration (pilot uses signed per-agent credentials via `OPS_USERS_JSON` / admin account; IdP SSO integrates post-pilot).
 - Issuing refunds, discounts, partial cancellations, payment reconciliation, Sunday deliveries, or courier beat optimization.
 
 ## 5. Key Assumptions
@@ -52,7 +52,7 @@ Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first deliv
 | **LLM hallucinating dates, pincodes, or discounts** | Bad schedules or brand chargebacks | Deterministic IST Sunday validator, live TMS pincode check, 2-step confirmation gate, and clause-level concept/refusal no-promise blocker. |
 | **Concurrent reminders or unauthorized webhooks** | Customer spam or spoofed NDRs | Atomic SQL `WHERE reminder_sent_at IS NULL` claim + takeover block; constant-time `X-Webhook-Secret` validation on `/api/webhooks/tms`. |
 
-
 ## Sandbox Operational Notes
-- **Auto-outreach toggle (`AUTO_START_OUTREACH`):** Defaults to `false` in the shared pilot sandbox so polling does not flood synthetic NDRs automatically; operators trigger outreach on demand from Ops Desk or enable `AUTO_START_OUTREACH=true` (with IST quiet-hours guard `21:00–09:00`) for production brands.
+- **Auto-outreach controls (`AUTO_START_OUTREACH` + per-brand `auto_outreach_enabled`):** Both default to `false` so polling/webhooks do not flood synthetic NDRs automatically; operators trigger outreach on demand from Ops Desk or enable global/per-brand auto-outreach (both respecting IST quiet hours `21:00–09:00` and `STOP` opt-outs).
+- **Secure-by-default flags:** `ENABLE_EVAL_HOOKS` and `ENABLE_SANDBOX_SIMULATOR` default to `false` in code and are explicitly opted into on demo/grading deployments.
 - **Voice Preview:** Bonus outbound voice escalation generates 4-language scripts and previews audio via Browser Web Speech TTS (`simulated: true`), explicitly labeled in UI and audit timelines until Exotel/Twilio telephony is wired.

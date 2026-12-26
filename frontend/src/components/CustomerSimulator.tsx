@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
   ChatMessage,
   formatISTTime,
   formatLanguageLabel,
@@ -51,6 +52,7 @@ interface Props {
   activeAwb: string | null;
   isOpsAuthenticated?: boolean;
   onSelectConv: (convId: string, awb: string) => void;
+  onClearConv?: () => void;
 }
 
 export default function CustomerSimulator({
@@ -58,12 +60,14 @@ export default function CustomerSimulator({
   activeAwb,
   isOpsAuthenticated = false,
   onSelectConv,
+  onClearConv,
 }: Props) {
   const [customers, setCustomers] = useState<ShipmentSummary[]>([]);
   const [totalCustomers, setTotalCustomers] = useState(0);
   const [customerSearch, setCustomerSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [loadingCustomers, setLoadingCustomers] = useState(false);
+  const [loadingMoreCustomers, setLoadingMoreCustomers] = useState(false);
   const [switchingAwb, setSwitchingAwb] = useState<string | null>(null);
 
   const [reasonCode, setReasonCode] = useState("ADDRESS_ISSUE");
@@ -83,6 +87,7 @@ export default function CustomerSimulator({
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
 
   const sendingRef = useRef(false);
   const tempSeqRef = useRef(0);
@@ -155,10 +160,32 @@ export default function CustomerSimulator({
     };
   }, [debouncedSearch, isOpsAuthenticated]);
 
+  const handleLoadMoreCustomers = async () => {
+    if (!isOpsAuthenticated || loadingMoreCustomers || customers.length >= totalCustomers) return;
+    setLoadingMoreCustomers(true);
+    try {
+      const res = await api.listShipments({
+        limit: "100",
+        offset: String(customers.length),
+        ...(debouncedSearch ? { q: debouncedSearch } : {}),
+      });
+      setCustomers((prev) => {
+        const seen = new Set(prev.map((x) => x.awb));
+        return [...prev, ...res.items.filter((x) => !seen.has(x.awb))];
+      });
+      setTotalCustomers(res.total_matching ?? totalCustomers);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load more customers.");
+    } finally {
+      setLoadingMoreCustomers(false);
+    }
+  };
+
   const loadThread = useCallback(async (convId: string, force = false) => {
     if (!force && sendingRef.current) return;
     const data = await api.getChatThread(convId);
     if (!force && sendingRef.current) return;
+    setPollWarning(null);
     setMessages(data.messages);
     setMeta({
       brand: data.brand,
@@ -178,6 +205,7 @@ export default function CustomerSimulator({
       .then((data) => {
         if (cancelled) return;
         setError(null);
+        setPollWarning(null);
         setMessages(data.messages);
         setMeta({
           brand: data.brand,
@@ -189,21 +217,40 @@ export default function CustomerSimulator({
         });
       })
       .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Failed to load chat thread.");
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+          setMessages([]);
+          setMeta(null);
+          onClearConv?.();
+          setError("Previous chat session expired or was not found. Mint a fresh sandbox NDR to continue.");
+          return;
         }
+        setError(err instanceof Error ? err.message : "Failed to load chat thread.");
       });
 
     const t = setInterval(() => {
       if (!sendingRef.current) {
-        loadThread(activeConvId).catch(() => {});
+        loadThread(activeConvId).catch((err) => {
+          if (cancelled) return;
+          if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+            onClearConv?.();
+            setPollWarning(null);
+            setError("Chat session expired. Mint a new sandbox NDR or sign in as Ops to resume.");
+            return;
+          }
+          setPollWarning(
+            err instanceof Error
+              ? `Live refresh failed: ${err.message} (showing cached messages)`
+              : "Live refresh failed (showing cached messages)."
+          );
+        });
       }
     }, 3500);
     return () => {
       cancelled = true;
       clearInterval(t);
     };
-  }, [activeConvId, loadThread]);
+  }, [activeConvId, loadThread, onClearConv]);
 
   // Smart container-only scroll: never hijacks page or jumps while reading history (AUD-24)
   useEffect(() => {
@@ -367,9 +414,23 @@ export default function CustomerSimulator({
                 </option>
               ))}
             </select>
-            <p className="text-[10px] text-[#A1A1AA]">
-              Resumes active chats or starts AI outreach automatically for pending shipments.
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[10px] text-[#A1A1AA]">
+                Resumes active chats or starts AI outreach automatically for pending shipments.
+              </p>
+              {customers.length < totalCustomers && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreCustomers}
+                  disabled={loadingMoreCustomers}
+                  className="shrink-0 rounded border border-[#27272A] bg-[#09090B] px-2 py-1 text-[10px] font-semibold text-[#F4F4F5] hover:bg-[#27272A] disabled:opacity-50 min-h-[28px]"
+                >
+                  {loadingMoreCustomers
+                    ? "Loading…"
+                    : `Load More (+${Math.min(100, totalCustomers - customers.length)})`}
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="rounded-xl border border-[#27272A] bg-[#18181B] p-3.5 text-xs text-[#A1A1AA] flex items-start gap-2.5">
@@ -519,13 +580,28 @@ export default function CustomerSimulator({
             )}
           </div>
 
-          {error && (
+          {(error || pollWarning) && (
             <div
               role="alert"
-              className="shrink-0 flex items-center gap-2 border-b border-[rgba(244,63,94,0.3)] bg-[rgba(244,63,94,0.12)] px-4 py-2 text-xs text-[#FDA4AF]"
+              className="shrink-0 flex items-center justify-between gap-2 border-b border-[rgba(244,63,94,0.3)] bg-[rgba(244,63,94,0.12)] px-4 py-2 text-xs text-[#FDA4AF]"
             >
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-              <span>{error}</span>
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>{error || pollWarning}</span>
+              </div>
+              {activeConvId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadThread(activeConvId, true).catch((err) => {
+                      setError(err instanceof Error ? err.message : "Retry failed.");
+                    });
+                  }}
+                  className="shrink-0 rounded border border-[rgba(244,63,94,0.4)] px-2 py-0.5 text-[11px] font-medium text-[#FAFAFA] hover:bg-[rgba(244,63,94,0.2)] min-h-[26px]"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
 

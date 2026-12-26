@@ -25,41 +25,54 @@ export default function AnalyticsView({ onBackToOps }: Props) {
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [evalError, setEvalError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const [m, rep] = await Promise.all([
-        api.getMetrics(),
-        api.getEvalReport().catch(() => null),
-      ]);
-      setMetrics(m);
-      if (rep && rep.total_conversations) setEvalReport(rep);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load live analytics.");
-    } finally {
-      setLoading(false);
+    setEvalError(null);
+    const [mRes, repRes] = await Promise.allSettled([
+      api.getMetrics(),
+      api.getEvalReport(),
+    ]);
+    if (mRes.status === "fulfilled") {
+      setMetrics(mRes.value);
+    } else {
+      setError(mRes.reason instanceof Error ? mRes.reason.message : "Failed to load live analytics.");
     }
+    if (repRes.status === "fulfilled") {
+      if (repRes.value && repRes.value.total_conversations) {
+        setEvalReport(repRes.value);
+      }
+    } else {
+      setEvalError(
+        repRes.reason instanceof Error ? repRes.reason.message : "Failed to load offline eval report."
+      );
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      api.getMetrics(),
-      api.getEvalReport().catch(() => null),
-    ])
-      .then(([m, rep]) => {
-        if (cancelled) return;
-        setMetrics(m);
-        if (rep && rep.total_conversations) setEvalReport(rep);
+    Promise.allSettled([api.getMetrics(), api.getEvalReport()]).then(([mRes, repRes]) => {
+      if (cancelled) return;
+      if (mRes.status === "fulfilled") {
+        setMetrics(mRes.value);
         setError(null);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Failed to load live analytics.");
+      } else {
+        setError(mRes.reason instanceof Error ? mRes.reason.message : "Failed to load live analytics.");
+      }
+      if (repRes.status === "fulfilled") {
+        if (repRes.value && repRes.value.total_conversations) {
+          setEvalReport(repRes.value);
         }
-      });
+        setEvalError(null);
+      } else {
+        setEvalError(
+          repRes.reason instanceof Error ? repRes.reason.message : "Failed to load offline eval report."
+        );
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -139,10 +152,14 @@ export default function AnalyticsView({ onBackToOps }: Props) {
             <div className="font-semibold text-[#FAFAFA]">
               {evalReport?.total_conversations
                 ? `Offline Eval Report (eval_report.json): ${evalReport.accuracy_pct}% Accuracy (${evalReport.passed} / ${evalReport.total_conversations})`
+                : evalError
+                ? "Offline Eval Report unavailable"
                 : "Offline Eval Report: Run eval/run_eval.py to generate eval_report.json"}
             </div>
-            <div className="text-[11px] text-[#A1A1AA]">
-              {evalReport?.by_language
+            <div className={`text-[11px] ${evalError ? "text-[#FDA4AF]" : "text-[#A1A1AA]"}`}>
+              {evalError
+                ? `${evalError} — Click Refresh to retry.`
+                : evalReport?.by_language
                 ? `${evalReport.model || "Gemini"} · ` +
                   Object.entries(evalReport.by_language)
                     .map(([k, v]) => `${k.toUpperCase()} ${v.accuracy_pct}%`)

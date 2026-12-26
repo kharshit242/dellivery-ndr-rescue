@@ -25,6 +25,7 @@ import {
 import {
   api,
   ChatMessage,
+  DeliverySlot,
   formatActionLabel,
   formatDuration,
   formatISODateShort,
@@ -33,10 +34,14 @@ import {
   formatReason,
   formatRelativeTime,
   formatTone,
+  getAvailableIstSlotsForDate,
+  getDefaultIstReattemptDate,
+  getIstReattemptBounds,
   humanizeTimelineEvent,
   OpsMetrics,
   ShipmentDetail,
   ShipmentSummary,
+  validateIstReattemptInput,
   VoiceCallResponse,
 } from "@/lib/api";
 
@@ -73,31 +78,6 @@ function getTimelineDotColor(
   return DOT_COLORS[tone];
 }
 
-function getDefaultIstReattemptDate(): string {
-  const now = new Date();
-  for (let offset = 1; offset <= 3; offset++) {
-    const candidate = new Date(now.getTime() + offset * 86400000);
-    const weekday = new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Kolkata",
-      weekday: "short",
-    }).format(candidate);
-    if (weekday !== "Sun") {
-      return new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Kolkata",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-      }).format(candidate);
-    }
-  }
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(now.getTime() + 86400000));
-}
-
 const PAGE_SIZE = 50;
 const LOAD_MORE_STEP = 100;
 const PHONE_REVEAL_TTL_MS = 60_000;
@@ -112,8 +92,13 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const [totalMatching, setTotalMatching] = useState(0);
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [apiError, setApiError] = useState<string | null>(null);
-  const [staleData, setStaleData] = useState(false);
+  // Split error/stale states per data source so one succeeding never masks another's failure (AUD-16)
+  const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [metricsStale, setMetricsStale] = useState(false);
+  const [queueStale, setQueueStale] = useState(false);
+  const [detailStale, setDetailStale] = useState(false);
 
   const [selectedAwb, setSelectedAwb] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
@@ -180,10 +165,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     try {
       const m = await api.getMetrics();
       setMetrics(m);
-      setStaleData(false);
+      setMetricsError(null);
+      setMetricsStale(false);
     } catch (err) {
-      setStaleData(true);
-      setApiError(err instanceof Error ? err.message : "Failed to load KPI metrics.");
+      setMetricsStale(true);
+      setMetricsError(err instanceof Error ? err.message : "Failed to load KPI metrics.");
     }
   }, []);
 
@@ -210,11 +196,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         });
         setTotalMatching(list.total_matching ?? list.count);
         setSelectedAwb((prev) => prev ?? (list.items.length > 0 ? list.items[0].awb : null));
-        setApiError(null);
-        setStaleData(false);
+        setQueueError(null);
+        setQueueStale(false);
       } catch (err) {
-        setStaleData(true);
-        setApiError(err instanceof Error ? err.message : "Failed to load shipment queue.");
+        setQueueStale(true);
+        setQueueError(err instanceof Error ? err.message : "Failed to load shipment queue.");
       } finally {
         setInitialLoading(false);
       }
@@ -232,10 +218,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       const d = await api.getShipmentDetail(awb);
       if (!force && sendingRef.current) return;
       setDetail(d);
+      setDetailError(null);
+      setDetailStale(false);
     } catch (err) {
-      if (force) {
-        setApiError(err instanceof Error ? err.message : `Failed to load shipment ${awb}.`);
-      }
+      setDetailStale(true);
+      setDetailError(err instanceof Error ? err.message : `Failed to load shipment ${awb}.`);
     }
   }, []);
 
@@ -246,13 +233,14 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       .then((m) => {
         if (!cancelled) {
           setMetrics(m);
-          setStaleData(false);
+          setMetricsError(null);
+          setMetricsStale(false);
         }
       })
       .catch((err) => {
         if (!cancelled) {
-          setStaleData(true);
-          setApiError(err instanceof Error ? err.message : "Failed to load KPI metrics.");
+          setMetricsStale(true);
+          setMetricsError(err instanceof Error ? err.message : "Failed to load KPI metrics.");
         }
       });
     return () => {
@@ -278,13 +266,13 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         setShipments(list.items);
         setTotalMatching(list.total_matching ?? list.count);
         setSelectedAwb((prev) => prev ?? (list.items.length > 0 ? list.items[0].awb : null));
-        setApiError(null);
-        setStaleData(false);
+        setQueueError(null);
+        setQueueStale(false);
       })
       .catch((err) => {
         if (cancelled) return;
-        setStaleData(true);
-        setApiError(err instanceof Error ? err.message : "Failed to load shipment queue.");
+        setQueueStale(true);
+        setQueueError(err instanceof Error ? err.message : "Failed to load shipment queue.");
       })
       .finally(() => {
         if (!cancelled) setInitialLoading(false);
@@ -300,17 +288,30 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     api
       .getShipmentDetail(selectedAwb)
       .then((d) => {
-        if (!cancelled) setDetail(d);
+        if (!cancelled) {
+          setDetail(d);
+          setDetailError(null);
+          setDetailStale(false);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
-          setApiError(err instanceof Error ? err.message : `Failed to load shipment ${selectedAwb}.`);
+          setDetailStale(true);
+          setDetailError(err instanceof Error ? err.message : `Failed to load shipment ${selectedAwb}.`);
         }
       });
     return () => {
       cancelled = true;
     };
   }, [selectedAwb]);
+
+  // Clear pending phone-reveal TTL timers on unmount (AUD-25)
+  useEffect(() => {
+    const timers = revealTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((t) => clearTimeout(t));
+    };
+  }, []);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -364,17 +365,35 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         setMoreMenuOpen(false);
       }
     };
+    // Sync selected shipment & reset drafts on browser Back/Forward (AUD-31)
+    const handlePopState = () => {
+      const nextAwb = new URLSearchParams(window.location.search).get("awb");
+      setSelectedAwb(nextAwb);
+      setChatInput("");
+      setManualLine1("");
+      setManualLandmark("");
+      setManualPincode("");
+      setManualError(null);
+      setManualAction("reattempt");
+      setManualDate(getDefaultIstReattemptDate());
+      setVoiceCall(null);
+      setConfirmRtoArmed(false);
+      setMoreMenuOpen(false);
+    };
     document.addEventListener("mousedown", handleClick);
     document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("popstate", handlePopState);
     return () => {
       document.removeEventListener("mousedown", handleClick);
       document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("popstate", handlePopState);
     };
   }, []);
 
   // Reset all per-shipment drafts on selection to prevent wrong-customer actions (AUD-12, AUD-31)
   const handleSelectShipment = (awb: string) => {
-    if (awb !== selectedAwb) {
+    const changed = awb !== selectedAwb;
+    if (changed) {
       setChatInput("");
       setManualLine1("");
       setManualLandmark("");
@@ -389,9 +408,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     setMoreMenuOpen(false);
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
+      const prevUrlAwb = params.get("awb");
       params.set("tab", "ops");
       params.set("awb", awb);
-      window.history.replaceState({}, "", `${window.location.pathname}?${params.toString()}`);
+      const nextUrl = `${window.location.pathname}?${params.toString()}`;
+      if (prevUrlAwb && prevUrlAwb !== awb) {
+        window.history.pushState({ tab: "ops", awb }, "", nextUrl);
+      } else {
+        window.history.replaceState({ tab: "ops", awb }, "", nextUrl);
+      }
     }
   };
 
@@ -399,7 +424,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const handleLoadMore = async () => {
     if (loadingMore || shipments.length >= totalMatching) return;
     setLoadingMore(true);
-    setApiError(null);
+    setQueueError(null);
     try {
       const list = await api.listShipments({
         status: statusFilter,
@@ -418,7 +443,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
       });
       setTotalMatching(list.total_matching ?? totalMatching);
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : "Failed to load more shipments.");
+      setQueueError(err instanceof Error ? err.message : "Failed to load more shipments.");
     } finally {
       setLoadingMore(false);
     }
@@ -588,9 +613,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
     if (!detail) return;
     setManualError(null);
 
+    if (isOptedOut && manualAction !== "rto") {
+      setManualError("Customer opted out (STOP). Reverse opt-out before scheduling delivery actions.");
+      return;
+    }
+
     if (manualAction === "reattempt") {
-      if (!manualDate) {
-        setManualError("Please choose a re-attempt date.");
+      const dateErr = validateIstReattemptInput(manualDate, manualSlot);
+      if (dateErr) {
+        setManualError(dateErr);
         return;
       }
     } else if (manualAction === "address_update") {
@@ -827,6 +858,13 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
   const lowSample = (metrics?.resolved ?? 0) < 5;
   const uncontactedCount =
     metrics?.uncontacted ?? Math.max(0, (metrics?.total_shipments ?? 0) - (metrics?.contacted ?? 0));
+  const combinedErrors = Array.from(
+    new Set([metricsError, queueError, detailError].filter((e): e is string => Boolean(e)))
+  );
+  const anyStale = metricsStale || queueStale || detailStale;
+  const dateBounds = getIstReattemptBounds();
+  const availableSlotsForManualDate = getAvailableIstSlotsForDate(manualDate);
+  const showDetailSkeleton = !detail && (initialLoading || Boolean(selectedAwb));
 
   const manualCtaText: Record<typeof manualAction, string> = {
     reattempt: "Schedule Re-attempt",
@@ -843,8 +881,8 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         </div>
       )}
 
-      {/* Slim 1-Line KPI Metrics Ribbon (~36px) */}
-      <div className="shrink-0 border-b border-[#27272A] bg-[#09090B] px-4 py-1.5">
+      {/* Slim 1-Line KPI Metrics Ribbon (~36px, reserved height prevents CLS — AUD-29, AUD-44) */}
+      <div className="shrink-0 min-h-[36px] border-b border-[#27272A] bg-[#09090B] px-4 py-1.5">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <RibbonMetric
@@ -870,11 +908,11 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
             />
             <span className="text-[#27272A]">·</span>
             <RibbonMetric
-              label="Rescued"
+              label="Booked Rescue"
               value={(metrics?.resolved ?? 0) > 0 ? `${metrics?.rescued_pct ?? 0}%` : "—"}
               badge={lowSample ? "low n" : undefined}
               valueClass="text-[#34D399]"
-              title={`${metrics?.rescued ?? 0} of ${metrics?.resolved ?? 0} resolved · ${metrics?.escalated ?? 0} escalated`}
+              title={`${metrics?.rescued_booked ?? metrics?.rescued ?? 0} booked of ${metrics?.resolved ?? 0} resolved (${metrics?.rescue_rate_incl_escalated_pct ?? 0}% incl. ${metrics?.escalated ?? 0} escalated)`}
               active={statusFilter === "rescued"}
               onClick={() => {
                 setContactFilter("all");
@@ -892,23 +930,23 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
             />
             <span className="text-[#27272A]">·</span>
             <RibbonMetric
-              label="₹/Rescue"
+              label="₹/Booked"
               value={`₹${(metrics?.cost_per_rescued_inr ?? 0).toFixed(2)}`}
-              title={`LLM ₹${(metrics?.llm_cost_per_rescued_inr ?? 0).toFixed(3)} + WhatsApp est. ₹0.12/conv · Cap ₹10`}
+              title={`LLM ₹${(metrics?.llm_cost_per_rescued_inr ?? 0).toFixed(3)} + WhatsApp est. ₹0.12/conv per booked rescue · Cap ₹10`}
             />
             <span className="text-[#27272A]">·</span>
             <RibbonMetric
-              label="RTO Saved"
+              label="Est. RTO Saved"
               value={`₹${(metrics?.estimated_rto_savings_inr ?? 0).toLocaleString("en-IN")}`}
               valueClass="text-[#34D399]"
-              title="Estimated return freight saved at ₹175 avg per rescued shipment"
+              title="Estimated return freight saved at ₹175 avg per booked rescue"
             />
           </div>
         </div>
       </div>
 
       {/* 3-Pane Full-Height Workspace */}
-      {apiError && (
+      {combinedErrors.length > 0 && (
         <div
           role="alert"
           className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[rgba(244,63,94,0.35)] bg-[rgba(244,63,94,0.12)] px-4 py-2 text-xs text-[#FDA4AF]"
@@ -916,14 +954,19 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
-              {apiError}
-              {staleData && shipments.length > 0 ? " (Showing cached data)" : ""}
+              {combinedErrors.join(" · ")}
+              {anyStale && (shipments.length > 0 || metrics !== null || detail !== null)
+                ? " (Showing cached data)"
+                : ""}
             </span>
           </div>
           <button
             type="button"
-            onClick={() => loadListAndMetrics()}
-            className="rounded border border-[rgba(244,63,94,0.4)] px-2.5 py-0.5 text-[11px] font-semibold text-[#FAFAFA] hover:bg-[rgba(244,63,94,0.2)] min-h-[26px]"
+            onClick={() => {
+              void loadListAndMetrics();
+              if (selectedAwb) void loadDetail(selectedAwb, true);
+            }}
+            className="rounded border border-[rgba(244,63,94,0.4)] px-2.5 py-0.5 text-[11px] font-semibold text-[#FAFAFA] hover:bg-[rgba(244,63,94,0.2)] min-h-[28px]"
           >
             Retry
           </button>
@@ -949,8 +992,10 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               <button
                 type="button"
                 onClick={() => setFilterOpen((o) => !o)}
+                aria-label="Filter shipment queue"
+                aria-expanded={filterOpen}
                 title="Filter queue"
-                className={`relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
+                className={`relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition ${
                   filterOpen || activeFilterCount > 0
                     ? "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
                     : "border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
@@ -968,12 +1013,13 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                 type="button"
                 onClick={handleSyncNow}
                 disabled={syncing}
+                aria-label="Sync latest NDRs from TMS"
                 title={
                   lastSyncedAt
                     ? `Pull Latest 50 from TMS (last synced ${formatISTTime(lastSyncedAt)})`
                     : "Pull Latest 50 from TMS"
                 }
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA] disabled:opacity-40 transition"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA] disabled:opacity-40 transition"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin text-[#14B8A6]" : ""}`} />
               </button>
@@ -994,15 +1040,16 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                           setReasonFilter("all");
                           setLangFilter("all");
                         }}
-                        className="text-[11px] font-medium text-[#14B8A6] hover:text-[#2DD4BF]"
+                        className="inline-flex min-h-[28px] items-center rounded px-2 text-[11px] font-medium text-[#14B8A6] hover:bg-[#27272A] hover:text-[#2DD4BF]"
                       >
                         Reset
                       </button>
                     )}
                     <button
                       type="button"
+                      aria-label="Close filter popover"
                       onClick={() => setFilterOpen(false)}
-                      className="text-[#A1A1AA] hover:text-[#FAFAFA]"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -1073,11 +1120,31 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
             )}
           </div>
 
-          {/* Queue Cards */}
+          {/* Queue Cards (with reserved-height loading skeletons — AUD-29) */}
           <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#1F1F23]">
-            {shipments.length === 0 && (
+            {initialLoading && shipments.length === 0 && (
+              <div aria-busy="true" aria-label="Loading shipment queue" className="divide-y divide-[#1F1F23]">
+                {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                  <div key={n} className="px-3 py-3 space-y-2 animate-pulse">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="h-3 w-24 rounded bg-[#27272A]" />
+                      <div className="h-4 w-14 rounded bg-[#18181B]" />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="h-2.5 w-20 rounded bg-[#18181B]" />
+                      <div className="h-2.5 w-16 rounded bg-[#18181B]" />
+                    </div>
+                    <div className="h-2 w-28 rounded bg-[#18181B]" />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {!initialLoading && shipments.length === 0 && (
               <div className="p-5 text-center text-xs text-[#A1A1AA]">
-                {initialLoading ? "Loading shipments…" : apiError ? "Unable to load shipments. Click Retry above." : "No shipments match. Click the Sync icon above or clear filters."}
+                {queueError
+                  ? "Unable to load shipments. Click Retry above."
+                  : "No shipments match. Click the Sync icon above or clear filters."}
               </div>
             )}
 
@@ -1175,9 +1242,29 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         {/* CENTER PANE: Conversation Stream (flex-1 min-w-0) */}
         <section className="flex flex-1 min-w-0 flex-col bg-[#111216] min-h-[480px] lg:min-h-0">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-8 text-xs text-[#A1A1AA]">
-              Select a shipment from the queue to inspect conversation and take action.
-            </div>
+            showDetailSkeleton ? (
+              <div aria-busy="true" aria-label="Loading conversation" className="flex flex-1 flex-col animate-pulse">
+                <div className="shrink-0 flex items-center justify-between border-b border-[#27272A] px-4 py-3">
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-44 rounded bg-[#27272A]" />
+                    <div className="h-2.5 w-60 rounded bg-[#18181B]" />
+                  </div>
+                  <div className="h-7 w-28 rounded-md bg-[#18181B]" />
+                </div>
+                <div className="flex-1 p-4 space-y-4">
+                  <div className="ml-auto h-16 w-2/3 rounded-xl bg-[#18181B]" />
+                  <div className="mr-auto h-12 w-1/2 rounded-xl bg-[#141418]" />
+                  <div className="ml-auto h-14 w-3/5 rounded-xl bg-[#18181B]" />
+                </div>
+                <div className="shrink-0 border-t border-[#27272A] p-3">
+                  <div className="h-9 w-full rounded-lg bg-[#18181B]" />
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-8 text-xs text-[#A1A1AA]">
+                Select a shipment from the queue to inspect conversation and take action.
+              </div>
+            )
           ) : (
             <>
               {/* Single Merged Top Bar */}
@@ -1338,8 +1425,9 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                     </span>
                     <button
                       type="button"
+                      aria-label="Dismiss voice script preview"
                       onClick={() => setVoiceCall(null)}
-                      className="text-[#A1A1AA] hover:text-[#FAFAFA]"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -1471,9 +1559,27 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
         {/* RIGHT PANE: Full-Height 4-Tab Panel (w-[320px]) */}
         <aside className="flex flex-col border-t border-[#27272A] lg:w-[320px] lg:shrink-0 lg:border-t-0 lg:border-l lg:border-[#27272A] bg-[#09090B] min-h-[380px] lg:min-h-0">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-6 text-xs text-[#A1A1AA]">
-              Select a shipment to inspect details.
-            </div>
+            showDetailSkeleton ? (
+              <div aria-busy="true" aria-label="Loading shipment details" className="flex flex-1 flex-col animate-pulse">
+                <div className="grid grid-cols-4 gap-2 border-b border-[#27272A] p-2.5">
+                  {[1, 2, 3, 4].map((n) => (
+                    <div key={n} className="h-4 rounded bg-[#18181B]" />
+                  ))}
+                </div>
+                <div className="flex-1 p-3.5 space-y-3.5">
+                  {[1, 2, 3, 4].map((n) => (
+                    <div key={n} className="space-y-1.5">
+                      <div className="h-3 w-32 rounded bg-[#27272A]" />
+                      <div className="h-2.5 w-full rounded bg-[#18181B]" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-6 text-xs text-[#A1A1AA]">
+                Select a shipment to inspect details.
+              </div>
+            )
           ) : (
             <>
               {/* 4 Short Single-Line Tabs */}
@@ -1571,13 +1677,18 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={() =>
+                                  onClick={() => {
+                                    const awb = detail.shipment.awb;
+                                    if (revealTimersRef.current[awb]) {
+                                      clearTimeout(revealTimersRef.current[awb]);
+                                      delete revealTimersRef.current[awb];
+                                    }
                                     setRevealedPhones((prev) => {
                                       const next = { ...prev };
-                                      delete next[detail.shipment.awb];
+                                      delete next[awb];
                                       return next;
-                                    })
-                                  }
+                                    });
+                                  }}
                                   className="inline-flex items-center rounded border border-[#27272A] bg-[#18181B] px-2 py-1 font-sans text-[10px] font-medium text-[#A1A1AA] hover:text-[#FAFAFA] transition min-h-[26px]"
                                 >
                                   Hide
@@ -1645,6 +1756,15 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
               {/* TAB 3: Manual TMS Action */}
               {rightTab === "action" && (
                 <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs space-y-3">
+                  {isOptedOut && (
+                    <div
+                      role="note"
+                      className="rounded-md border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] p-2.5 text-[11px] text-[#FBBF24]"
+                    >
+                      Customer opted out (STOP). Delivery actions are locked — only RTO is permitted unless opt-out is reversed via the menu.
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-1.5">
                     {(
                       [
@@ -1653,25 +1773,30 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                         ["prepaid", "Switch to Prepaid"],
                         ["rto", "Confirm Return (RTO)"],
                       ] as const
-                    ).map(([act, label]) => (
-                      <button
-                        type="button"
-                        key={act}
-                        onClick={() => {
-                          setManualAction(act);
-                          setConfirmRtoArmed(false);
-                        }}
-                        className={`rounded-md border px-2 py-1.5 text-[11px] font-medium transition ${
-                          manualAction === act
-                            ? act === "rto"
-                              ? "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]"
-                              : "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
-                            : "border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                    ).map(([act, label]) => {
+                      const blockedByOptOut = isOptedOut && act !== "rto";
+                      return (
+                        <button
+                          type="button"
+                          key={act}
+                          disabled={blockedByOptOut}
+                          onClick={() => {
+                            setManualAction(act);
+                            setManualError(null);
+                            setConfirmRtoArmed(false);
+                          }}
+                          className={`rounded-md border px-2 py-1.5 text-[11px] font-medium transition min-h-[30px] disabled:cursor-not-allowed disabled:opacity-40 ${
+                            manualAction === act && !blockedByOptOut
+                              ? act === "rto"
+                                ? "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]"
+                                : "border-[rgba(20,184,166,0.28)] bg-[rgba(20,184,166,0.12)] text-[#2DD4BF]"
+                              : "border-[#27272A] bg-[#18181B] text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {manualAction === "reattempt" && (
@@ -1679,24 +1804,43 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                       <div className="flex gap-2">
                         <input
                           type="date"
+                          aria-label="Re-attempt delivery date"
+                          min={dateBounds.min}
+                          max={dateBounds.max}
                           value={manualDate}
-                          onChange={(e) => setManualDate(e.target.value)}
+                          onChange={(e) => {
+                            const nextDate = e.target.value;
+                            setManualDate(nextDate);
+                            setManualError(null);
+                            const open = getAvailableIstSlotsForDate(nextDate);
+                            if (open.length > 0 && !open.includes(manualSlot)) {
+                              setManualSlot(open[0]);
+                            }
+                          }}
                           className="flex-1 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] tabular-nums focus:border-[#14B8A6] focus:outline-none"
                         />
                         <select
+                          aria-label="Re-attempt delivery time slot"
                           value={manualSlot}
-                          onChange={(e) =>
-                            setManualSlot(e.target.value as "morning" | "afternoon" | "evening")
-                          }
+                          onChange={(e) => {
+                            setManualSlot(e.target.value as DeliverySlot);
+                            setManualError(null);
+                          }}
                           className="rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[#FAFAFA] focus:border-[#14B8A6] focus:outline-none"
                         >
-                          <option value="morning">Morning</option>
-                          <option value="afternoon">Afternoon</option>
-                          <option value="evening">Evening</option>
+                          {(["morning", "afternoon", "evening"] as const).map((slot) => {
+                            const passed = !availableSlotsForManualDate.includes(slot);
+                            const label = slot[0].toUpperCase() + slot.slice(1);
+                            return (
+                              <option key={slot} value={slot} disabled={passed}>
+                                {passed ? `${label} (Passed)` : label}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                       <p className="text-[11px] text-[#A1A1AA]">
-                        Today to +3 days, Mon–Sat only (Sundays are blocked).
+                        Today to +3 days IST, Mon–Sat only (Sundays &amp; passed same-day slots are blocked).
                       </p>
                     </div>
                   )}
@@ -1756,7 +1900,7 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                   <button
                     type="button"
                     onClick={handleManualAction}
-                    disabled={manualSubmitting}
+                    disabled={manualSubmitting || (isOptedOut && manualAction !== "rto")}
                     className={`w-full rounded-md py-2 font-semibold transition disabled:opacity-50 ${
                       manualAction === "rto"
                         ? "bg-[#E11D48] text-[#FAFAFA] hover:bg-[#F43F5E]"
@@ -1794,6 +1938,12 @@ export default function OpsConsole({ onOpenCustomerChat }: Props) {
                             className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tabular-nums ${
                               o.status === "succeeded"
                                 ? "border-[rgba(16,185,129,0.25)] bg-[rgba(16,185,129,0.12)] text-[#34D399]"
+                                : o.status === "pending"
+                                ? "border-[rgba(56,189,248,0.25)] bg-[rgba(56,189,248,0.12)] text-[#38BDF8]"
+                                : o.status === "superseded"
+                                ? "border-[#3F3F46] bg-[#27272A]/60 text-[#A1A1AA]"
+                                : o.status === "rejected"
+                                ? "border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.12)] text-[#FBBF24]"
                                 : "border-[rgba(244,63,94,0.25)] bg-[rgba(244,63,94,0.12)] text-[#FB7185]"
                             }`}
                           >
@@ -1891,7 +2041,7 @@ function RightTabButton({
       className={`inline-flex items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 text-[11px] font-medium transition whitespace-nowrap ${
         active
           ? "border-[#14B8A6] text-[#FAFAFA]"
-          : "border-transparent text-[#A1A1AA] hover:text-[#A1A1AA]"
+          : "border-transparent text-[#A1A1AA] hover:text-[#FAFAFA]"
       }`}
     >
       <span>{label}</span>

@@ -90,6 +90,7 @@ export interface BrandConfigItem {
   allowed_actions: string[];
   supported_languages: string[];
   support_contact: string;
+  auto_outreach_enabled?: boolean;
 }
 
 export interface ShipmentDetail {
@@ -171,6 +172,103 @@ export function formatISODateShort(isoDate: string | null | undefined): string {
     day: "numeric",
     month: "short",
   }).format(d);
+}
+
+// --- IST Re-attempt Date & Same-Day Slot Helpers (AUD-14, AUD-32, AUD-33) ---
+
+export type DeliverySlot = "morning" | "afternoon" | "evening";
+
+export const SLOT_CUTOFF_HOURS_IST: Record<DeliverySlot, number> = {
+  morning: 12,
+  afternoon: 16,
+  evening: 20,
+};
+
+export function getIstNowParts(now: Date = new Date()): {
+  dateIso: string;
+  weekday: string;
+  hour: number;
+} {
+  const dateIso = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+  const weekday = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    weekday: "short",
+  }).format(now);
+  const hourStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    hour12: false,
+  }).format(now);
+  const parsedHour = Number(hourStr);
+  return { dateIso, weekday, hour: parsedHour === 24 ? 0 : parsedHour };
+}
+
+function addDaysToIso(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function isoWeekdayUtc(isoDate: string): number {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0 = Sun
+}
+
+export function getIstReattemptBounds(now: Date = new Date()): { min: string; max: string } {
+  const { dateIso } = getIstNowParts(now);
+  return { min: dateIso, max: addDaysToIso(dateIso, 3) };
+}
+
+export function getDefaultIstReattemptDate(now: Date = new Date()): string {
+  const { dateIso } = getIstNowParts(now);
+  for (let offset = 1; offset <= 3; offset++) {
+    const candidate = addDaysToIso(dateIso, offset);
+    if (isoWeekdayUtc(candidate) !== 0) {
+      return candidate;
+    }
+  }
+  return addDaysToIso(dateIso, 1);
+}
+
+export function getAvailableIstSlotsForDate(
+  dateIso: string,
+  now: Date = new Date()
+): DeliverySlot[] {
+  const all: DeliverySlot[] = ["morning", "afternoon", "evening"];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return all;
+  const { dateIso: todayIso, hour } = getIstNowParts(now);
+  if (dateIso < todayIso) return [];
+  if (dateIso > todayIso) return all;
+  return all.filter((slot) => hour < SLOT_CUTOFF_HOURS_IST[slot]);
+}
+
+export function validateIstReattemptInput(
+  dateIso: string,
+  slot: DeliverySlot,
+  now: Date = new Date()
+): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) {
+    return "Please choose a valid re-attempt date (YYYY-MM-DD).";
+  }
+  const { min, max } = getIstReattemptBounds(now);
+  if (dateIso < min || dateIso > max) {
+    return `Date must be within today (${min}) to +3 days (${max}) IST.`;
+  }
+  if (isoWeekdayUtc(dateIso) === 0) {
+    return "Sundays are not available for delivery. Please pick Mon–Sat.";
+  }
+  const openSlots = getAvailableIstSlotsForDate(dateIso, now);
+  if (!openSlots.includes(slot)) {
+    return openSlots.length > 0
+      ? `Today's ${slot} slot has already passed. Available today: ${openSlots.join(", ")}.`
+      : "All delivery slots for today have closed. Please pick tomorrow or a later valid date.";
+  }
+  return null;
 }
 
 export function formatRelativeTime(iso: string | null | undefined): string {
@@ -342,6 +440,7 @@ export interface EvalReport {
 const OPS_TOKEN_KEY = "dellivery_ops_token";
 const OPS_USER_KEY = "dellivery_ops_user";
 const CHAT_TOKENS_KEY = "dellivery_chat_tokens";
+const SIM_SESSION_KEY = "dellivery_sim_session";
 
 export const OPS_AUTH_EXPIRED_EVENT = "dellivery:ops-auth-expired";
 
@@ -400,6 +499,35 @@ export function getChatToken(convId: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function saveSimulatorSession(convId: string, awb: string): void {
+  if (typeof window === "undefined" || !convId) return;
+  try {
+    window.sessionStorage.setItem(SIM_SESSION_KEY, JSON.stringify({ convId, awb }));
+  } catch {}
+}
+
+export function getSimulatorSession(): { convId: string; awb: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(SIM_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { convId?: unknown; awb?: unknown };
+    if (typeof parsed.convId === "string" && parsed.convId) {
+      return { convId: parsed.convId, awb: typeof parsed.awb === "string" ? parsed.awb : "" };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSimulatorSession(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(SIM_SESSION_KEY);
+  } catch {}
 }
 
 export class ApiError extends Error {

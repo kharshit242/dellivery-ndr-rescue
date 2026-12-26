@@ -401,7 +401,7 @@ async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
             vp = await client.post(f"/api/ops/conversations/{cid}/voice-call", headers=ops_hdr)
             assert vp.status_code == 200 and vp.json()["simulated"] is True
             assert (await client.get("/api/ops/brands", headers=ops_hdr)).status_code == 200
-            assert (await client.patch("/api/ops/brands/Wakefit", headers=ops_hdr, json={"tone": "calm_professional", "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"], "supported_languages": ["en", "hinglish"], "support_contact": "care@wakefit.co"})).status_code == 200
+            assert (await client.patch("/api/ops/brands/Wakefit", headers=ops_hdr, json={"tone": "concise_direct", "allowed_actions": ["reattempt", "address_update", "prepaid", "rto"], "supported_languages": ["en", "hinglish"], "support_contact": "care@wakefit.co"})).status_code == 200
 
             # Manual actions: reattempt, address_update, prepaid, rto
             tomorrow = (datetime.now(IST).date() + timedelta(days=1))

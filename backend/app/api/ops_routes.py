@@ -48,16 +48,6 @@ ESTIMATED_WHATSAPP_UTILITY_INR = 0.12
 ALLOWED_BRAND_ACTIONS = Literal["reattempt", "address_update", "prepaid", "rto"]
 ALLOWED_LANGUAGES = Literal["en", "hinglish", "hi", "ta"]
 ALLOWED_TONES = {
-    "calm_professional",
-    "friendly_warm",
-    "energetic_concise",
-    "upbeat_polite",
-    "warm_caring",
-    "casual_friendly",
-    "crisp_helpful",
-    "direct_polite",
-    "modern_concise",
-    "playful_polite",
     "warm_professional",
     "warm_friendly",
     "friendly_casual",

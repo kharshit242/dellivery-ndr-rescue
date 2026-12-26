@@ -89,6 +89,7 @@ export default function BrandConfigsTab() {
         allowed_actions: b.allowed_actions,
         supported_languages: b.supported_languages,
         support_contact: b.support_contact.trim(),
+        auto_outreach_enabled: Boolean(b.auto_outreach_enabled),
       });
       setSavedMsg(`Saved ${b.brand_name} policy configuration`);
       setTimeout(() => setSavedMsg(null), 3000);
@@ -254,6 +255,37 @@ export default function BrandConfigsTab() {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-[#27272A] pt-2.5 text-xs">
+                <div>
+                  <div className="text-[11px] font-medium text-[#F4F4F5]">Auto-Outreach on New NDR</div>
+                  <div className="text-[10px] text-[#A1A1AA]">
+                    Starts AI WhatsApp outreach automatically during IST 09:00–21:00 (respects STOP)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(b.auto_outreach_enabled)}
+                  aria-label={`Toggle auto-outreach for ${b.brand_name}`}
+                  onClick={() =>
+                    setBrands((prev) =>
+                      prev.map((x) =>
+                        x.brand_name === b.brand_name
+                          ? { ...x, auto_outreach_enabled: !x.auto_outreach_enabled }
+                          : x
+                      )
+                    )
+                  }
+                  className={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition min-h-[28px] ${
+                    b.auto_outreach_enabled
+                      ? "border-[rgba(16,185,129,0.28)] bg-[rgba(16,185,129,0.14)] text-[#34D399]"
+                      : "border-[#27272A] bg-[#09090B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  }`}
+                >
+                  {b.auto_outreach_enabled ? "Auto" : "Manual"}
+                </button>
               </div>
             </div>
           ))}

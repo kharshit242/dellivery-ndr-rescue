@@ -10,10 +10,13 @@ import OpsLoginGate from "@/components/OpsLoginGate";
 import {
   api,
   clearOpsSession,
+  clearSimulatorSession,
   getOpsToken,
   getOpsUser,
+  getSimulatorSession,
   OPS_AUTH_EXPIRED_EVENT,
   OpsUser,
+  saveSimulatorSession,
 } from "@/lib/api";
 
 type AppTab = "ops" | "chat" | "brands" | "analytics";
@@ -56,6 +59,7 @@ export default function HomePage() {
     let cancelled = false;
     const onPopState = () => {
       setTabState(parseTabFromUrl());
+      setActiveAwb(parseAwbFromUrl());
     };
     const onAuthExpired = () => {
       setOpsUser(null);
@@ -65,9 +69,16 @@ export default function HomePage() {
 
     Promise.resolve().then(() => {
       if (cancelled) return;
-      setTabState(parseTabFromUrl());
+      const initialTab = parseTabFromUrl();
+      setTabState(initialTab);
       const urlAwb = parseAwbFromUrl();
       if (urlAwb) setActiveAwb(urlAwb);
+
+      const savedSim = getSimulatorSession();
+      if (savedSim?.convId) {
+        setActiveConvId(savedSim.convId);
+        if (!urlAwb && savedSim.awb) setActiveAwb(savedSim.awb);
+      }
 
       const token = getOpsToken();
       const cached = getOpsUser();
@@ -100,6 +111,7 @@ export default function HomePage() {
   const openSimulator = (convId: string, awb: string) => {
     setActiveConvId(convId);
     setActiveAwb(awb);
+    saveSimulatorSession(convId, awb);
     navigateTab("chat", awb);
   };
 
@@ -204,6 +216,11 @@ export default function HomePage() {
                   onSelectConv={(id, awb) => {
                     setActiveConvId(id);
                     setActiveAwb(awb);
+                    saveSimulatorSession(id, awb);
+                  }}
+                  onClearConv={() => {
+                    setActiveConvId(null);
+                    clearSimulatorSession();
                   }}
                 />
               </div>

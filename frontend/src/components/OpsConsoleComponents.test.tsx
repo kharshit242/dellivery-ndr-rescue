@@ -240,18 +240,20 @@ describe("Ops UI component regression suite", () => {
       />
     );
 
-    expect(screen.getByText("2-Stage")).toBeTruthy();
-    expect(screen.getByText("confirm_address_update")).toBeTruthy();
-    expect(screen.getByText("unserviceable_pincode")).toBeTruthy();
-    expect(screen.queryByText("tms:pincode_check:411021=serviceable")).toBeNull();
+    expect(screen.getByText("AI Drafted")).toBeTruthy();
+    expect(screen.getByText("Asking to confirm address")).toBeTruthy();
+    expect(screen.getByText("Pincode not serviceable")).toBeTruthy();
+    expect(screen.queryByText("2-Stage")).toBeNull();
+    expect(screen.queryByText("Pincode 411021 is serviceable")).toBeNull();
     expect(container.querySelector("[style]")).toBeNull();
 
-    const toggle = screen.getByRole("button", { name: /Show grounding details/i });
+    const toggle = screen.getByRole("button", { name: /Show details/i });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(toggle);
-    expect(screen.getByText("tms:pincode_check:411021=serviceable")).toBeTruthy();
-    expect(screen.getByText("brand_cfg:tone=formal_premium")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Hide grounding details/i }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Drafted by AI and checked against policy")).toBeTruthy();
+    expect(screen.getByText("Pincode 411021 is serviceable")).toBeTruthy();
+    expect(screen.getByText("Brand tone: Formal & Premium")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Hide details/i }).getAttribute("aria-expanded")).toBe("true");
   });
 
   it("shows Include eval tenants checkbox only for ops_admin when evalHooksEnabled is true", () => {

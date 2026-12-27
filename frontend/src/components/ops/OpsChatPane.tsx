@@ -25,6 +25,7 @@ import {
   VoiceCallResponse,
 } from "@/lib/api";
 import type { ChatFeedItem } from "./useOpsConsole";
+import { humanizeMessageProvenance } from "./opsViewHelpers";
 
 interface Props {
   detail: ShipmentDetail | null;
@@ -435,57 +436,30 @@ export default function OpsChatPane({
                       m.sender === "agent" &&
                       m.metadata &&
                       (() => {
-                        const meta = m.metadata;
-                        const stageUsed = typeof meta.stage_used === "string" ? meta.stage_used : null;
-                        const outcomeCode = typeof meta.outcome_code === "string" ? meta.outcome_code : null;
-                        const validationReason =
-                          typeof meta.validation_reason === "string" ? meta.validation_reason : null;
-                        const fallbackReason =
-                          typeof meta.verbalizer_fallback_reason === "string"
-                            ? meta.verbalizer_fallback_reason
-                            : null;
-                        const groundingRefs = Array.isArray(meta.grounding_refs)
-                          ? meta.grounding_refs.filter((r): r is string => typeof r === "string" && r.length > 0)
-                          : [];
-                        const hasProvenance = Boolean(
-                          stageUsed || outcomeCode || validationReason || fallbackReason || groundingRefs.length > 0
-                        );
-                        if (!hasProvenance) return null;
+                        const prov = humanizeMessageProvenance(m.metadata);
+                        if (!prov) return null;
                         const isExpanded = expandedGroundingIds.has(m.id);
-                        const stageLabel =
-                          stageUsed === "stage1_extract+stage2_verbalize"
-                            ? "2-Stage"
-                            : stageUsed === "stage0_fast_path"
-                            ? "Fast Path"
-                            : stageUsed === "stage1_extract+deterministic_fallback"
-                            ? "Fallback"
-                            : stageUsed === "stage1_extract+deterministic_template" ||
-                              stageUsed === "deterministic_template"
-                            ? "Template"
-                            : stageUsed === "stage1_outage"
-                            ? "Outage"
-                            : stageUsed;
                         return (
                           <div className="mt-2 border-t border-[#27272A] pt-2">
                             <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                              {stageLabel && (
-                                <span className="rounded border border-[rgba(20,184,166,0.3)] bg-[rgba(20,184,166,0.1)] px-1.5 py-0.5 font-mono text-[#2DD4BF]">
-                                  {stageLabel}
+                              {prov.stageBadge && (
+                                <span className="rounded border border-[rgba(20,184,166,0.3)] bg-[rgba(20,184,166,0.1)] px-1.5 py-0.5 font-medium text-[#2DD4BF]">
+                                  {prov.stageBadge}
                                 </span>
                               )}
-                              {outcomeCode && (
-                                <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[#D4D4D8]">
-                                  {outcomeCode}
+                              {prov.outcomeLabel && (
+                                <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-[#D4D4D8]">
+                                  {prov.outcomeLabel}
                                 </span>
                               )}
-                              {validationReason && (
-                                <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-1.5 py-0.5 font-mono text-[#FBBF24]">
-                                  {validationReason}
+                              {prov.validationLabel && (
+                                <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-1.5 py-0.5 text-[#FBBF24]">
+                                  {prov.validationLabel}
                                 </span>
                               )}
-                              {fallbackReason && (
-                                <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-1.5 py-0.5 font-mono text-[#FBBF24]">
-                                  fallback:{fallbackReason}
+                              {prov.fallbackLabel && (
+                                <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-1.5 py-0.5 text-[#FBBF24]">
+                                  {prov.fallbackLabel}
                                 </span>
                               )}
                               <button
@@ -494,7 +468,7 @@ export default function OpsChatPane({
                                 onClick={() => toggleGrounding(m.id)}
                                 className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA] transition"
                               >
-                                {isExpanded ? "Hide grounding details" : "Show grounding details"}
+                                {isExpanded ? "Hide details" : "Show details"}
                                 {isExpanded ? (
                                   <ChevronUp className="h-3 w-3" />
                                 ) : (
@@ -503,19 +477,39 @@ export default function OpsChatPane({
                               </button>
                             </div>
                             {isExpanded && (
-                              <div className="mt-1.5 rounded-md border border-[#27272A] bg-[#09090B] p-2 text-[10px] text-[#A1A1AA] space-y-1 font-mono">
-                                {stageUsed && <div>stage: {stageUsed}</div>}
-                                {outcomeCode && <div>outcome: {outcomeCode}</div>}
-                                {validationReason && <div>validation: {validationReason}</div>}
-                                {fallbackReason && <div>fallback_reason: {fallbackReason}</div>}
-                                {groundingRefs.length > 0 && (
+                              <div className="mt-1.5 rounded-md border border-[#27272A] bg-[#09090B] p-2 text-[10px] text-[#A1A1AA] space-y-1">
+                                {prov.stageDetail && (
+                                  <div>
+                                    <span className="text-[#71717A]">How sent:</span>{" "}
+                                    <span className="text-[#D4D4D8]">{prov.stageDetail}</span>
+                                  </div>
+                                )}
+                                {prov.outcomeLabel && (
+                                  <div>
+                                    <span className="text-[#71717A]">Result:</span>{" "}
+                                    <span className="text-[#D4D4D8]">{prov.outcomeLabel}</span>
+                                  </div>
+                                )}
+                                {prov.validationLabel && (
+                                  <div>
+                                    <span className="text-[#71717A]">Check note:</span>{" "}
+                                    <span className="text-[#FBBF24]">{prov.validationLabel}</span>
+                                  </div>
+                                )}
+                                {prov.fallbackLabel && (
+                                  <div>
+                                    <span className="text-[#71717A]">Fallback note:</span>{" "}
+                                    <span className="text-[#FBBF24]">{prov.fallbackLabel}</span>
+                                  </div>
+                                )}
+                                {prov.checkLabels.length > 0 && (
                                   <div className="flex flex-wrap gap-1 pt-0.5">
-                                    {groundingRefs.map((ref) => (
+                                    {prov.checkLabels.map((label) => (
                                       <span
-                                        key={ref}
+                                        key={label}
                                         className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[#D4D4D8]"
                                       >
-                                        {ref}
+                                        {label}
                                       </span>
                                     ))}
                                   </div>

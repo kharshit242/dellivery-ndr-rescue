@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -265,16 +266,34 @@ def has_english_only_lead_in(text: str) -> bool:
     return False
 
 
+def _is_ascii_letter(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _is_allowed_script_char(ch: str, lang: str) -> bool:
+    cat = unicodedata.category(ch)
+    if cat[0] not in ("L", "M"):
+        return True
+    if _is_ascii_letter(ch):
+        return True
+    cp = ord(ch)
+    if lang == "ta":
+        return 0x0B80 <= cp <= 0x0BFF
+    if lang == "hi":
+        return 0x0900 <= cp <= 0x097F
+    return 0x00C0 <= cp <= 0x00FF
+
+
 def verify_script_match(text: str, lang: str) -> bool:
-    """Ensures generated text uses the expected script for the customer's language."""
+    """Ensures generated text uses only the expected script (plus ASCII Latin/brand tokens)."""
     if not text or not text.strip():
         return False
     if lang == "hi":
-        return bool(_DEVANAGARI_RE.search(text))
+        return bool(_DEVANAGARI_RE.search(text)) and all(_is_allowed_script_char(ch, "hi") for ch in text)
     if lang == "ta":
-        return bool(_TAMIL_RE.search(text))
+        return bool(_TAMIL_RE.search(text)) and all(_is_allowed_script_char(ch, "ta") for ch in text)
     if lang in {"en", "hinglish"}:
-        return not (_DEVANAGARI_RE.search(text) or _TAMIL_RE.search(text))
+        return all(_is_allowed_script_char(ch, lang) for ch in text)
     return True
 
 

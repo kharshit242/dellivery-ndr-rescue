@@ -22,7 +22,7 @@ from app.services.poller import retry_failed_outbox_writes, sync_open_ndrs
 from app.services.safety import mask_for_llm, redact_for_logs
 from app.services.security import validate_production_security
 from app.services.tms_client import TMSClient, hash_api_key
-from app.services.validators import detect_language, has_english_only_lead_in
+from app.services.validators import detect_language, has_english_only_lead_in, verify_script_match
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -497,3 +497,161 @@ async def test_gap2_outbox_retry_skips_reattempt_followup_when_brand_disables_re
                 assert "schedule delivery" not in msg.text.lower()
                 assert "which delivery date" not in msg.text.lower()
         await tms.aclose()
+
+
+# --- Audit 5 P1: Angry refusals with explicit refusal/return/cancel route to RTO ---
+
+@pytest.mark.asyncio
+async def test_audit5_p1_angry_refusals_route_to_rto_not_close_politely(sf):
+    with respx.mock(base_url="https://mock-tms.local") as mock:
+        for awb in ("DLV-AR1", "DLV-AR2", "DLV-PURE"):
+            mock.get("/v1/ndr", params={"awb": awb}).mock(
+                return_value=httpx.Response(200, json={"items": [_ndr(awb, reason="CUSTOMER_REFUSED")]})
+            )
+        rto1 = mock.post("/v1/shipments/DLV-AR1/rto").mock(
+            return_value=httpx.Response(200, json={"status": "ok"})
+        )
+        tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+        llm = _SeqLLM([
+            AgentExtraction(intent="close_politely", language="en"),
+            AgentExtraction(intent="close_politely", language="en"),
+            AgentExtraction(intent="close_politely", language="en"),
+        ])
+        orch = NDROrchestrator(tms_client=tms, llm_client=llm)
+
+        async with sf() as db:
+            c1, _ = await orch.start_conversation(db, awb="DLV-AR1", tms_api_key="k-ar")
+            c2, _ = await orch.start_conversation(db, awb="DLV-AR2", tms_api_key="k-ar")
+            c3, _ = await orch.start_conversation(db, awb="DLV-PURE", tms_api_key="k-ar")
+            c1_id, c2_id, c3_id = c1.id, c2.id, c3.id
+
+        async with sf() as db:
+            r1 = await orch.handle_customer_message(
+                db, conversation_id=c1_id, text="Fuck off, I refuse this order, send it back"
+            )
+            assert "cancel delivery and return shipment" in r1[0].lower()
+        async with sf() as db:
+            r1_confirm = await orch.handle_customer_message(db, conversation_id=c1_id, text="Yes")
+            assert "marked for return" in r1_confirm[0].lower()
+        assert rto1.call_count == 1
+
+        async with sf() as db:
+            r2 = await orch.handle_customer_message(
+                db, conversation_id=c2_id, text="I don't want your damn parcel, take it back!"
+            )
+            assert "cancel delivery and return shipment" in r2[0].lower()
+
+        async with sf() as db:
+            r3 = await orch.handle_customer_message(
+                db, conversation_id=c3_id, text="You people are useless idiots, stop wasting my time"
+            )
+            assert "support@dellivery.in" in r3[0]
+        async with sf() as check_db:
+            c3_after = (await check_db.execute(select(Conversation).where(Conversation.id == c3_id))).scalar_one()
+            assert c3_after.status == "closed_abuse"
+        await tms.aclose()
+
+
+# --- Audit 5 P1: Stray foreign letters rejected in Tamil/Hindi/EN/Hinglish ---
+
+@pytest.mark.asyncio
+async def test_audit5_p1_strict_script_match_rejects_stray_foreign_letters(sf):
+    assert verify_script_match("கீழにある விவரங்களைச் சரிபார்க்கவும்.", "ta") is False
+    assert verify_script_match("இந்தச் சிரமத்திற்கு മലയാ", "ta") is False
+    assert verify_script_match("இந்தச் சிரமத்திற்கு မြန်မာ", "ta") is False
+    assert verify_script_match("உங்கள் Wakefit ஆர்டர் (Kurta, COD ₹399) — திங்கள், 28 டிசம்பர்", "ta") is True
+    assert verify_script_match("कृपया Wakefit ऑर्डर की जांच करेंにある", "hi") is False
+    assert verify_script_match("कृपया Wakefit ऑर्डर (COD ₹399) जांचें।", "hi") is True
+    assert verify_script_match("Hello Wakefit இருக்க", "en") is False
+
+    with respx.mock(base_url="https://mock-tms.local") as mock:
+        mock.get("/v1/ndr", params={"awb": "DLV-TA-SCRIPT"}).mock(
+            return_value=httpx.Response(200, json={"items": [_ndr("DLV-TA-SCRIPT", lang="ta")]})
+        )
+        tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+        llm = _SeqLLM(
+            [AgentExtraction(intent="reattempt", language="ta", day_offset=1, slot="evening")],
+            [VerbalizedReply(reply_text="இந்தச் சிரமத்திற்கு வருந்துகிறோம். கீழにある:")],
+        )
+        orch = NDROrchestrator(tms_client=tms, llm_client=llm)
+        async with sf() as db:
+            c, _ = await orch.start_conversation(db, awb="DLV-TA-SCRIPT", tms_api_key="k-ta")
+            replies = await orch.handle_customer_message(db, conversation_id=c.id, text="நாளை மாலை டெலிவரி செய்யவும்")
+        assert "にある" not in replies[0]
+        assert "கீழே உள்ள டெலிவரி நேரத்தைச் சரிபார்க்கவும்" in replies[0]
+        await tms.aclose()
+
+
+# --- Audit 5 P2: Restarting a closed_abuse or booked chat does NOT send a fresh opener ---
+
+@pytest.mark.asyncio
+async def test_audit5_p2_restart_finished_chat_does_not_send_opener(sf):
+    with respx.mock(base_url="https://mock-tms.local") as mock:
+        for awb in ("DLV-RST-ABUSE", "DLV-RST-BOOK"):
+            mock.get("/v1/ndr", params={"awb": awb}).mock(
+                return_value=httpx.Response(200, json={"items": [_ndr(awb)]})
+            )
+        mock.post("/v1/shipments/DLV-RST-BOOK/reattempt").mock(
+            return_value=httpx.Response(200, json={"status": "ok"})
+        )
+        tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+        llm = _SeqLLM([AgentExtraction(intent="close_politely", language="en")])
+        orch = NDROrchestrator(tms_client=tms, llm_client=llm)
+
+        async with sf() as db:
+            c_ab, _ = await orch.start_conversation(db, awb="DLV-RST-ABUSE", tms_api_key="k-rst")
+            ab_id = c_ab.id
+        async with sf() as db:
+            await orch.handle_customer_message(db, conversation_id=ab_id, text="You are useless idiots")
+        async with sf() as db:
+            re_ab, ab_replies = await orch.start_conversation(db, awb="DLV-RST-ABUSE", tms_api_key="k-rst")
+            assert re_ab.id == ab_id
+            assert ab_replies == []
+
+        async with sf() as db:
+            c_bk, _ = await orch.start_conversation(db, awb="DLV-RST-BOOK", tms_api_key="k-rst")
+            bk_id = c_bk.id
+            c_bk.pending_action_json = {
+                "action": "reattempt", "status": "ready", "date": "2026-12-28", "slot": "evening", "ready_to_write": True
+            }
+            c_bk.status = "awaiting_confirmation"
+            await db.commit()
+        async with sf() as db:
+            await orch.handle_customer_message(db, conversation_id=bk_id, text="Yes")
+        async with sf() as db:
+            re_bk, bk_replies = await orch.start_conversation(db, awb="DLV-RST-BOOK", tms_api_key="k-rst")
+            assert re_bk.id == bk_id
+            assert len(bk_replies) == 1
+            assert "already booked for Mon, 28 Dec (evening)" in bk_replies[0]
+            assert "couldn't reach you" not in bk_replies[0]
+        await tms.aclose()
+
+
+# --- Audit 5 P2: Word-spelled phone numbers and bare Sector/Phase masking ---
+
+def test_audit5_p2_spelled_phone_numbers_and_sector_masking():
+    phone_probes = [
+        ("Call nau aath saat 6543210 tomorrow", "6543210"),
+        ("nine eight seven six five four three two one zero", "nine eight"),
+        ("double nine eight seven six 54321", "54321"),
+        ("नौ आठ सात 6543210 पर कॉल करें", "6543210"),
+        ("ஒன்பது எட்டு ஏழு 6543210", "6543210"),
+    ]
+    for raw, needle in phone_probes:
+        masked, _ = mask_for_llm(raw)
+        redacted = redact_for_logs(raw)
+        assert needle not in masked and "[REDACTED_PHONE]" in masked, f"LLM leak in {masked!r}"
+        assert needle not in redacted and "[REDACTED_PHONE]" in redacted, f"Log leak in {redacted!r}"
+
+    # Normal Hinglish sentence with 'do' must NOT be treated as a phone number
+    normal_masked, _ = mask_for_llm("kal subah bhej do")
+    assert normal_masked == "kal subah bhej do"
+
+    # Bare Sector/Phase is masked reversibly while landmark stays unmasked
+    sec_masked, sec_ctx = mask_for_llm("Shanti Apartments, Sector 21, near Sector 21 metro")
+    assert "Shanti Apartments" not in sec_masked
+    assert ", [UNIT_" in sec_masked
+    assert "near Sector 21 metro" in sec_masked
+    restored = sec_ctx.restore(sec_masked)
+    assert restored is not None and "Sector 21" in restored
+    assert "Sector 21" not in redact_for_logs("Shanti Apartments, Sector 21")

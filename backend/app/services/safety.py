@@ -25,6 +25,25 @@ _PHONE_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
+# Spelled-out / mixed-word digit tables for phone obfuscation (EN, Hinglish, HI, TA)
+_STRONG_DIGIT_WORDS: dict[str, str] = {
+    "zero": "0", "shunya": "0", "शून्य": "0", "जीरो": "0", "ज़ीरो": "0", "பூஜ்ஜியம்": "0",
+    "one": "1", "ek": "1", "एक": "1", "ஒன்று": "1",
+    "two": "2", "दो": "2", "இரண்டு": "2",
+    "three": "3", "teen": "3", "tin": "3", "तीन": "3", "மூன்று": "3",
+    "four": "4", "char": "4", "chaar": "4", "चार": "4", "நான்கு": "4",
+    "five": "5", "panch": "5", "paanch": "5", "पांच": "5", "पाँच": "5", "ஐந்து": "5",
+    "six": "6", "chhe": "6", "che": "6", "chah": "6", "छह": "6", "छः": "6", "ஆறு": "6",
+    "seven": "7", "saat": "7", "sat": "7", "सात": "7", "ஏழு": "7",
+    "eight": "8", "aath": "8", "ath": "8", "आठ": "8", "எட்டு": "8",
+    "nine": "9", "nau": "9", "नौ": "9", "ஒன்பது": "9",
+}
+_WEAK_DIGIT_WORDS: dict[str, str] = {"oh": "0", "do": "2", "no": "9"}
+_WORD_REPEAT_MULTIPLIERS: dict[str, int] = {"double": 2, "triple": 3}
+_PHONE_TOKEN_RE = re.compile(r"[A-Za-z\u0900-\u097F\u0B80-\u0BFF0-9\u0966-\u096F\u0BE6-\u0BEF]+")
+_PHONE_GAP_RE = re.compile(r"[\s.\-]*")
+_SECTOR_PHASE_RE = re.compile(r"\b(?:Sector|Phase)\s*[-#]?\s*\d{1,3}[A-Za-z]?\b", re.IGNORECASE)
+
 _D = r"[0-9\u0966-\u096F\u0BE6-\u0BEF]"
 
 # English House / Flat / Plot / Block / Wing / Tower unit identifiers
@@ -112,11 +131,11 @@ _NON_NAME_WORDS = {
 # English bare house/building number + street/road/colony (e.g. "12, MG Road", "45/B Park Street", "14/2 Rajaji Salai")
 _STREET_ADDR_RE = re.compile(
     r"\b\d{1,4}(?:st|nd|rd|th|[A-Za-z])?(?:[/\-]\d{1,4}[A-Za-z]?)?,?\s+"
-    r"(?:[A-Za-z0-9.'-]+\s+){0,3}"
+    r"(?:(?!near\b|opp\.?\b|opposite\b|behind\b|beside\b|landmark\b)[A-Za-z0-9.'-]+\s+){0,3}"
     r"(?:Road|Rd\.?|Street|St\.?|Lane|Ln\.?|Avenue|Ave\.?|Marg|Cross|Main|Nagar|Colony|"
     r"Salai|Veedhi|Theru|Sarani|"
     r"Vihar|Enclave|Layout|Extension|Ext\.?|Park|Plaza|Square|Chowk|Bazar|Bazaar|Gali|"
-    r"Society|Apartments?|Heights|Residency|Towers?|Complex|Sector|Phase)\b",
+    r"Society|Apartments?|Heights|Residency|Towers?|Complex|(?:Sector|Phase)(?:\s*[-#]?\s*\d{1,3}[A-Za-z]?)?)\b",
     re.IGNORECASE,
 )
 
@@ -430,20 +449,110 @@ def normalize_indic_digits(text: str) -> str:
     return text.translate(_INDIC_DIGIT_TRANS)
 
 
-def _sub_phones(text: str, replacement: str) -> str:
-    """Replaces ASCII, Devanagari, and Tamil digit phone numbers while preserving surrounding script."""
-    norm = normalize_indic_digits(text)
-    matches = list(_PHONE_RE.finditer(norm))
-    if not matches:
+def _is_valid_indian_mobile(digits: str) -> bool:
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    return len(digits) == 10 and digits[0] in "6789"
+
+
+def _sub_word_phones(text: str, replacement: str) -> str:
+    """Replaces phone numbers wholly or partly spelled out in EN/Hinglish/HI/TA words."""
+    tokens = list(_PHONE_TOKEN_RE.finditer(text))
+    if not tokens:
+        return text
+
+    spans_to_replace: list[tuple[int, int]] = []
+    i = 0
+    while i < len(tokens):
+        run_digits = ""
+        strong_count = 0
+        run_start = tokens[i].start()
+        run_end = tokens[i].end()
+        j = i
+        matched_any = False
+
+        while j < len(tokens):
+            if j > i and not _PHONE_GAP_RE.fullmatch(text[tokens[j - 1].end() : tokens[j].start()]):
+                break
+            raw_tok = tokens[j].group(0)
+            low_tok = raw_tok.lower()
+            norm_tok = normalize_indic_digits(raw_tok)
+
+            if low_tok in _WORD_REPEAT_MULTIPLIERS and j + 1 < len(tokens):
+                gap_next = text[tokens[j].end() : tokens[j + 1].start()]
+                next_raw = tokens[j + 1].group(0)
+                next_low = next_raw.lower()
+                next_norm = normalize_indic_digits(next_raw)
+                rep_digit = (
+                    next_norm
+                    if (next_norm.isdigit() and len(next_norm) == 1)
+                    else _STRONG_DIGIT_WORDS.get(next_low) or _WEAK_DIGIT_WORDS.get(next_low)
+                )
+                if rep_digit and _PHONE_GAP_RE.fullmatch(gap_next):
+                    mult = _WORD_REPEAT_MULTIPLIERS[low_tok]
+                    run_digits += rep_digit * mult
+                    strong_count += mult
+                    run_end = tokens[j + 1].end()
+                    matched_any = True
+                    j += 2
+                    continue
+
+            if norm_tok.isdigit():
+                run_digits += norm_tok
+                strong_count += len(norm_tok)
+                run_end = tokens[j].end()
+                matched_any = True
+                j += 1
+            elif low_tok in _STRONG_DIGIT_WORDS:
+                run_digits += _STRONG_DIGIT_WORDS[low_tok]
+                strong_count += 1
+                run_end = tokens[j].end()
+                matched_any = True
+                j += 1
+            elif low_tok in _WEAK_DIGIT_WORDS:
+                run_digits += _WEAK_DIGIT_WORDS[low_tok]
+                run_end = tokens[j].end()
+                matched_any = True
+                j += 1
+            else:
+                break
+
+        if matched_any and strong_count >= 3 and _is_valid_indian_mobile(run_digits):
+            spans_to_replace.append((run_start, run_end))
+            i = j
+        else:
+            i = j if matched_any else i + 1
+
+    if not spans_to_replace:
         return text
     parts: list[str] = []
     last = 0
-    for m in matches:
-        parts.append(text[last : m.start()])
+    for s, e in spans_to_replace:
+        parts.append(text[last:s])
         parts.append(replacement)
-        last = m.end()
+        last = e
     parts.append(text[last:])
     return "".join(parts)
+
+
+def _sub_phones(text: str, replacement: str) -> str:
+    """Replaces ASCII, Devanagari, Tamil, and word-spelled phone numbers while preserving script."""
+    norm = normalize_indic_digits(text)
+    matches = list(_PHONE_RE.finditer(norm))
+    if matches:
+        parts: list[str] = []
+        last = 0
+        for m in matches:
+            parts.append(text[last : m.start()])
+            parts.append(replacement)
+            last = m.end()
+        parts.append(text[last:])
+        out = "".join(parts)
+    else:
+        out = text
+    return _sub_word_phones(out, replacement)
 
 
 def _expand_extra_pii(extra_pii: list[str] | None) -> list[str]:
@@ -688,7 +797,7 @@ def redact_for_logs(text: str, extra_pii: list[str] | None = None) -> str:
     for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
         out = _sub_freeform_buildings(out, ff_pattern, lambda _span: "[REDACTED_UNIT]")
     out = _STREET_ADDR_RE.sub("[REDACTED_UNIT]", out)
-    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
+    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE, _SECTOR_PHASE_RE):
         out = _sub_pattern_skip_landmark(out, l_pattern, lambda _span: "[REDACTED_UNIT]")
     out = _POST_UNIT_SOCIETY_RE.sub(
         lambda m: m.group(0)
@@ -747,7 +856,7 @@ def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, Ma
     for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
         out = _sub_freeform_buildings(out, ff_pattern, _replace_freeform)
     out = _STREET_ADDR_RE.sub(_replace_unit, out)
-    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
+    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE, _SECTOR_PHASE_RE):
         out = _sub_pattern_skip_landmark(out, l_pattern, _replace_freeform)
     out = _POST_UNIT_SOCIETY_RE.sub(_replace_post_unit_society, out)
     return out, ctx

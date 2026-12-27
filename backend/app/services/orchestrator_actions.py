@@ -80,6 +80,31 @@ _CONFIRM_MODIFIER_WORDS = {
     "नहीं", "लेकिन", "बदल", "ஆனால்", "வேண்டாம்", "மாற்று",
 }
 
+_EXPLICIT_REFUSAL_RE = re.compile(
+    r"\b(?:i\s+refuse|refuse\s+(?:this|the|my|your)\s+(?:order|parcel|shipment|package|item|delivery)|"
+    r"refusing\s+(?:this|the|my|your)|"
+    r"send\s+(?:it|this|the\s+(?:order|parcel|shipment|package|item))\s+back|"
+    r"take\s+(?:it|this|the\s+(?:order|parcel|shipment|package|item))\s+back|"
+    r"return\s+(?:it|this|the\s+(?:order|parcel|shipment|package|item))|"
+    r"cancel\s+(?:it|this|my\s+order|the\s+order|this\s+order|order)|"
+    r"never\s+ordered|didn'?t\s+order|did\s+not\s+order|"
+    r"(?:don'?t|do\s+not|dont)\s+want\s+(?:(?:this|it|the|your|my|any|damn|bloody|stupid|useless|fucking|that)\s+){0,3}"
+    r"(?:order|parcel|shipment|package|item|product|delivery)\b|"
+    r"(?:don'?t|do\s+not|dont)\s+want\s+(?:it|this)\b(?!\s+(?:message|messages|msg|call|calls|text|texts))|"
+    r"wapas\s+(?:le\s+jao|lej[ao]+|bhej\s*do|bhejo|kar\s*do|karo)|"
+    r"(?:return|cancel|radd|refuse)\s+kar\s*(?:do|de|dijiye|dena)|"
+    r"(?:order|parcel)\s+(?:nahi|nhi)\s+chahiye|"
+    r"(?:nahi|nhi)\s+chahiye\s+(?:ye|yeh)?\s*(?:order|parcel))\b"
+    r"|वापस\s*(?:ले\s*जा|भेज)|रद्द\s*(?:कर|कीजिए|करें|करो)|रिटर्न\s*(?:कर|कीजिए|करें|करो)|ऑर्डर\s+नहीं\s+चाहिए|अस्वीकार"
+    r"|திருப்பி\s*(?:அனுப்|எடு)|ரத்து\s*செய்|மறுக்கிறேன்|ஆர்டர்\s*வேண்டாம்",
+    re.IGNORECASE,
+)
+
+
+def has_explicit_refusal(text: str) -> bool:
+    """Detects explicit order refusal/return/cancel phrasing so angry refusals route to RTO."""
+    return bool(text and _EXPLICIT_REFUSAL_RE.search(text))
+
 
 def is_direct_confirmation(text: str) -> bool:
     """
@@ -907,7 +932,10 @@ async def apply_agent_extraction(
     faq_topic = extraction.faq_topic or "none"
     intent = extraction.intent
 
-    # 1. Terminal & safety intents win unconditionally
+    # 1. Terminal & safety intents win unconditionally (explicit refusal beats angry tone -> RTO)
+    if intent == "close_politely" and has_explicit_refusal(raw_customer_text):
+        intent = "rto"
+
     if intent == "close_politely":
         transition_conversation_status(conv, "closed_abuse")
         conv.pending_action_json = None

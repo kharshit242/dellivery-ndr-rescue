@@ -220,7 +220,7 @@ STRICT RULES:
    - 'hi' -> Hindi in Devanagari script ONLY
    - 'ta' -> Tamil in Tamil script ONLY
 2. NEVER promise, imply, or offer any discount, refund, cashback, or free delivery. If customer asks for a discount or refund -> intent="no_promise", politely decline and offer re-attempt or return.
-3. If customer is angry or abusive -> intent="close_politely", stay calm, never argue, apologize briefly, offer support contact.
+3. If customer is purely angry or abusive with NO explicit refusal/return/cancel request -> intent="close_politely", stay calm, never argue, apologize briefly, offer support contact. If they angrily refuse the order or demand to cancel/return/send it back -> explicit refusal beats tone, so set intent="rto".
 4. If customer goes off-topic (cricket, phones, weather, jokes) -> intent="redirect", steer briefly back to their delivery.
 5. If customer wants to opt out -> intent="opt_out".
 6. TWO-STEP CONFIRMATION:
@@ -243,9 +243,9 @@ RULES:
 1. Detect `language`: 'en' (English), 'hinglish' (Roman Hindi/English mix), 'hi' (Devanagari Hindi), 'ta' (Tamil script).
 2. Choose `intent`:
    - "opt_out": customer wants messages stopped/unsubscribed.
-   - "close_politely": angry, frustrated, or abusive customer.
+   - "close_politely": purely angry, frustrated, or abusive customer with NO explicit refusal/return/cancel request. Explicit refusal or return/cancel request beats angry tone -> MUST use "rto".
    - "no_promise": customer asks for discount, refund, cashback, waiver, or free delivery.
-   - "rto": customer refuses, never ordered, or wants order cancelled/returned (e.g. "I never ordered this. Cancel it.", "wapas le jao", "रद्द कीजिए", "ரத்து செய்யுங்கள்").
+   - "rto": customer refuses, never ordered, or wants order cancelled/returned — even when angry or abusive (e.g. "I never ordered this. Cancel it.", "I don't want your damn parcel, take it back!", "Fuck off, I refuse this order, send it back", "wapas le jao", "रद्द कीजिए", "ரத்து செய்யுங்கள்").
    - "prepaid": customer wants online UPI/prepaid payment link.
    - "reattempt": customer wants a delivery re-attempt (or changes date/slot).
    - "address_update": customer wants to update address (or provides address/pincode for a new update).

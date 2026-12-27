@@ -265,7 +265,30 @@ class NDROrchestrator:
                 await db.commit()
                 return active_conv, ([first_agent_msg.text] if first_agent_msg else [])
 
+            closed_abuse_conv = next(
+                (c for c in existing_convs if c.status == "closed_abuse"),
+                None,
+            )
+            if closed_abuse_conv is not None:
+                closed_abuse_conv.tms_api_key = tms_api_key
+                await db.commit()
+                await db.refresh(closed_abuse_conv)
+                return closed_abuse_conv, []
+
             brand_cfg = await self._get_brand_config(db, shipment.brand)
+            if shipment.resolution_status in {"rescued", "rto"}:
+                resolved_conv = next(
+                    (c for c in existing_convs if c.status == "resolved"),
+                    None,
+                )
+                if resolved_conv is not None:
+                    resolved_conv.tms_api_key = tms_api_key
+                    lang = self._resolve_brand_language(resolved_conv.detected_language, brand_cfg)
+                    status_line = await build_already_booked_reply(db, resolved_conv, shipment, lang)
+                    await db.commit()
+                    await db.refresh(resolved_conv)
+                    return resolved_conv, [status_line]
+
             opening_text, lang = self.build_opening_message(shipment, brand_cfg)
 
             conv = Conversation(

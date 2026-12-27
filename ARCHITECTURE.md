@@ -1,57 +1,81 @@
 # Architecture — Dellivery NDR Rescue
 
-## 1. High-Level System Architecture
+This document covers the three core architectural views: **1. System Diagram**, **2. Data Model**, and **3. Engineering Trade-Offs**, aligned with the end-to-end flow:
 
-A single public URL on **Vercel** serves both the Next.js 16 Ops Console / WhatsApp Simulator UI (with per-request nonce CSP via `src/proxy.ts` and HSTS) and proxies `/api/*` and `/health` to a **Google Cloud Run (`asia-south1`)** FastAPI container backed by **Cloud SQL Postgres 16** (private Unix socket, Alembic migrations) and **Vertex AI Gemini 3.5 Flash-Lite** (with automatic NVIDIA NIM fallback).
+> **NDR events from the TMS (webhook or polling) → agent orchestrator → customer channel (WhatsApp-style web chat) → TMS write-back → ops console.**
+
+---
+
+## 1. Architecture Diagram
+
+### 1.1 End-to-End Flow
 
 ```mermaid
 flowchart LR
-    subgraph Client["Browser / Evaluator"]
-        UI["Next.js 16 Ops Desk & Simulator"]
-        EVAL["Automated Eval Harness<br/>POST /api/eval/*"]
-    end
+    TMS_IN["Dellivery TMS Sandbox (30 RPM, 50/page, 500s)"]
+    INGEST["NDR Ingestion (POST /api/webhooks/tms + 60s Poller)"]
+    ORCH["2-Stage Agent Orchestrator (Extract - Validate - Verbalize)"]
+    CHAT["Customer Channel (WhatsApp-style Web Chat /simulator)"]
+    WRITE["TMS Write-Back (Per-Key 24 RPM + Idempotent Outbox)"]
+    OPS["Ops Console (/, /analytics, /brands + Provenance Chips)"]
+    DB[("Cloud SQL Postgres 16 (9 Tables)")]
+    LLM["Vertex AI gemini-3.5-flash-lite + NIM Fallback"]
 
-    subgraph Edge["Vercel (bom1)"]
-        NX["Next.js App Router + src/proxy.ts<br/>Nonce CSP + /api/* Proxy Rewrites"]
-    end
+    TMS_IN -->|"Webhook / Polling"| INGEST
+    INGEST --> ORCH
+    ORCH <-->|"PII-Masked Prompts"| LLM
+    ORCH <-->|"Outbound / Reply"| CHAT
+    ORCH -->|"Confirmed Action"| WRITE
+    WRITE -->|"Bearer + Idempotency-Key"| TMS_IN
+    WRITE -->|"Status + Audit Trail"| OPS
+    INGEST <--> DB
+    ORCH <--> DB
+    WRITE <--> DB
+    OPS <--> DB
+```
 
-    subgraph GCP["Google Cloud Platform (asia-south1)"]
-        API["FastAPI Backend (Cloud Run)<br/>SecurityMiddleware + Modular Ops Routers"]
-        POLL["4-Stage Background Poller (60s)<br/>Sync · Reminders · Outbox Retry · Key Purge"]
-        ORCH["Hybrid NDR Orchestrator<br/>(State Machine + Deterministic Guards)"]
-        TMS_C["Resilient TMS Client<br/>(Per-Key Bucket + Backoff + Outbox)"]
-        SQL[("Cloud SQL Postgres 16<br/>8 Tables · Alembic · Unix Socket")]
-        VAI["Vertex AI<br/>gemini-3.5-flash-lite (10s cap)"]
-    end
+### 1.2 Deployment & 2-Stage Pipeline Detail
 
-    NIM["NVIDIA NIM Fallback<br/>nvidia/nemotron-3.5-super-vl-120b-a12b"]
-    TMS["Dellivery TMS Sandbox<br/>(30 RPM, 50/page, Chaos 500s)"]
+A single public URL on **Vercel** serves the Next.js 16 Ops Console and `/simulator` UI (with per-request nonce CSP via `frontend/src/proxy.ts` and HSTS) and proxies `/api/*` and `/health` to **Google Cloud Run (`asia-south1`, `dellivery-ndr-api`)** backed by **Cloud SQL Postgres 16** (private Unix socket, Alembic migrations) and **Vertex AI `gemini-3.5-flash-lite`** (automatic NVIDIA NIM fallback).
 
-    UI --> NX
-    EVAL --> NX
-    NX --> API
-    API --> ORCH
-    POLL --> TMS_C
-    POLL --> ORCH
-    ORCH -->|"PII-Redacted Prompt"| VAI
-    VAI -.->|"On Error (<15s total)"| NIM
-    ORCH --> TMS_C
-    TMS_C <-->|"Bearer Key + Idempotency-Key"| TMS
-    API <--> SQL
-    TMS_C <--> SQL
+```mermaid
+flowchart TD
+    U["Customer / Ops Agent / Eval Harness"] --> NX["Vercel Next.js 16 + src/proxy.ts"]
+    NX --> API["Cloud Run FastAPI (--workers 1)"]
+    TMS["Dellivery TMS Sandbox"] <-->|"Webhook / 60s Poller / Writes"| API
+
+    API --> S0["Stage 0 (0 LLM calls): STOP Opt-Out + Pure Turn-2 Confirm"]
+    S0 -->|"Non-trivial turn"| S1["Stage 1 extract() (temp=0.0, AgentExtraction, PII-Masked)"]
+    S1 --> VAL["Deterministic Validator + Slot Gating -> TurnOutcome"]
+    VAL -->|"opt_out / abuse / no_promise / receipt"| TPL["Deterministic Template (Skips Stage 2)"]
+    VAL -->|"confirm_* / clarify / mixed / hints"| S2["Stage 2 verbalize() (temp=0.15, VerbalizedReply, <=4s cap)"]
+    S2 -->|"Token leak / premature claim / script / fact guard"| FB["Safe Template Fallback (No Escalation)"]
+    S2 -->|"Valid lead-in / reply"| ASM["Assemble Confirmation Block + Localized CTA"]
+    VAL --> OUT["TMS Client + Outbox (Idempotency-Key)"]
+    OUT --> TMS
+    API <--> PG[("Cloud SQL Postgres 16 (9 Tables)")]
 ```
 
 ### Modular Code Organization
 
-* **Backend API (`backend/app/api/`):** `ops_routes.py` aggregates `ops_auth.py` (auth, revocation, metrics, eval report), `ops_shipments.py` (SQL-paged queue, detail, audited phone reveal), `ops_actions.py` (takeover, human reply, undo opt-out, manual TMS write-back, reminder, voice preview), `ops_brands.py` (brand policies, sync-now, header-authenticated webhook), and `ops_common.py` (shared schemas, fail-closed tenant hash, dialect-aware Postgres `percentile_cont(0.5)` median).
-* **Backend Services (`backend/app/services/`):** `orchestrator.py` delegates templates/localized copy to `orchestrator_templates.py`, shipment ingestion to `ndr_ingestion.py`, payload validation to `ndr_schema.py`, transitions to `state_machine.py`, and unified write-back outcomes to `outbox_effects.py`.
-* **Frontend Ops Desk (`frontend/src/components/`):** `OpsConsole.tsx` composes `ops/useOpsConsole.ts`, `ops/OpsQueuePane.tsx`, `ops/OpsChatPane.tsx`, and `ops/OpsDetailPanel.tsx`.
+* **Backend API (`backend/app/api/`):** `ops_routes.py` aggregates `ops_auth.py` (auth, revocation, metrics, eval report), `ops_shipments.py` (SQL-paged queue, detail, audited phone reveal), `ops_actions.py` (takeover, human reply, undo opt-out, manual TMS write-back, reminder, simulated voice preview), `ops_brands.py` (brand policies, sync-now, header-only `X-Webhook-Secret` webhook), and `ops_common.py` (shared schemas, fail-closed tenant hash, dialect-aware Postgres `percentile_cont(0.5)` median). `chat_routes.py` serves `/simulator`; `eval_routes.py` preserves `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`.
+* **Backend Services (`backend/app/services/`):**
+  * `llm_client.py`: 2-stage `extract()` and `verbalize()` (plus backward-compatible `decide()`), shared Gemini/NIM fallback, bounded deadlines, and per-stage `LlmUsageLog` accounting.
+  * `orchestrator.py`: Stage 0 → Stage 1 → Validation → Stage 2 sequencing, `<=4s` verbalizer cap inside `OVERALL_DEADLINE_SECONDS = 15.0`, non-PII provenance metadata persisted in `Message.metadata_json`.
+  * `orchestrator_actions.py`: Pure `is_direct_confirmation()`, `clean_field()` recovery, explicit slot-extraction gating across `collecting_address` / `needs_pincode` / `collecting_reattempt`, loop-breaking `attempt_count` + `last_validation_reason`, escalation offer at `attempt_count >= 3`, and `TurnOutcome` emission.
+  * `orchestrator_templates.py`: `TurnOutcome`, 6 canonical `TONE_STYLE_GUIDES`, `GROUNDING_BUNDLE`, `EXTRACT_SYSTEM_PROMPT`, `VERBALIZE_SYSTEM_PROMPT`, localized `CONFIRMATION_CTAS`, `LOCALIZED_NEAR` / `•` summary blocks, and deterministic fallbacks.
+  * `safety.py`: Case/whitespace-tolerant `PLACEHOLDER_TOKEN_RE`, EN/HI/TA phone/email/name/unit masking, freeform building/society masking with landmark preposition/postposition exclusion, clause-aware `violates_no_promise_policy()`, and `contains_premature_commitment()`.
+  * `validators.py`: IST date/Sunday/cutoff checks, live pincode checks, `allow_freeform` address-shape fallback parser (filtering apology/filler commas), and Indic-digit-normalized `verify_verbalized_reply()`.
+  * `poller.py`, `tms_client.py`, `outbox_effects.py`, `ndr_ingestion.py`, `ndr_schema.py`, `state_machine.py`, `security.py`.
+* **Frontend (`frontend/src/components/`):** `OpsConsole.tsx` composes `ops/useOpsConsole.ts`, `ops/OpsQueuePane.tsx`, `ops/OpsChatPane.tsx` (compact provenance chips + collapsed `"Show grounding details"` toggle; zero inline `style={{`), and `ops/OpsDetailPanel.tsx`. Customer chat bubbles never show provenance chips.
 
 ---
 
-## 2. Data Model (Cloud SQL Postgres 16 — 8 Tables)
+## 2. Data Model (Cloud SQL Postgres 16 — 9 Tables)
 
-All 8 tables use SQLAlchemy 2.0 async models with native PostgreSQL `JSONB` in production (falling back to `JSON` for in-memory SQLite `pytest` runs) and versioned Alembic migrations (`0001_initial`, `0002_phase3_schema`). A dialect-safe partial unique index (`uq_conv_one_active_per_shipment`) enforces at most one active or awaiting-confirmation conversation per shipment.
+All 9 tables use SQLAlchemy 2.0 async models with native PostgreSQL `JSONB` in production (falling back to `JSON` for in-memory SQLite `pytest` runs) and frozen Alembic migrations (`0001_initial_schema`, `0002_phase3_schema`, `0003_revoked_tokens`). The 2-stage pipeline requires **zero DB schema changes** because it reuses `Conversation.pending_action_json`, `Message.metadata_json`, and `LlmUsageLog` (one row per LLM stage).
+
+A dialect-safe partial unique index (`uq_conv_one_active_per_shipment`) enforces at most one `active` or `awaiting_confirmation` conversation per shipment.
 
 ```mermaid
 erDiagram
@@ -179,40 +203,38 @@ erDiagram
     CONVERSATIONS ||--o{ LLM_USAGE_LOGS : tracks
 ```
 
----
+### Key JSONB & Security Semantics
 
-## 3. Fault Tolerance & Crash-Safe Idempotency (M2 + M4)
-
-The Dellivery TMS enforces a **30 req/min per-key limit**, injects **random 500s**, and **occasionally drops HTTP responses after a write already succeeded** on the server.
-
-1. **Per-Key Token Bucket (`24 req/min`):** Bounded LRU buckets keyed by `sha256(tms_api_key)` prevent the background poller from starving automated evaluator requests on separate tenant keys.
-2. **Cross-Action Versioned Outbox (`tms_outbox`):** Persists each write with a deterministic `Idempotency-Key` before calling TMS, compares against the latest active delivery write across *all* delivery actions (`reattempt -> rto -> reattempt` allocates a fresh versioned key), marks obsolete pending/failed writes `superseded`, and marks permanent non-429 `4xx` responses `rejected`.
-3. **4-Stage Isolated Poller & Persisted Cursor:** `run_poll_cycle` executes (1) savepoint-isolated NDR sync using DB-persisted `PollerState.cursor_page`, (2) atomic max-1 reminder sweep, (3) failed-outbox retry sweep applying `apply_tms_write_outcome` uniformly, and (4) 48h grace-TTL cleanup clearing `Conversation.tms_api_key` once resolved with zero pending/failed outbox rows.
-4. **DB Connection Hygiene:** Implicit SQL read transactions are closed before awaiting external LLM calls, live pincode checks, and TMS write-backs.
+* **`Conversation.tms_api_key`:** Fernet-encrypted at rest (`enc:v1:...`, supporting `MultiFernet` rotation) and cleared 48h after resolution once zero pending/failed outbox rows remain.
+* **`Conversation.pending_action_json`:** Holds structured partial/ready state including `status` (`collecting_address`, `needs_pincode`, `collecting_reattempt`, `ready`), `missing_fields`, `last_validation_reason`, `attempt_count`, and `ready_to_write`. Stage 1 receives only non-PII flags/metadata (`pending_safe`), never raw `line1` or `landmark`.
+* **`Message.metadata_json` (Ops provenance, zero PII):** Stores `stage_used`, `outcome_code`, `validation_reason`, `grounding_refs` (e.g., `tms:pincode_check:411021=serviceable`, `policy:ist_cutoff`, `brand_cfg:tone=formal_premium`), `verbalizer_fallback_reason`, and combined token/cost/latency metrics.
+* **`Message.redacted_text`:** Persisted via `redact_for_logs()` over the full assembled message before storage; only redacted history is passed back to Stage 1 (last 8 turns) and Stage 2 (last 4 turns).
 
 ---
 
-## 4. Hybrid Orchestrator, Security & Deterministic Guardrails (M3 + M6)
+## 3. Reliability, Guardrails & Security Controls
 
-The LLM acts strictly as a **structured intent & slot extractor (`AgentDecision` Pydantic schema)** inside a deterministic state machine (`state_machine.py`) with bounded timeouts (`10s` per provider, `HttpRetryOptions(attempts=1)`, `15s` overall deadline):
-
-| Guardrail | Enforcement Layer | Behavior |
+| Layer | Enforcement | Behavior |
 | :--- | :--- | :--- |
-| **Ops Auth, RBAC & Revocation** | `security.py`, `ops_auth.py`, `main.py` | HMAC-SHA256 session tokens delivered via `HttpOnly; SameSite=Lax` cookie (`X-Requested-With` CSRF guard on cookie mutations) or `Authorization: Bearer`, stdlib `scrypt$` password hashes (`OPS_ADMIN_PASSWORD_HASH` / `OPS_USERS_JSON` `password_hash`), persistent DB-backed `revoked_tokens` table + L1 cache, admin-only brand policy & opt-out undo routes, fail-closed tenant hash (`503` if `TMS_API_KEY` empty), `MultiFernet` rotation, and production startup fail-fast checks. |
-| **Pure-ASGI Security & Rate Limits** | `security.py`, `frontend/src/proxy.ts` | Streaming body-size cap (`413`) preserving CORS headers, trusted-proxy `X-Forwarded-For` parsing (`TRUSTED_PROXY_HOPS`), per-IP, per-conversation, hourly `/api/chat/sandbox-ndr`, and dedicated `/api/eval/*` limiters (`429`), plus HSTS and per-request nonce CSP in production. |
-| **Hard `STOP` Opt-Out** | Pre-LLM check (`safety.py` + `orchestrator.py`) | Matches EN/Hinglish/HI/TA/emoji opt-out phrases while preserving time-window & alternate-channel instructions; honored even on `closed_abuse` threads; persists local `opted_out=True` before TMS sync. |
-| **Multilingual PII Boundary** | Pre-LLM + Log sanitizer (`safety.py`) | Masks ASCII, Devanagari (`०-९`), and Tamil (`௦-௯`) phones, emails, full & individual name tokens, and EN/HI/TA house/flat units and street addresses (`[UNIT_X]`). |
-| **No-Promise Policy Guard** | Post-LLM clause check (`safety.py`) | Blocks commercial promise concepts (`discount`, `refund`, `cashback`, `free delivery`, `waiver`) across EN/Hinglish/HI/TA whenever an explicit promise verb appears or strict refusal / non-promising support redirect is absent. |
-| **IST Date, Sunday & Slot Cutoffs** | Deterministic validator (`validators.py`) | Enforces `today <= date <= today + 3 days` in `Asia/Kolkata`, blocks Sundays, and enforces same-day IST slot cutoffs (`morning < 12:00`, `afternoon < 16:00`, `evening < 20:00`) on backend and frontend. |
-| **Header-Only Webhook Security** | `ops_brands.py`, `ndr_schema.py` | `POST /api/webhooks/tms` validates `X-Webhook-Secret` header only (query tokens rejected with `401`) and rejects malformed payloads with `422`. |
+| **Fault-Tolerant TMS Client** | `tms_client.py`, `tms_outbox` | Bounded LRU per-key `24 req/min` bucket, retries with backoff on transient 5xx/dropped responses, rejects non-JSON `2xx`, cross-action versioned `Idempotency-Key`s, marks stale writes `superseded`, permanent `4xx` as `rejected`. |
+| **4-Stage Background Poller** | `poller.py`, `poller_state` | Postgres advisory leader lock (`pg_try_advisory_lock`); runs (1) savepoint-isolated NDR sync with persisted cursor, (2) atomic max-1 reminder sweep, (3) failed-outbox retry sweep, and (4) 48h `tms_api_key` grace purge. |
+| **Hard `STOP` & Safety Bypasses** | `safety.py`, `orchestrator.py` | Pre-LLM EN/Hinglish/HI/TA/emoji opt-out (preserving time-window / alternate-channel instructions, honored even on `closed_abuse`), local `opted_out=True` committed before TMS sync; `opt_out`, `close_politely`, `no_promise`, and post-TMS `committed_action` receipts skip Stage 2 entirely. |
+| **PII Boundary** | `safety.py`, `orchestrator.py` | Permanently masks EN/HI/TA phones, emails, names, and stored addresses. Reversibly tokenizes `[UNIT_N]` for units, numbered streets, and freeform buildings/societies while excluding landmark-preceded/followed spans. Stage 2 never receives raw `address_line1`. |
+| **False-Confirmation & Fact Guards** | `safety.py`, `validators.py`, `orchestrator_templates.py` | Stage 2 emits only a 1-sentence tone-matched lead-in on `confirm_*` turns (checked for length, duplicate facts, `contains_premature_commitment()`, and `violates_no_promise_policy()`); Python appends the verified summary block (`•` + localized `"near"` connector) and localized CTA. Non-confirm turns pass Indic-digit-normalized script/fact checks. |
+| **Ops Auth, RBAC & Edge Security** | `security.py`, `ops_auth.py`, `frontend/src/proxy.ts` | `HttpOnly; SameSite=Lax` cookie (`X-Requested-With` CSRF check) or Bearer token, `scrypt$` password hashes, persistent DB `revoked_tokens` + L1 cache, admin-only policy/opt-out undo routes, fail-closed tenant hash (`503` if `TMS_API_KEY` empty), header-only `X-Webhook-Secret`, streaming `413` cap preserving CORS, per-IP/conv/eval rate limits, HSTS, and nonce CSP. |
+
+**Latest Verified Eval (`eval/run_eval.py`, `gemini-3.5-flash-lite`):** **306/306 (100.0%)**, `en` 95/95, `hi` 71/71, `hinglish` 89/89, `ta` 51/51, `address_update` 57/57, **0 PII leaks**, **0 promise violations**, 525 live calls (281 `extract` + 244 `verbalize`), **₹0.1448 LLM-only / ₹0.3391 total per rescued shipment**.
 
 ---
 
-## 5. Key Engineering Trade-Offs
+## 4. Key Trade-Offs
 
-* **Cloud SQL (`db-f1-micro` in `asia-south1`) + Alembic Migrations:** Schema evolution is managed by frozen Alembic migrations (`0001_initial`, `0002_phase3_schema`, `0003_revoked_tokens`); in `ENVIRONMENT=production`, `init_db()` verifies connectivity (`SELECT 1`) instead of running `create_all`. `BrandConfig` is intentionally a global brand policy catalog, while operational tables are isolated by `tenant_key_hash`.
-* **Horizontal Scaling Readiness:** Background polling is guarded by a PostgreSQL advisory leader lock (`pg_try_advisory_lock`) and logout revocation is persisted in `revoked_tokens`. Rate limiting currently uses bounded in-memory `OrderedDict` buckets behind `RateLimiterProtocol` so Redis can be plugged in if scaled past the single-replica pilot (`--min-instances 1`).
-* **Dialect-Aware Median Aggregation:** `compute_median_resolution_secs` executes native SQL `percentile_cont(0.5)` on PostgreSQL and falls back cleanly to Python `statistics.median` on SQLite tests.
-* **Secure-by-Default Feature Flags:** `ENABLE_EVAL_HOOKS` and `ENABLE_SANDBOX_SIMULATOR` default to `false` in code and are explicitly enabled via environment variables on demo/grading deployments.
-* **Vertex AI ADC vs. Static API Keys:** Cloud Run authenticates to `gemini-3.5-flash-lite` via IAM (`roles/aiplatform.user`) with bounded HTTP timeouts and automatic failover to NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b`).
-* **Web-Based WhatsApp Simulator + Web Speech Voice Preview:** Enables zero-friction evaluation without Meta template approval or DLT/TRAI registration delays, while explicitly labeling browser TTS voice previews as simulated (`simulated: true`).
+* **2-Stage (`Extract` → `Validate` → `Verbalize`) vs. Single-Stage LLM:** Adds a second lightweight LLM call on verbalized turns (~1.7 calls/conv average after Stage 0 fast-path and deterministic safety skips; ₹0.1448 LLM-only per rescued shipment) in exchange for strict separation of structured extraction (`temp=0.0`, no `reply_text`) from grounded tone-matched phrasing (`temp=0.15`), zero raw `address_line1` exposure to Stage 2, and clean template fallback with **no unnecessary escalation** if Stage 2 times out or fails a guard. `LLMClient.decide()` is kept intact for backward compatibility.
+* **No New DB Migration for 2-Stage & Provenance:** Reusing `Message.metadata_json`, `Conversation.pending_action_json`, and `LlmUsageLog` (one row per stage) avoided schema migration risk and deployment downtime, at the cost of not having a separate `stage` column on `llm_usage_logs` for SQL-only stage breakdowns.
+* **Deterministic Confirmation Summary + Lead-In vs. Full Freeform Generation:** Capping Stage 2 to a single tone-matched lead-in sentence on `confirm_*` turns slightly reduces phrasing freedom in exchange for guaranteeing zero hallucinated pincodes, dates, amounts, duplicate details, or stray English glue words in Hindi/Tamil replies.
+* **Landmark Exclusion in Freeform PII Masking:** Public landmarks (`near`, `opp.`, `ke paas`, `அருகில்`, etc.) remain unmasked so Stage 1 reliably extracts landmarks alongside units/pincodes, while personal building/apartment/society names without `Flat`/`House` prefixes are still tokenized as `[UNIT_N]`.
+* **Web-Based WhatsApp Simulator + Browser TTS Voice Preview:** Avoids Meta WhatsApp Business template approvals and TRAI/DLT registration delays for zero-friction evaluation, while explicitly labeling voice previews as simulated (`simulated: true`).
+* **Single-Worker In-Memory Rate Limiters + Postgres Leader Lock:** Keeps deployment lean (`db-f1-micro`, Cloud Run `--workers 1`) while ensuring safe single-leader polling (`pg_try_advisory_lock`) and multi-replica-safe logout revocation (`revoked_tokens`). `RateLimiterProtocol` isolates rate limiting so Redis can replace the bounded in-memory `OrderedDict` buckets when scaling past one instance.
+* **Cloud SQL + Frozen Alembic Migrations + Secure Defaults:** Production `init_db()` validates connectivity (`SELECT 1`) instead of calling `create_all`; `BrandConfig` is a global brand policy catalog while operational tables are isolated by `tenant_key_hash`. `ENABLE_EVAL_HOOKS` and `ENABLE_SANDBOX_SIMULATOR` default to `false` in code and are explicitly enabled only via environment config.
+* **Vertex AI ADC vs. Static API Keys:** Cloud Run authenticates to `gemini-3.5-flash-lite` via IAM (`roles/aiplatform.user`) with bounded timeouts (`10s` per provider, `15s` overall, `HttpRetryOptions(attempts=1)`) and automatic NVIDIA NIM failover, reducing secret sprawl at the cost of GCP IAM coupling.
+* **Dialect-Aware Median Aggregation:** `compute_median_resolution_secs` executes native SQL `percentile_cont(0.5)` on PostgreSQL and falls back to Python `statistics.median` on SQLite unit tests.

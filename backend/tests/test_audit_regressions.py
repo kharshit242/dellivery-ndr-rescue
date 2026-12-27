@@ -28,6 +28,14 @@ async def _noop(_attempt: int) -> None:
 
 
 class _NoCallLLM:
+    OVERALL_DEADLINE_SECONDS = 15.0
+
+    async def extract(self, *args, **kwargs):
+        raise AssertionError("LLM extract should not be called during deterministic regression tests")
+
+    async def verbalize(self, *args, **kwargs):
+        raise AssertionError("LLM verbalize should not be called during deterministic regression tests")
+
     async def decide(self, *args, **kwargs):
         raise AssertionError("LLM should not be called during deterministic regression tests")
 
@@ -43,7 +51,7 @@ async def session_factory():
 
 
 def _ops_headers() -> dict[str, str]:
-    token, _ = create_ops_token(OpsUser(email="test@dellivery.com", name="Fatima (NDR Desk)"), get_settings())
+    token, _ = create_ops_token(OpsUser(email="test@dellivery.com", name="NDR Desk Ops"), get_settings())
     return {"Authorization": f"Bearer {token}"}
 
 

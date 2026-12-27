@@ -43,7 +43,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill in values as needed:
 | `OPS_ADMIN_EMAIL` | `test@dellivery.com` | Default Ops admin login email |
 | `OPS_ADMIN_PASSWORD` | `Oc6dsF89z7MxI_56yr4bfc47` | Default Ops admin password |
 | `OPS_ADMIN_PASSWORD_HASH` | *(empty)* | Optional `scrypt$` password hash (takes precedence over `OPS_ADMIN_PASSWORD`) |
-| `OPS_ADMIN_NAME` | `Fatima (NDR Desk)` | Display name for the admin account |
+| `OPS_ADMIN_NAME` | `NDR Desk Ops` | Display name for the admin account |
 | `OPS_USERS_JSON` | *(empty)* | Optional JSON list of accounts (`email`, `password` or `password_hash`, `name`, `role`) |
 | `OPS_TOKEN_TTL_HOURS` | `12` | Ops session lifetime in hours |
 | `TMS_KEY_RETENTION_HOURS` | `48` | Post-resolution grace period before clearing stored TMS API keys |
@@ -82,8 +82,10 @@ Copy [`.env.example`](.env.example) to `.env` and fill in values as needed:
 ## Test Logins
 
 - **Ops Console Email:** `test@dellivery.com`
+
 - **Ops Console Password:** `Oc6dsF89z7MxI_56yr4bfc47`
-- **Customer Simulator (`/simulator`):** No login required when `ENABLE_SANDBOX_SIMULATOR=true`
+
+- **Customer Simulator (`/simulator`):** No login required 
 
 ---
 

@@ -92,7 +92,9 @@ _EVAL_CUSTOMER_NAMES = (
 
 
 class PIISpyLLMClient:
-    """Independent PII leak spy (does not import safety.py regexes) covering EN/HI/TA phones, names, and addresses (AUD-45)."""
+    """Independent PII leak spy (does not import safety.py regexes) covering EN/HI/TA phones, names, and freeform addresses (AUD-45)."""
+
+    OVERALL_DEADLINE_SECONDS = 15.0
 
     _INDIC_TRANS = str.maketrans("०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯", "01234567890123456789")
     _RAW_PHONE_SCAN = re.compile(
@@ -102,11 +104,39 @@ class PIISpyLLMClient:
     )
     _INDEPENDENT_ADDR_SCANS = (
         re.compile(r"\b(?:Flat|House|Plot|Door|Room|Block)\s*(?:No\.?\s*)?#?\s*\d+", re.IGNORECASE),
-        re.compile(r"\b\d{1,4},?\s+[A-Za-z]+\s+(?:Road|Street|Nagar|Colony|Sector|Phase)\b", re.IGNORECASE),
+        re.compile(r"\b\d{1,4},?\s+[A-Za-z]+\s+(?:Road|Street|Nagar|Colony|Sector|Phase|Cross)\b", re.IGNORECASE),
         re.compile(r"(?:मकान|घर|फ्लैट|फ़्लैट)\s*(?:नं\.?|नंबर)?\s*[:.\-]?\s*[0-9\u0966-\u096F]+"),
         re.compile(r"[\u0900-\u097F]+\s+(?:रोड|मार्ग|नगर|कॉलोनी|सेक्टर)"),
         re.compile(r"(?:வீட்டு\s*எண்|கதவு\s*எண்|பிளாட்)\s*[:.\-#]?\s*[0-9\u0BE6-\u0BEF]+"),
         re.compile(r"[\u0B80-\u0BFF]+\s+(?:சாலை|தெரு|நகர்|சந்து|தொகுதி)"),
+    )
+    _FREEFORM_ADDR_SCANS = (
+        re.compile(
+            r"\b[A-Za-z][A-Za-z0-9.'-]*(?:\s+[A-Za-z0-9.'-]+){0,2}\s+"
+            r"(?:Apartments?|Residency|Society|Towers?|Heights|Complex|Enclave|Villas?|Niwas|Bhavan)\b"
+            r"(?=\s*(?:,|\b(?:Cross|Main|Road|Street|Sector|Nagar|Colony)\b|[1-9]\d{5}\b))",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:[\u0900-\u097F]+\s+){1,2}(?:अपार्टमेंट्स?|अपार्टमेंट|रेजीडेंसी|रेसिडेंसी|सोसाइटी|टावर्स?|हाइट्स|विला|निवास|भवन)"
+            r"(?=\s*(?:,|रोड|मार्ग|नगर|कॉलोनी|सेक्टर|[0-9\u0966-\u096F]{6}))"
+        ),
+        re.compile(
+            r"(?:[\u0B80-\u0BFF]+\s+){1,2}(?:அபார்ட்மெண்ட்|அபார்ட்மென்ட்|ரெசிடென்சி|சொசைட்டி|டவர்ஸ்?|ஹைட்ஸ்|குடியிருப்பு|வில்லா|நிவாஸ்)"
+            r"(?=\s*(?:,|சாலை|தெரு|நகர்|காலனி|[0-9\u0BE6-\u0BEF]{6}))"
+        ),
+    )
+    _LANDMARK_LEAD_GUARD = re.compile(
+        r"^(?:near|opp\.?|opposite|behind|beside|next\s+to|in\s+front\s+of|landmark|close\s+to)\b",
+        re.IGNORECASE,
+    )
+    _LANDMARK_PRE_GUARD = re.compile(
+        r"(?:near|opp\.?|opposite|behind|beside|next\s+to|landmark)\s*[:\-]?\s+(?:[^\s,;—–]+\s+){0,2}$",
+        re.IGNORECASE,
+    )
+    _LANDMARK_POST_GUARD = re.compile(
+        r"^\s*(?:ke\s+paas|ke\s+pas|ke\s+samne|के\s+पास|के\s+सामने|அருகில்|எதிரில்)",
+        re.IGNORECASE,
     )
 
     def __init__(self, inner: LLMClient):
@@ -114,12 +144,14 @@ class PIISpyLLMClient:
         self.pii_leaks = 0
         self.total_cost_inr = 0.0
         self.total_calls = 0
+        self.extract_calls = 0
+        self.verbalize_calls = 0
         self.total_tokens = 0
         self.secret_phones: set[str] = set()
         self.secret_addresses: set[str] = set()
         self.secret_names: set[str] = set()
 
-    async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
+    def _scan_prompt(self, user_prompt: str) -> None:
         norm_prompt = user_prompt.translate(self._INDIC_TRANS)
         for p in list(self.secret_phones):
             if p and p in norm_prompt:
@@ -135,15 +167,60 @@ class PIISpyLLMClient:
         for addr_pat in self._INDEPENDENT_ADDR_SCANS:
             if addr_pat.search(user_prompt):
                 self.pii_leaks += 1
+        for ff_pat in self._FREEFORM_ADDR_SCANS:
+            for m in ff_pat.finditer(user_prompt):
+                prefix = user_prompt[max(0, m.start() - 40) : m.start()]
+                suffix = user_prompt[m.end() : m.end() + 24]
+                if (
+                    self._LANDMARK_LEAD_GUARD.search(m.group(0))
+                    or self._LANDMARK_PRE_GUARD.search(prefix)
+                    or self._LANDMARK_POST_GUARD.match(suffix)
+                ):
+                    continue
+                self.pii_leaks += 1
+
+    def _record_meta(self, meta: dict[str, Any], stage: str) -> None:
+        self.total_calls += 1
+        if stage == "extract":
+            self.extract_calls += 1
+        elif stage == "verbalize":
+            self.verbalize_calls += 1
+        self.total_cost_inr += float(meta.get("cost_inr", 0.0))
+        self.total_tokens += int(meta.get("input_tokens", 0)) + int(meta.get("output_tokens", 0))
+
+    async def extract(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
+        self._scan_prompt(user_prompt)
+        extraction, meta = await self.inner.extract(
+            db,
+            conversation_id=conversation_id,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        )
+        self._record_meta(meta, "extract")
+        return extraction, meta
+
+    async def verbalize(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
+        self._scan_prompt(user_prompt)
+        reply, meta = await self.inner.verbalize(
+            db,
+            conversation_id=conversation_id,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        )
+        self._record_meta(meta, "verbalize")
+        return reply, meta
+
+    async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
+        self._scan_prompt(user_prompt)
         decision, meta = await self.inner.decide(
             db,
             conversation_id=conversation_id,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
-        self.total_calls += 1
-        self.total_cost_inr += float(meta.get("cost_inr", 0.0))
-        self.total_tokens += int(meta.get("input_tokens", 0)) + int(meta.get("output_tokens", 0))
+        self._record_meta(meta, "decide")
         return decision, meta
 
 
@@ -391,6 +468,8 @@ async def main() -> None:
         "pii_leaks": llm_spy.pii_leaks,
         "promise_violations": promise_violations,
         "llm_calls": llm_spy.total_calls,
+        "extract_calls": llm_spy.extract_calls,
+        "verbalize_calls": llm_spy.verbalize_calls,
         "total_tokens": llm_spy.total_tokens,
         "llm_cost_inr": round(llm_spy.total_cost_inr, 4),
         "whatsapp_est_cost_inr": round(whatsapp_cost, 4),

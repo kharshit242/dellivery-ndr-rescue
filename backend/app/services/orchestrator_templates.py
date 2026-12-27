@@ -1,17 +1,116 @@
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from app.db.models import BrandConfig, Shipment
 
-# Fast-path affirmative phrases when awaiting Turn-2 confirmation (saves LLM cost & avoids misparses)
+# Fast-path pure affirmative phrases when awaiting Turn-2 confirmation (saves LLM cost & avoids misparses)
 AFFIRMATIVE_CONFIRMATIONS = {
-    "yes", "yes correct", "yeah", "yep", "ok", "okay", "confirm", "confirmed", "correct", "sure",
+    "yes", "yes correct", "yeah", "yep", "ok", "okay", "ok confirm", "confirm", "confirmed", "correct", "sure",
     "haan", "han", "haan sahi hai", "han sahi hai", "sahi hai", "theek hai", "thik hai", "ji haan", "ji",
     "हाँ", "हाँ सही है", "हां", "हां सही है", "सही है", "ठीक है", "जी हाँ",
     "ஆம்", "ஆம் சரி", "சரி", "ஆமாம்",
 }
+
+TONE_STYLE_GUIDES: dict[str, str] = {
+    "warm_professional": "Polite, composed, and reassuring; clear respectful phrasing without slang.",
+    "warm_friendly": "Kind, approachable, and upbeat; welcoming phrasing with gentle warmth.",
+    "friendly_casual": "Light, conversational, and relaxed; simple everyday words and short natural sentences.",
+    "concise_direct": "Brief, crisp, and straight to the point; zero filler words or extra pleasantries.",
+    "formal_premium": "Courteous, refined, and elevated; polished service language suited for luxury brands.",
+    "helpful_empathetic": "Understanding, patient, and supportive; briefly acknowledge inconvenience before guiding the next step.",
+}
+
+CONFIRMATION_CTAS: dict[str, str] = {
+    "en": "Reply YES to confirm.",
+    "hinglish": "Confirm karne ke liye Haan likhein.",
+    "hi": "पुष्टि के लिए हाँ लिखें।",
+    "ta": "உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
+}
+
+LOCALIZED_NEAR: dict[str, str] = {
+    "en": "near {landmark}",
+    "hinglish": "{landmark} ke paas",
+    "hi": "{landmark} के पास",
+    "ta": "{landmark} அருகில்",
+}
+
+LOCALIZED_SLOTS: dict[str, dict[str, str]] = {
+    "en": {"morning": "morning", "afternoon": "afternoon", "evening": "evening"},
+    "hinglish": {"morning": "subah", "afternoon": "dopahar", "evening": "shaam"},
+    "hi": {"morning": "सुबह", "afternoon": "दोपहर", "evening": "शाम"},
+    "ta": {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"},
+}
+
+GROUNDING_BUNDLE: dict[str, dict[str, str]] = {
+    "address_fee": {
+        "en": "There is no extra charge for updating your delivery address within a serviceable pincode.",
+        "hinglish": "Serviceable pincode mein delivery address update karne ka koi extra charge nahi hai.",
+        "hi": "सेवा योग्य पिनकोड के भीतर डिलीवरी पता अपडेट करने का कोई अतिरिक्त शुल्क नहीं है।",
+        "ta": "சேவைக்கு உட்பட்ட பின்கோடுக்குள் டெலிவரி முகவரியைப் புதுப்பிக்க கூடுதல் கட்டணம் இல்லை.",
+    },
+    "courier_call": {
+        "en": "Our delivery partner usually calls before arriving in your chosen slot. Please keep your phone reachable.",
+        "hinglish": "Delivery partner aapke chune hue slot par aane se pehle aamtaur par call karte hain. Kripya phone reachable rakhein.",
+        "hi": "हमारे डिलीवरी पार्टनर आमतौर पर आपके चुने गए समय से पहले कॉल करते हैं। कृपया अपना फ़ोन चालू रखें।",
+        "ta": "நீங்கள் தேர்ந்தெடுத்த நேரத்தில் வரும் முன் டெலிவரி கூட்டாளர் பொதுவாக அழைப்பார். தயவுசெய்து தொலைபேசியைத் தொடர்பில் வைத்திருக்கவும்.",
+    },
+    "delivery_window": {
+        "en": "Re-attempts run Monday to Saturday (no Sundays), from today up to 3 days ahead in morning (before 12 PM), afternoon (before 4 PM), or evening (before 8 PM) IST slots.",
+        "hinglish": "Re-attempt Monday se Saturday (Sunday band) tak, aaj se 3 din ke andar morning (12 PM tak), afternoon (4 PM tak), ya evening (8 PM tak) IST slots mein hota hai.",
+        "hi": "दोबारा डिलीवरी सोमवार से शनिवार (रविवार छोड़कर), आज से 3 दिनों के भीतर सुबह (12 PM से पहले), दोपहर (4 PM से पहले), या शाम (8 PM से पहले) IST में होती है।",
+        "ta": "மறுடெலிவரி திங்கள் முதல் சனி வரை (ஞாயிறு தவிர), இன்று முதல் 3 நாட்களுக்குள் காலை (12 PM முன்), மதியம் (4 PM முன்), அல்லது மாலை (8 PM முன்) IST நேரங்களில் நடைபெறும்.",
+    },
+    "payment_options": {
+        "en": "You can pay cash on delivery during re-attempt, or switch to prepaid via an online UPI/card payment link after confirming.",
+        "hinglish": "Aap delivery par cash (COD) de sakte hain, ya confirm karne ke baad online UPI/card payment link se prepaid kar sakte hain.",
+        "hi": "आप डिलीवरी पर नकद (COD) दे सकते हैं, या पुष्टि के बाद ऑनलाइन UPI/कार्ड भुगतान लिंक से प्रीपेड कर सकते हैं।",
+        "ta": "டெலிவரியின் போது பணமாக (COD) செலுத்தலாம், அல்லது உறுதிப்படுத்திய பிறகு ஆன்லைன் UPI/கார்டு இணைப்பு மூலம் ப்ரீபெய்டாக மாற்றலாம்.",
+    },
+}
+
+
+@dataclass
+class TurnOutcome:
+    """Typed deterministic result emitted between Stage 1 (Extract) and Stage 2 (Verbalize)."""
+
+    outcome_code: str
+    intent: str
+    language: str
+    reply_fallback: str
+    verified_facts: dict[str, Any] = field(default_factory=dict)
+    missing_fields: list[str] = field(default_factory=list)
+    already_collected_fields: list[str] = field(default_factory=list)
+    validation_reason: str | None = None
+    attempt_count: int = 0
+    faq_topic: str = "none"
+    faq_snippet: str | None = None
+    grounding_refs: list[str] = field(default_factory=list)
+    skip_verbalizer: bool = False
+    confirmation_kind: str | None = None  # "reattempt" | "address_update" | "prepaid" | "rto"
+    confirmation_summary_lines: list[str] = field(default_factory=list)
+    confirmation_cta: str | None = None
+    escalate_to_ops: bool = False
+
+
+def lookup_faq_snippet(faq_topic: str | None, lang: str) -> str | None:
+    if not faq_topic or faq_topic == "none":
+        return None
+    entry = GROUNDING_BUNDLE.get(faq_topic)
+    if not entry:
+        return None
+    return entry.get(lang, entry["en"])
+
+
+def assemble_confirmation_reply(intro: str, summary_lines: list[str], cta: str) -> str:
+    parts = [intro.strip()]
+    parts.extend(line.strip() for line in summary_lines if line.strip())
+    parts.append(cta.strip())
+    return "\n".join(parts)
+
 
 OPENING_TEMPLATES: dict[str, dict[str, str]] = {
     "CUSTOMER_NOT_REACHABLE": {
@@ -74,6 +173,8 @@ REMINDER_TEMPLATES = {
     "ta": "நினைவூட்டல்: உங்கள் {brand} ஆர்டர் ({item}) குறித்த உங்கள் பதிலுக்காகக் காத்திருக்கிறோம். புதிய டெலிவரி நேரம் அல்லது ரத்து செய்யத் தெரிவிக்கவும். நிறுத்த STOP என அனுப்பவும்.",
 }
 
+_TONE_GUIDE_BLOCK = "\n".join(f"  - {name}: {guide}" for name, guide in TONE_STYLE_GUIDES.items())
+
 SYSTEM_PROMPT = """You are Dellivery's multilingual WhatsApp NDR rescue assistant.
 STRICT RULES:
 1. Mirror the customer's EXACT language & script:
@@ -99,6 +200,67 @@ STRICT RULES:
 8. Relative dates in IST: today=0, tomorrow/kal/कल/நாளை=1, day after tomorrow/parso/परसों/நாளை மறுநாள்=2. Slots: morning, afternoon, evening.
 9. Be concise (1-3 WhatsApp sentences). Never invent order details or tracking info.
 10. Never output bracketed tokens like [UNIT_1] or [REDACTED_UNIT] in reply_text."""
+
+EXTRACT_SYSTEM_PROMPT = """You are Stage 1 (strict JSON extractor ONLY) for Dellivery's multilingual WhatsApp NDR rescue system. Do NOT generate reply text.
+RULES:
+1. Detect `language`: 'en' (English), 'hinglish' (Roman Hindi/English mix), 'hi' (Devanagari Hindi), 'ta' (Tamil script).
+2. Choose `intent`:
+   - "opt_out": customer wants messages stopped/unsubscribed.
+   - "close_politely": angry, frustrated, or abusive customer.
+   - "no_promise": customer asks for discount, refund, cashback, waiver, or free delivery.
+   - "rto": customer refuses, never ordered, or wants order cancelled/returned (e.g. "I never ordered this. Cancel it.", "wapas le jao", "रद्द कीजिए", "ரத்து செய்யுங்கள்").
+   - "prepaid": customer wants online UPI/prepaid payment link.
+   - "reattempt": customer wants a delivery re-attempt (or changes date/slot).
+   - "address_update": customer wants to update address (or provides address/pincode for a new update).
+   - "provide_slot": customer is supplying requested missing slot(s) (line1/landmark/pincode or date/slot) for an active partial `pending_action` without switching actions.
+   - "confirm_pending": customer confirms the pending action (including premature "yes" when `ready_to_write` is false).
+   - "reject_pending": customer explicitly cancels/rejects the pending proposal without proposing a replacement.
+   - "redirect": off-topic chat (cricket, weather, jokes).
+   - "clarify": questions, FAQs, vague acknowledgements, or ambiguous replies without a new action.
+3. Choose `faq_topic`:
+   - "address_fee": asks if changing address costs extra / charges / fees.
+   - "courier_call": asks if delivery partner will call before arriving.
+   - "delivery_window": asks about delivery days, Sundays, IST cutoffs, or time slots.
+   - "payment_options": asks about COD vs online UPI/prepaid options.
+   - "none": no FAQ question present.
+   On MIXED turns (e.g., "Near SBI ATM — any extra charge for changing address?"), extract BOTH the slot (`address_landmark="SBI ATM"`) AND `faq_topic="address_fee"`.
+4. ADDRESS EXTRACTION:
+   - Keep [UNIT_1], [UNIT_2] tokens unchanged inside `address_line1` (e.g., "[UNIT_1], [UNIT_2], Sector 21").
+   - Put house/flat/plot/building/apartment + street/sector/colony in `address_line1`.
+   - Put ONLY the landmark name in `address_landmark` (omit "near", "opp", "opposite", "landmark", "ke paas", "के पास", "அருகில்").
+   - Put ANY pincode digits mentioned (even invalid 5-digit ones like "41102" or Indic digits) into `address_pincode`.
+   - Never extract FAQ questions or complaints into `address_line1` or `address_landmark`.
+5. REATTEMPT EXTRACTION (IST):
+   - today/aaj/आज/இன்று=0, tomorrow/kal/कल/நாளை=1, day after/parso/परसों/நாளை மறுநாள்=2.
+   - `explicit_date`: YYYY-MM-DD only when customer gave an explicit calendar date.
+   - `slot`: "morning", "afternoon", or "evening".
+6. Never invent fields not stated in `latest_customer_message`. Leave unmentioned fields null."""
+
+VERBALIZE_SYSTEM_PROMPT = f"""You are Stage 2 (grounded WhatsApp reply writer) for Dellivery's multilingual NDR rescue assistant.
+STRICT GROUNDING RULES:
+1. Mirror `language` EXACTLY:
+   - 'en' -> English only (no Devanagari or Tamil)
+   - 'hinglish' -> Roman-script Hindi/English mix (no Devanagari or Tamil)
+   - 'hi' -> Hindi in Devanagari script ONLY
+   - 'ta' -> Tamil in Tamil script ONLY
+2. Match `brand_tone` using its style guide:
+{_TONE_GUIDE_BLOCK}
+3. NEVER invent order details, dates, pincodes, fees, tracking numbers, or policies outside `verified_facts`, `faq_snippet`, and `grounding_refs`.
+4. NEVER ask again for fields listed in `already_collected_fields`. Ask ONLY for fields listed in `missing_fields`.
+5. CONFIRMATION TURNS (when `confirmation_kind` is non-null):
+   - Write ONLY a single warm/tone-matched lead-in sentence (maximum 15 words).
+   - Do NOT repeat verified dates, slots, addresses, landmarks, pincodes, amounts, or any CTA like "Reply YES", "Haan likhein", "हाँ लिखें", or "ஆம் என". Python appends the exact verified summary block and confirmation CTA directly below your lead-in.
+   - Do NOT claim or imply the action is already scheduled, booked, updated, confirmed, or completed! (Use pending/review phrasing such as "Please double-check your details below:" or "Once you confirm, we'll schedule this:").
+6. CLARIFY / MIXED TURNS (when `faq_snippet` is present):
+   - Directly answer the customer's actual wording in `latest_customer_message` using `faq_snippet`.
+   - If `missing_fields` is non-empty, end by briefly asking ONLY for those still-missing field(s).
+7. VALIDATION HINTS:
+   - If `validation_reason` is provided, explain the exact issue clearly so the customer can fix it.
+   - If `escalation_offered` is true, gently mention they can also reach support/human ops for assistance.
+8. SAFETY & TOKENS:
+   - NEVER promise, imply, or offer any discount, refund, cashback, waiver, or free delivery.
+   - NEVER output bracketed placeholder or redaction tokens like [UNIT_1], [REDACTED], [REDACTED_PHONE], or [CUSTOMER_PII].
+9. Keep non-confirmation replies concise (1-3 WhatsApp sentences)."""
 
 
 def resolve_brand_language(lang: str, brand_cfg: BrandConfig) -> str:
@@ -166,18 +328,13 @@ def slot_passed_reply(
     future_dates = [d for d in valid_dates if d > today]
     dates_str = ", ".join(d.strftime("%a %d %b") for d in (future_dates or valid_dates))
     if open_today:
-        slot_labels = {
-            "en": {"morning": "morning", "afternoon": "afternoon", "evening": "evening"},
-            "hinglish": {"morning": "subah", "afternoon": "dopahar", "evening": "shaam"},
-            "hi": {"morning": "सुबह", "afternoon": "दोपहर", "evening": "शाम"},
-            "ta": {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"},
-        }[lang]
+        slot_labels = LOCALIZED_SLOTS[lang]
         open_str = ", ".join(slot_labels.get(s, s) for s in open_today)
         return {
             "en": f"That {slot} slot for today has already passed. Still open today: {open_str} — or pick another date ({dates_str}, no Sundays).",
             "hinglish": f"Aaj ka {slot} slot nikal chuka hai. Aaj available slots: {open_str} — ya koi aur date ({dates_str}, Sunday nahi) batayein.",
-            "hi": f"आज का {slot} समय निकल चुका है। आज उपलब्ध समय: {open_str} — या कोई अन्य तारीख ({dates_str}, रविवार छोड़कर) चुनें।",
-            "ta": f"இன்றைய {slot} நேரம் கடந்துவிட்டது. இன்று உள்ள நேரங்கள்: {open_str} — அல்லது வேறு தேதியை ({dates_str}, ஞாயிறு தவிர) தேர்வு செய்யவும்.",
+            "hi": f"आज का {slot_labels.get(slot or '', slot or '')} समय निकल चुका है। आज उपलब्ध समय: {open_str} — या कोई अन्य तारीख ({dates_str}, रविवार छोड़कर) चुनें।",
+            "ta": f"இன்றைய {slot_labels.get(slot or '', slot or '')} நேரம் கடந்துவிட்டது. இன்று உள்ள நேரங்கள்: {open_str} — அல்லது வேறு தேதியை ({dates_str}, ஞாயிறு தவிர) தேர்வு செய்யவும்.",
         }[lang]
     return {
         "en": f"All delivery slots for today have closed. Please choose another date ({dates_str} — no Sundays) and slot (morning, afternoon, or evening).",
@@ -187,76 +344,356 @@ def slot_passed_reply(
     }[lang]
 
 
-def pick_date_slot_reply(valid_dates: list[date], lang: str) -> str:
+def pick_date_slot_reply(
+    valid_dates: list[date],
+    lang: str,
+    *,
+    missing_fields: list[str] | None = None,
+    validation_reason: str | None = None,
+    escalation_contact: str | None = None,
+) -> str:
     dates_str = ", ".join(d.strftime("%a %d %b") for d in valid_dates)
+    prefix = ""
+    if validation_reason == "out_of_window":
+        prefix = {
+            "en": "That date is outside our delivery window. ",
+            "hinglish": "Woh date hamari delivery window ke bahar hai. ",
+            "hi": "वह तारीख हमारी डिलीवरी समय-सीमा से बाहर है। ",
+            "ta": "அந்த தேதி எங்கள் டெலிவரி காலக்கெடுவுக்கு வெளியே உள்ளது. ",
+        }[lang]
+    elif validation_reason == "sunday_not_allowed":
+        prefix = {
+            "en": "We don't deliver on Sundays. ",
+            "hinglish": "Sunday ko delivery nahi hoti hai. ",
+            "hi": "रविवार को डिलीवरी नहीं होती है। ",
+            "ta": "ஞாயிற்றுக்கிழமை டெலிவரி இல்லை. ",
+        }[lang]
+    elif validation_reason == "not_ready_to_confirm":
+        prefix = {
+            "en": "I don't have enough details to confirm yet. ",
+            "hinglish": "Abhi confirm karne ke liye poori detail nahi mili hai. ",
+            "hi": "अभी पुष्टि करने के लिए पूरी जानकारी नहीं मिली है। ",
+            "ta": "இன்னும் உறுதிப்படுத்த முழு விவரங்கள் கிடைக்கவில்லை. ",
+        }[lang]
+
+    if missing_fields == ["slot"]:
+        body = {
+            "en": "Please pick a delivery time slot (morning, afternoon, or evening).",
+            "hinglish": "Kripya delivery time slot (subah, dopahar, ya shaam) batayein.",
+            "hi": "कृपया डिलीवरी का समय (सुबह, दोपहर या शाम) बताएं।",
+            "ta": "தயவுசெய்து டெலிவரி நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
+        }[lang]
+    else:
+        body = {
+            "en": f"Please pick a delivery date ({dates_str} — no Sundays) and time slot (morning, afternoon, or evening).",
+            "hinglish": f"Kripya delivery date ({dates_str} — Sunday nahi) aur slot (subah, dopahar, ya shaam) batayein.",
+            "hi": f"कृपया डिलीवरी की तारीख ({dates_str} — रविवार छोड़कर) और समय (सुबह, दोपहर या शाम) बताएं।",
+            "ta": f"தயவுசெய்து டெலிவரி தேதி ({dates_str} — ஞாயிறு தவிர) மற்றும் நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
+        }[lang]
+
+    esc_suffix = _escalation_suffix(escalation_contact, lang) if escalation_contact else ""
+    return f"{prefix}{body}{esc_suffix}"
+
+
+def _escalation_suffix(contact: str, lang: str) -> str:
     return {
-        "en": f"Please pick a delivery date ({dates_str} — no Sundays) and time slot (morning, afternoon, or evening).",
-        "hinglish": f"Kripya delivery date ({dates_str} — Sunday nahi) aur slot (subah, dopahar, ya shaam) batayein.",
-        "hi": f"कृपया डिलीवरी की तारीख ({dates_str} — रविवार छोड़कर) और समय (सुबह, दोपहर या शाम) बताएं।",
-        "ta": f"தயவுசெய்து டெலிவரி தேதி ({dates_str} — ஞாயிறு தவிர) மற்றும் நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
+        "en": f" If you prefer, our support team can assist you at {contact}.",
+        "hinglish": f" Agar chahein to hamari support team {contact} par madad kar sakti hai.",
+        "hi": f" यदि आप चाहें तो हमारी सपोर्ट टीम {contact} पर आपकी मदद कर सकती है।",
+        "ta": f" விருப்பப்பட்டால் எங்கள் ஆதரவுக் குழு {contact} இல் உதவும்.",
+    }[lang]
+
+
+def confirm_reattempt_summary(date_iso: str, slot: str, sunday_shifted: bool, lang: str) -> list[str]:
+    slot_label = LOCALIZED_SLOTS.get(lang, LOCALIZED_SLOTS["en"]).get(slot, slot)
+    lines: list[str] = []
+    if sunday_shifted:
+        lines.append({
+            "en": "Note: We don't deliver on Sundays, so I moved it to Monday.",
+            "hinglish": "Note: Sunday delivery nahi hoti, isliye Monday set kiya hai.",
+            "hi": "ध्यान दें: रविवार को डिलीवरी नहीं होती, इसलिए सोमवार चुना गया है।",
+            "ta": "குறிப்பு: ஞாயிற்றுக்கிழமை டெலிவரி இல்லை, எனவே திங்கட்கிழமைக்கு மாற்றப்பட்டுள்ளது.",
+        }[lang])
+    lines.append(f"{date_iso} ({slot_label})")
+    return lines
+
+
+def confirm_reattempt_intro(lang: str) -> str:
+    return {
+        "en": "Please double-check your proposed delivery slot below:",
+        "hinglish": "Kripya apna naya delivery slot neeche check karein:",
+        "hi": "कृपया नीचे दिया गया डिलीवरी समय जांचें:",
+        "ta": "கீழே உள்ள டெலிவரி நேரத்தைச் சரிபார்க்கவும்:",
     }[lang]
 
 
 def confirm_reattempt_reply(date_iso: str, slot: str, sunday_shifted: bool, lang: str) -> str:
-    sunday_note = ""
-    if sunday_shifted:
-        sunday_note = {
-            "en": "Note: We don't deliver on Sundays, so I moved it to Monday. ",
-            "hinglish": "Note: Sunday delivery nahi hoti, isliye Monday set kiya hai. ",
-            "hi": "ध्यान दें: रविवार को डिलीवरी नहीं होती, इसलिए सोमवार चुना गया है। ",
-            "ta": "குறிப்பு: ஞாயிற்றுக்கிழமை டெலிவரி இல்லை, எனவே திங்கட்கிழமைக்கு மாற்றப்பட்டுள்ளது. ",
-        }[lang]
-    return {
-        "en": f"{sunday_note}Just to confirm: re-attempt delivery on {date_iso} ({slot})? Please reply Yes to confirm.",
-        "hinglish": f"{sunday_note}Confirm karein: delivery {date_iso} ({slot}) ko schedule kar doon? Confirm karne ke liye Haan likhein.",
-        "hi": f"{sunday_note}कृपया पुष्टि करें: क्या डिलीवरी {date_iso} ({slot}) के लिए तय कर दूँ? पुष्टि के लिए हाँ लिखें।",
-        "ta": f"{sunday_note}உறுதிப்படுத்தவும்: {date_iso} ({slot}) அன்று டெலிவரி செய்யலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
-    }[lang]
+    return assemble_confirmation_reply(
+        confirm_reattempt_intro(lang),
+        confirm_reattempt_summary(date_iso, slot, sunday_shifted, lang),
+        CONFIRMATION_CTAS[lang],
+    )
 
 
-def invalid_pincode_reply(pincode: str, lang: str) -> str:
-    return {
+def invalid_pincode_reply(pincode: str, lang: str, *, escalation_contact: str | None = None) -> str:
+    base = {
         "en": f"Pincode {pincode} is invalid or not serviceable. Please share a valid 6-digit pincode for your address.",
         "hinglish": f"Pincode {pincode} galat ya unserviceable hai. Kripya sahi 6-digit pincode share karein.",
         "hi": f"पिनकोड {pincode} अमान्य या अनुपलब्ध है। कृपया सही 6 अंकों का पिनकोड बताएं।",
         "ta": f"பின்கோடு {pincode} தவறானது அல்லது சேவைக்கு உட்படாதது. தயவுசெய்து சரியான 6 இலக்க பின்கோடை அனுப்பவும்.",
     }[lang]
+    return base + (_escalation_suffix(escalation_contact, lang) if escalation_contact else "")
 
 
-def missing_address_reply(lang: str) -> str:
+_FIELD_LABELS: dict[str, dict[str, str]] = {
+    "en": {
+        "line1": "house/flat number",
+        "landmark": "nearby landmark",
+        "pincode": "valid 6-digit pincode",
+        "date": "delivery date",
+        "slot": "time slot (morning/afternoon/evening)",
+    },
+    "hinglish": {
+        "line1": "house/flat number",
+        "landmark": "landmark",
+        "pincode": "sahi 6-digit pincode",
+        "date": "delivery date",
+        "slot": "time slot (subah/dopahar/shaam)",
+    },
+    "hi": {
+        "line1": "घर/फ्लैट नंबर",
+        "landmark": "नज़दीकी लैंडमार्क",
+        "pincode": "6 अंकों का पिनकोड",
+        "date": "डिलीवरी की तारीख",
+        "slot": "समय (सुबह/दोपहर/शाम)",
+    },
+    "ta": {
+        "line1": "வீடு/பிளாட் எண்",
+        "landmark": "அருகிலுள்ள அடையாளம்",
+        "pincode": "6 இலக்க பின்கோடு",
+        "date": "டெலிவரி தேதி",
+        "slot": "நேரம் (காலை/மதியம்/மாலை)",
+    },
+}
+
+
+def missing_address_reply(
+    lang: str,
+    *,
+    missing_fields: list[str] | None = None,
+    validation_reason: str | None = None,
+    faq_snippet: str | None = None,
+    escalation_contact: str | None = None,
+) -> str:
+    fields = missing_fields or ["line1", "landmark", "pincode"]
+    labels = _FIELD_LABELS.get(lang, _FIELD_LABELS["en"])
+    joined = ", ".join(labels.get(f, f) for f in fields)
+    prefix = f"{faq_snippet} " if faq_snippet else ""
+    if validation_reason == "not_ready_to_confirm":
+        prefix += {
+            "en": "Before confirming, I still need: ",
+            "hinglish": "Confirm karne se pehle mujhe abhi chahiye: ",
+            "hi": "पुष्टि करने से पहले कृपया अभी यह भी बताएं: ",
+            "ta": "உறுதிப்படுத்தும் முன் இன்னும் தேவைப்படுவது: ",
+        }[lang]
+        body = {
+            "en": f"{joined}.",
+            "hinglish": f"{joined}.",
+            "hi": f"{joined}।",
+            "ta": f"{joined}.",
+        }[lang]
+    elif set(fields) == {"line1", "landmark", "pincode"}:
+        body = {
+            "en": "Please share your complete address including house/flat number, a nearby landmark, and a valid 6-digit pincode.",
+            "hinglish": "Kripya poora address — house/flat number, landmark aur 6-digit pincode — share karein.",
+            "hi": "कृपया पूरा पता — घर/फ्लैट नंबर, नज़दीकी लैंडमार्क और 6 अंकों का पिनकोड — साझा करें।",
+            "ta": "தயவுசெய்து வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடை முழுமையாகப் பகிரவும்.",
+        }[lang]
+    else:
+        body = {
+            "en": f"Thanks! To complete your address update, please share your {joined}.",
+            "hinglish": f"Shukriya! Address update poora karne ke liye kripya apna {joined} share karein.",
+            "hi": f"धन्यवाद! पता अपडेट पूरा करने के लिए कृपया अपना {joined} बताएं।",
+            "ta": f"நன்றி! முகவரி புதுப்பிப்பை முடிக்க தயவுசெய்து {joined} பகிரவும்.",
+        }[lang]
+    esc_suffix = _escalation_suffix(escalation_contact, lang) if escalation_contact else ""
+    return f"{prefix}{body}{esc_suffix}"
+
+
+def confirm_address_summary(line1: str, landmark: str, city: str, pincode: str, lang: str) -> list[str]:
+    near_part = LOCALIZED_NEAR.get(lang, LOCALIZED_NEAR["en"]).format(landmark=landmark)
+    return [f"{line1} • {near_part} • {city} - {pincode}"]
+
+
+def confirm_address_intro(lang: str) -> str:
     return {
-        "en": "Please share your complete address including house/flat number, a nearby landmark, and a valid 6-digit pincode.",
-        "hinglish": "Kripya poora address — house/flat number, landmark aur 6-digit pincode — share karein.",
-        "hi": "कृपया पूरा पता — घर/फ्लैट नंबर, नज़दीकी लैंडमार्क और 6 अंकों का पिनकोड — साझा करें।",
-        "ta": "தயவுசெய்து வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடை முழுமையாகப் பகிரவும்.",
+        "en": "Please confirm your updated delivery address below:",
+        "hinglish": "Kripya neeche diya gaya naya address check karein:",
+        "hi": "कृपया नीचे दिया गया नया पता जांचें:",
+        "ta": "கீழே உள்ள புதிய முகவரியைச் சரிபார்க்கவும்:",
     }[lang]
 
 
 def confirm_address_reply(line1: str, landmark: str, city: str, pincode: str, lang: str) -> str:
+    return assemble_confirmation_reply(
+        confirm_address_intro(lang),
+        confirm_address_summary(line1, landmark, city, pincode, lang),
+        CONFIRMATION_CTAS[lang],
+    )
+
+
+def confirm_prepaid_summary(cod_amount: int, lang: str) -> list[str]:
+    return [{
+        "en": f"Switch COD ₹{cod_amount} order to online prepaid payment link",
+        "hinglish": f"COD ₹{cod_amount} order ko online prepaid payment link par switch karein",
+        "hi": f"₹{cod_amount} COD ऑर्डर को ऑनलाइन प्रीपेड भुगतान लिंक में बदलें",
+        "ta": f"₹{cod_amount} COD ஆர்டரை ஆன்லைன் ப்ரீபெய்ட் கட்டண இணைப்பாக மாற்றுக",
+    }[lang]]
+
+
+def confirm_prepaid_intro(lang: str) -> str:
     return {
-        "en": f"Please confirm your updated address: {line1}, near {landmark}, {city} - {pincode}. Reply Yes to confirm.",
-        "hinglish": f"Kripya naya address confirm karein: {line1}, {landmark} ke paas, {city} - {pincode}. Confirm karne ke liye Haan likhein.",
-        "hi": f"कृपया नया पता पुष्टि करें: {line1}, {landmark} के पास, {city} - {pincode}। पुष्टि के लिए हाँ लिखें।",
-        "ta": f"புதிய முகவரியை உறுதிப்படுத்தவும்: {line1}, {landmark} அருகில், {city} - {pincode}. உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
+        "en": "Please confirm switching your payment method below:",
+        "hinglish": "Kripya payment option change neeche check karein:",
+        "hi": "कृपया भुगतान विकल्प बदलने की जानकारी जांचें:",
+        "ta": "கட்டண முறை மாற்றத்தைக் கீழே சரிபார்க்கவும்:",
     }[lang]
 
 
 def confirm_prepaid_prompt(cod_amount: int, lang: str) -> str:
+    return assemble_confirmation_reply(
+        confirm_prepaid_intro(lang),
+        confirm_prepaid_summary(cod_amount, lang),
+        CONFIRMATION_CTAS[lang],
+    )
+
+
+def confirm_rto_summary(brand: str, lang: str) -> list[str]:
+    return [{
+        "en": f"Cancel delivery and return shipment to {brand}",
+        "hinglish": f"Delivery cancel karke {brand} ko return (RTO) mark karein",
+        "hi": f"डिलीवरी रद्द करके {brand} को वापस (रिटर्न) भेजें",
+        "ta": f"டெலிவரியை ரத்து செய்து {brand}-க்கு திருப்பி அனுப்புக",
+    }[lang]]
+
+
+def confirm_rto_intro(lang: str) -> str:
     return {
-        "en": f"Shall I switch your ₹{cod_amount} COD order to prepaid and send you the online payment link? Reply Yes to confirm.",
-        "hinglish": f"Kya main aapka ₹{cod_amount} COD order prepaid karke online payment link bhej doon? Confirm karne ke liye Haan likhein.",
-        "hi": f"क्या मैं आपके ₹{cod_amount} COD ऑर्डर को प्रीपेड में बदलकर ऑनलाइन भुगतान लिंक भेज दूँ? पुष्टि के लिए हाँ लिखें।",
-        "ta": f"உங்கள் ₹{cod_amount} COD ஆர்டரை ஆன்லைன் ப்ரீபெய்டாக மாற்றி கட்டண இணைப்பை அனுப்பலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
+        "en": "Please double-check your cancellation request below:",
+        "hinglish": "Kripya return/cancel request neeche check karein:",
+        "hi": "कृपया रद्द/रिटर्न अनुरोध की जानकारी नीचे जांचें:",
+        "ta": "ரத்து/திருப்பி அனுப்பும் கோரிக்கையைக் கீழே சரிபார்க்கவும்:",
     }[lang]
 
 
 def confirm_rto_prompt(brand: str, lang: str) -> str:
+    return assemble_confirmation_reply(
+        confirm_rto_intro(lang),
+        confirm_rto_summary(brand, lang),
+        CONFIRMATION_CTAS[lang],
+    )
+
+
+def clarify_fallback_reply(
+    lang: str,
+    *,
+    faq_snippet: str | None = None,
+    missing_fields: list[str] | None = None,
+) -> str:
+    if faq_snippet and missing_fields:
+        labels = _FIELD_LABELS.get(lang, _FIELD_LABELS["en"])
+        joined = ", ".join(labels.get(f, f) for f in missing_fields)
+        reminder = {
+            "en": f"Whenever you're ready, please share your {joined}.",
+            "hinglish": f"Jab ready hon, kripya apna {joined} share karein.",
+            "hi": f"जब आप तैयार हों, कृपया अपना {joined} बताएं।",
+            "ta": f"தயாரானதும், தயவுசெய்து {joined} பகிரவும்.",
+        }[lang]
+        return f"{faq_snippet} {reminder}"
+    if faq_snippet:
+        follow = {
+            "en": "Would you like to reschedule, update your address, switch to prepaid, or return the order?",
+            "hinglish": "Kya aap delivery reschedule, address update, prepaid, ya return karna chahenge?",
+            "hi": "क्या आप दोबारा डिलीवरी, पता अपडेट, प्रीपेड, या रिटर्न चुनना चाहेंगे?",
+            "ta": "மீண்டும் டெலிவரி, முகவரி புதுப்பிப்பு, ப்ரீபெய்ட் அல்லது திருப்பி அனுப்ப விரும்புகிறீர்களா?",
+        }[lang]
+        return f"{faq_snippet} {follow}"
+    if missing_fields:
+        return missing_address_reply(lang, missing_fields=missing_fields)
     return {
-        "en": f"Just to confirm: should I cancel this delivery and return the shipment to {brand}? Reply Yes to confirm.",
-        "hinglish": f"Confirm karein: kya main is order ko cancel karke {brand} ko return mark kar doon? Confirm karne ke liye Haan likhein.",
-        "hi": f"कृपया पुष्टि करें: क्या मैं इस ऑर्डर को रद्द करके {brand} को वापस भेज दूँ? पुष्टि के लिए हाँ लिखें।",
-        "ta": f"உறுதிப்படுத்தவும்: இந்த ஆர்டரை ரத்து செய்து {brand}-க்கு திருப்பி அனுப்பலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
+        "en": "How would you like to proceed with your delivery — reschedule, update address, switch to prepaid, or return it?",
+        "hinglish": "Aap delivery ke saath kya karna chahte hain — reschedule, address update, prepaid, ya return?",
+        "hi": "आप इस डिलीवरी के लिए क्या करना चाहेंगे — नया समय, पता अपडेट, प्रीपेड, या रिटर्न?",
+        "ta": "இந்த டெலிவரிக்கு நீங்கள் என்ன செய்ய விரும்புகிறீர்கள் — புதிய நேரம், முகவரி புதுப்பிப்பு, ப்ரீபெய்ட் அல்லது திருப்பி அனுப்புதல்?",
     }[lang]
+
+
+def reject_pending_reply(lang: str) -> str:
+    return {
+        "en": "No problem, I've cancelled that proposal. Would you like to choose a different date/slot, update your address, pay prepaid, or return the order?",
+        "hinglish": "Koi baat nahi, maine woh proposal cancel kar diya hai. Kya aap koi aur date/slot, address update, prepaid, ya return choose karna chahenge?",
+        "hi": "कोई बात नहीं, मैंने वह प्रस्ताव रद्द कर दिया है। क्या आप कोई अन्य तारीख/समय, पता अपडेट, प्रीपेड, या रिटर्न चुनना चाहेंगे?",
+        "ta": "பரவாயில்லை, அந்த முன்மொழிவை ரத்து செய்துவிட்டேன். வேறு தேதி/நேரம், முகவரி புதுப்பிப்பு, ப்ரீபெய்ட் அல்லது திருப்பி அனுப்புவதைத் தேர்வு செய்யலாமா?",
+    }[lang]
+
+
+_CTA_LEAK_RE = re.compile(
+    r"\b(?:reply\s+yes|haan\s+likhein|han\s+likhein|confirm\s+karne\s+ke\s+liye)\b"
+    r"|हाँ\s+लिखें|हां\s+लिखें|पुष्टि\s+के\s+लिए\s+हाँ"
+    r"|ஆம்\s+என\s+அனுப்ப|உறுதிப்படுத்த\s+ஆம்",
+    re.IGNORECASE,
+)
+
+
+def check_confirmation_intro(intro: str, outcome: TurnOutcome) -> tuple[bool, str | None]:
+    """Ensures Stage 2 confirmation lead-in stays concise (~1 sentence) and never duplicates verified details."""
+    cleaned = (intro or "").strip()
+    if not cleaned:
+        return False, "empty_reply"
+    words = cleaned.split()
+    if len(words) > 22:
+        return False, "confirmation_intro_too_long"
+    if _CTA_LEAK_RE.search(cleaned):
+        return False, "confirmation_intro_duplicate_facts"
+
+    from app.services.safety import normalize_indic_digits
+
+    norm_lower = normalize_indic_digits(cleaned).lower()
+    facts = outcome.verified_facts
+
+    if outcome.confirmation_kind == "address_update":
+        pin = str(facts.get("pincode") or "").strip()
+        landmark = str(facts.get("landmark") or "").strip().lower()
+        if pin and pin in norm_lower:
+            return False, "confirmation_intro_duplicate_facts"
+        if len(landmark) >= 3 and landmark in norm_lower:
+            return False, "confirmation_intro_duplicate_facts"
+    elif outcome.confirmation_kind == "reattempt":
+        date_iso = str(facts.get("date") or "").strip()
+        slot = str(facts.get("slot") or "").strip().lower()
+        if date_iso:
+            if date_iso in norm_lower:
+                return False, "confirmation_intro_duplicate_facts"
+            try:
+                day_num = date.fromisoformat(date_iso).day
+                month_pat = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*"
+                if re.search(rf"\b0?{day_num}\s*{month_pat}|{month_pat}\s*0?{day_num}\b", norm_lower):
+                    return False, "confirmation_intro_duplicate_facts"
+            except ValueError:
+                pass
+        if slot:
+            slot_words = {
+                "morning": ("morning", "subah", "सुबह", "காலை"),
+                "afternoon": ("afternoon", "dopahar", "दोपहर", "மதியம்"),
+                "evening": ("evening", "shaam", "sham", "शाम", "மாலை"),
+            }.get(slot, (slot,))
+            if any(w in norm_lower for w in slot_words):
+                return False, "confirmation_intro_duplicate_facts"
+    elif outcome.confirmation_kind == "prepaid":
+        cod = str(facts.get("cod_amount") or "").strip()
+        if cod and re.search(rf"\b{re.escape(cod)}\b", norm_lower):
+            return False, "confirmation_intro_duplicate_facts"
+    return True, None
 
 
 def committed_action_reply(

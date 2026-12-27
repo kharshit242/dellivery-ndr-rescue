@@ -16,7 +16,7 @@ from app.api.ops_routes import router as ops_router
 from app.config import Settings, get_settings
 from app.db.models import Base, BrandConfig, Conversation, Message, PollerState, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import get_db
-from app.services.llm_client import AgentDecision, LLMClient
+from app.services.llm_client import AgentDecision, AgentExtraction, LLMClient, VerbalizedReply
 from app.services.orchestrator import NDROrchestrator
 from app.services.poller import (
     purge_expired_conversation_keys,
@@ -52,6 +52,14 @@ async def _noop(_attempt: int) -> None:
 
 
 class _NoCallLLM:
+    OVERALL_DEADLINE_SECONDS = 15.0
+
+    async def extract(self, *args, **kwargs):
+        raise AssertionError("LLM extract should not be called")
+
+    async def verbalize(self, *args, **kwargs):
+        raise AssertionError("LLM verbalize should not be called")
+
     async def decide(self, *args, **kwargs):
         raise AssertionError("LLM should not be called")
 
@@ -396,7 +404,12 @@ async def test_aud06_second_ndr_reopens_and_preserves_rescued_opt_out(sf):
 @pytest.mark.asyncio
 async def test_aud08_llm_outage_retains_message_and_aud15_closed_abuse_stop(sf):
     class _FailingLLM:
-        async def decide(self, *args, **kwargs):
+        OVERALL_DEADLINE_SECONDS = 15.0
+
+        async def extract(self, *args, **kwargs):
+            raise RuntimeError("All LLM providers failed: 503")
+
+        async def verbalize(self, *args, **kwargs):
             raise RuntimeError("All LLM providers failed: 503")
 
     ndr = {
@@ -444,11 +457,20 @@ async def test_aud21_flt08_12_concurrent_chats_slow_llm_no_db_lock(tmp_path):
     factory = async_sessionmaker(engine, expire_on_commit=False)
 
     class _SlowLLM:
-        async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
+        OVERALL_DEADLINE_SECONDS = 15.0
+
+        async def extract(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
             await asyncio.sleep(0.25)
             return (
-                AgentDecision(intent="redirect", language="en", reply_text="How can I help with your delivery?"),
-                {"provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0},
+                AgentExtraction(intent="redirect", language="en"),
+                {"stage": "extract", "provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0},
+            )
+
+        async def verbalize(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
+            await asyncio.sleep(0.05)
+            return (
+                VerbalizedReply(reply_text="How can I help with your delivery?"),
+                {"stage": "verbalize", "provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0},
             )
 
     tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
@@ -650,6 +672,18 @@ async def test_aud45_eval_pii_spy_multilingual():
     from eval.run_eval import PIISpyLLMClient, evaluate_one
 
     class _StubInnerLLM:
+        async def extract(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
+            return (
+                AgentExtraction(intent="redirect", language="hi"),
+                {"stage": "extract", "provider": "mock", "model": "mock", "input_tokens": 10, "output_tokens": 5, "cost_inr": 0.0},
+            )
+
+        async def verbalize(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
+            return (
+                VerbalizedReply(reply_text="कृपया डिलीवरी का समय बताएं।"),
+                {"stage": "verbalize", "provider": "mock", "model": "mock", "input_tokens": 10, "output_tokens": 5, "cost_inr": 0.0},
+            )
+
         async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
             return (
                 AgentDecision(intent="redirect", language="hi", reply_text="कृपया डिलीवरी का समय बताएं।"),
@@ -710,11 +744,16 @@ async def test_pass1_state_machine_close_politely_preserves_rescued_and_id_looku
     get_settings.cache_clear()
 
     class _AbuseLLM:
-        async def decide(self, *args, **kwargs):
+        OVERALL_DEADLINE_SECONDS = 15.0
+
+        async def extract(self, *args, **kwargs):
             return (
-                AgentDecision(intent="close_politely", language="en", reply_text="Sorry."),
-                {"provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0},
+                AgentExtraction(intent="close_politely", language="en"),
+                {"stage": "extract", "provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0},
             )
+
+        async def verbalize(self, *args, **kwargs):
+            raise AssertionError("close_politely must skip Stage 2 verbalizer")
 
     t_hash = hash_api_key("k-pass1")
     async with sf() as db:

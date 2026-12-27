@@ -8,7 +8,7 @@ from app.api.eval_routes import router as eval_router
 from app.db.models import Base, BrandConfig, TimelineEvent
 from app.db.session import get_db
 from app.main import DEFAULT_BRAND_CONFIGS
-from app.services.llm_client import AgentDecision
+from app.services.llm_client import AgentExtraction, VerbalizedReply
 from app.services.orchestrator import NDROrchestrator
 from app.services.tms_client import TMSClientError
 from fastapi import FastAPI
@@ -30,13 +30,26 @@ class _StubTMS:
 
 
 class _SpyLLM:
-    def __init__(self, decision: AgentDecision):
-        self.decision = decision
-        self.user_prompts: list[str] = []
+    OVERALL_DEADLINE_SECONDS = 15.0
 
-    async def decide(self, db, *, conversation_id, system_prompt, user_prompt):
+    def __init__(self, extraction: AgentExtraction, reply_text: str = ""):
+        self.extraction = extraction
+        self.reply_text = reply_text
+        self.user_prompts: list[str] = []
+        self.verbalize_prompts: list[str] = []
+
+    async def extract(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
         self.user_prompts.append(user_prompt)
-        return self.decision, {"provider": "spy", "model": "spy", "cost_inr": 0.0}
+        return self.extraction, {"stage": "extract", "provider": "spy", "model": "spy", "cost_inr": 0.0}
+
+    async def verbalize(self, db, *, conversation_id, system_prompt, user_prompt, timeout_seconds=None):
+        self.verbalize_prompts.append(user_prompt)
+        return VerbalizedReply(reply_text=self.reply_text), {
+            "stage": "verbalize",
+            "provider": "spy",
+            "model": "spy",
+            "cost_inr": 0.0,
+        }
 
 
 @pytest_asyncio.fixture
@@ -78,7 +91,8 @@ def test_default_brand_configs_cover_pilot_brands():
 async def test_courier_remark_redacted_before_llm(db_session):
     tms = _StubTMS(_sample_ndr(remark="Kavya Sharma unreachable on 9876543210 near Flat 302"))
     llm = _SpyLLM(
-        AgentDecision(intent="clarify", language="en", reply_text="Please share your updated address.")
+        AgentExtraction(intent="clarify", language="en"),
+        reply_text="Please share your updated address.",
     )
     orch = NDROrchestrator(tms_client=tms, llm_client=llm)
 
@@ -108,7 +122,8 @@ async def test_brand_policy_enforces_allowed_actions_and_languages(db_session):
 
     tms = _StubTMS(_sample_ndr(brand="Wakefit"))
     llm = _SpyLLM(
-        AgentDecision(intent="rto", language="en", reply_text="Shall I cancel?")
+        AgentExtraction(intent="rto", language="en"),
+        reply_text="Shall I cancel?",
     )
     orch = NDROrchestrator(tms_client=tms, llm_client=llm)
 
@@ -126,7 +141,7 @@ async def test_brand_policy_enforces_allowed_actions_and_languages(db_session):
 @pytest.mark.asyncio
 async def test_send_one_reminder_skips_already_escalated(db_session):
     tms = _StubTMS(_sample_ndr())
-    llm = _SpyLLM(AgentDecision(intent="clarify", language="en", reply_text="Ok"))
+    llm = _SpyLLM(AgentExtraction(intent="clarify", language="en"), reply_text="Ok")
     orch = NDROrchestrator(tms_client=tms, llm_client=llm)
 
     conv, _ = await orch.start_conversation(db_session, awb="DLVTEST1", tms_api_key="k1")

@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import OpsLoginGate from "./OpsLoginGate";
 import OpsQueuePane from "./ops/OpsQueuePane";
 import OpsDetailPanel from "./ops/OpsDetailPanel";
+import OpsChatPane from "./ops/OpsChatPane";
 import type { ShipmentDetail } from "@/lib/api";
 
 afterEach(() => {
@@ -191,5 +192,65 @@ describe("Ops UI component regression suite", () => {
     );
     expect(screen.getByText(/superseded\s*·\s*1\s*try/i)).toBeTruthy();
     expect(screen.getByText(/rejected\s*·\s*1\s*try/i)).toBeTruthy();
+  });
+
+  it("renders collapsed Ops provenance chips and expands grounding details without inline styles", () => {
+    const provenanceMsg = {
+      id: "m-agent-1",
+      sender: "agent" as const,
+      text: "Kindly review your updated address below:\nSunrise Residency • near SBI ATM • Pune - 411021\nReply YES to confirm.",
+      created_at: "2026-12-26T09:00:00Z",
+      metadata: {
+        stage_used: "stage1_extract+stage2_verbalize",
+        outcome_code: "confirm_address_update",
+        validation_reason: "unserviceable_pincode",
+        verbalizer_fallback_reason: null,
+        grounding_refs: ["tms:pincode_check:411021=serviceable", "brand_cfg:tone=formal_premium"],
+      },
+    };
+    const { container } = render(
+      <OpsChatPane
+        detail={sampleDetail}
+        showDetailSkeleton={false}
+        chatStatusBadge={{ label: "AI Active", cls: "", dot: "" }}
+        pendingStateBanner={null}
+        voiceCall={null}
+        onDismissVoiceCall={vi.fn()}
+        chatFeed={[{ kind: "msg", id: provenanceMsg.id, at: 1, msg: provenanceMsg }]}
+        chatScrollRef={{ current: null }}
+        isEscalated={false}
+        isOptedOut={false}
+        isTerminalChat={false}
+        reminderAlreadySent={false}
+        voiceRecommended={false}
+        moreMenuOpen={false}
+        onToggleMoreMenu={vi.fn()}
+        onCloseMoreMenu={vi.fn()}
+        moreMenuRef={{ current: null }}
+        chatInput=""
+        onChatInputChange={vi.fn()}
+        sendingReply={false}
+        onStartOutreach={vi.fn()}
+        onTakeoverToggle={vi.fn()}
+        onVoiceCall={vi.fn()}
+        onUndoOptOut={vi.fn()}
+        onReminder={vi.fn()}
+        onHumanReply={vi.fn()}
+        onOpenCustomerChat={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("2-Stage")).toBeTruthy();
+    expect(screen.getByText("confirm_address_update")).toBeTruthy();
+    expect(screen.getByText("unserviceable_pincode")).toBeTruthy();
+    expect(screen.queryByText("tms:pincode_check:411021=serviceable")).toBeNull();
+    expect(container.querySelector("[style]")).toBeNull();
+
+    const toggle = screen.getByRole("button", { name: /Show grounding details/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(screen.getByText("tms:pincode_check:411021=serviceable")).toBeTruthy();
+    expect(screen.getByText("brand_cfg:tone=formal_premium")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Hide grounding details/i }).getAttribute("aria-expanded")).toBe("true");
   });
 });

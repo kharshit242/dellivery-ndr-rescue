@@ -1,10 +1,12 @@
 "use client";
 
-import type { RefObject } from "react";
+import { useState, type RefObject } from "react";
 import {
   ArrowUpRight,
   Bell,
   Bot,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Headset,
   MoreHorizontal,
@@ -103,6 +105,20 @@ export default function OpsChatPane({
   onHumanReply,
   onOpenCustomerChat,
 }: Props) {
+  const [expandedGroundingIds, setExpandedGroundingIds] = useState<Set<string>>(() => new Set());
+
+  const toggleGrounding = (msgId: string) => {
+    setExpandedGroundingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) {
+        next.delete(msgId);
+      } else {
+        next.add(msgId);
+      }
+      return next;
+    });
+  };
+
   return (
     <section className="flex flex-1 min-w-0 flex-col bg-[#111216] min-h-[480px] lg:min-h-0">
       {!detail ? (
@@ -414,6 +430,101 @@ export default function OpsChatPane({
                       </span>
                     </div>
                     <div className="whitespace-pre-wrap leading-[1.65]">{m.text}</div>
+                    {!isCust &&
+                      !isHuman &&
+                      m.sender === "agent" &&
+                      m.metadata &&
+                      (() => {
+                        const meta = m.metadata;
+                        const stageUsed = typeof meta.stage_used === "string" ? meta.stage_used : null;
+                        const outcomeCode = typeof meta.outcome_code === "string" ? meta.outcome_code : null;
+                        const validationReason =
+                          typeof meta.validation_reason === "string" ? meta.validation_reason : null;
+                        const fallbackReason =
+                          typeof meta.verbalizer_fallback_reason === "string"
+                            ? meta.verbalizer_fallback_reason
+                            : null;
+                        const groundingRefs = Array.isArray(meta.grounding_refs)
+                          ? meta.grounding_refs.filter((r): r is string => typeof r === "string" && r.length > 0)
+                          : [];
+                        const hasProvenance = Boolean(
+                          stageUsed || outcomeCode || validationReason || fallbackReason || groundingRefs.length > 0
+                        );
+                        if (!hasProvenance) return null;
+                        const isExpanded = expandedGroundingIds.has(m.id);
+                        const stageLabel =
+                          stageUsed === "stage1_extract+stage2_verbalize"
+                            ? "2-Stage"
+                            : stageUsed === "stage0_fast_path"
+                            ? "Fast Path"
+                            : stageUsed === "stage1_extract+deterministic_fallback"
+                            ? "Fallback"
+                            : stageUsed === "stage1_extract+deterministic_template" ||
+                              stageUsed === "deterministic_template"
+                            ? "Template"
+                            : stageUsed === "stage1_outage"
+                            ? "Outage"
+                            : stageUsed;
+                        return (
+                          <div className="mt-2 border-t border-[#27272A] pt-2">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                              {stageLabel && (
+                                <span className="rounded border border-[rgba(20,184,166,0.3)] bg-[rgba(20,184,166,0.1)] px-1.5 py-0.5 font-mono text-[#2DD4BF]">
+                                  {stageLabel}
+                                </span>
+                              )}
+                              {outcomeCode && (
+                                <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[#D4D4D8]">
+                                  {outcomeCode}
+                                </span>
+                              )}
+                              {validationReason && (
+                                <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-1.5 py-0.5 font-mono text-[#FBBF24]">
+                                  {validationReason}
+                                </span>
+                              )}
+                              {fallbackReason && (
+                                <span className="rounded border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.1)] px-1.5 py-0.5 font-mono text-[#FBBF24]">
+                                  fallback:{fallbackReason}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                aria-expanded={isExpanded}
+                                onClick={() => toggleGrounding(m.id)}
+                                className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[#A1A1AA] hover:bg-[#27272A] hover:text-[#FAFAFA] transition"
+                              >
+                                {isExpanded ? "Hide grounding details" : "Show grounding details"}
+                                {isExpanded ? (
+                                  <ChevronUp className="h-3 w-3" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3" />
+                                )}
+                              </button>
+                            </div>
+                            {isExpanded && (
+                              <div className="mt-1.5 rounded-md border border-[#27272A] bg-[#09090B] p-2 text-[10px] text-[#A1A1AA] space-y-1 font-mono">
+                                {stageUsed && <div>stage: {stageUsed}</div>}
+                                {outcomeCode && <div>outcome: {outcomeCode}</div>}
+                                {validationReason && <div>validation: {validationReason}</div>}
+                                {fallbackReason && <div>fallback_reason: {fallbackReason}</div>}
+                                {groundingRefs.length > 0 && (
+                                  <div className="flex flex-wrap gap-1 pt-0.5">
+                                    {groundingRefs.map((ref) => (
+                                      <span
+                                        key={ref}
+                                        className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[#D4D4D8]"
+                                      >
+                                        {ref}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                   </div>
                 </div>
               );

@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import time
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
@@ -11,7 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import BrandConfig, Conversation, Message, Shipment
-from app.services.llm_client import AgentDecision, LLMClient
+from app.services.llm_client import AgentDecision, AgentExtraction, LLMClient
 from app.services.ndr_ingestion import (
     get_brand_config,
     log_timeline,
@@ -19,10 +21,8 @@ from app.services.ndr_ingestion import (
 )
 from app.services.ndr_schema import parse_ndr_payload
 from app.services.orchestrator_actions import (
-    PLACEHOLDER_TOKEN_RE as _PLACEHOLDER_TOKEN_RE,
-)
-from app.services.orchestrator_actions import (
     apply_agent_decision,
+    apply_agent_extraction,
     commit_pending_action_to_tms,
     execute_opt_out,
     propose_address_update,
@@ -33,18 +33,28 @@ from app.services.orchestrator_actions import (
 )
 from app.services.orchestrator_templates import (
     ABUSE_CLOSE_REPLIES,
+    EXTRACT_SYSTEM_PROMPT,
     NO_PROMISE_REPLIES,
     OPENING_TEMPLATES,
     OPT_OUT_REPLIES,
     REMINDER_TEMPLATES,
     SYSTEM_PROMPT,
+    TONE_STYLE_GUIDES,
+    VERBALIZE_SYSTEM_PROMPT,
+    TurnOutcome,
+    assemble_confirmation_reply,
     build_opening_message,
+    check_confirmation_intro,
     llm_outage_fallback_reply,
     msg_action_disabled,
     placeholder_fallback_reply,
     resolve_brand_language,
 )
 from app.services.safety import (
+    PLACEHOLDER_TOKEN_RE as _PLACEHOLDER_TOKEN_RE,
+)
+from app.services.safety import (
+    contains_premature_commitment,
     is_opt_out_message,
     mask_for_llm,
     redact_for_logs,
@@ -60,19 +70,32 @@ from app.services.validators import (
     detect_language,
     today_ist,
     valid_reattempt_dates,
+    verify_script_match,
+    verify_verbalized_reply,
 )
 
 __all__ = [
     "ABUSE_CLOSE_REPLIES",
+    "EXTRACT_SYSTEM_PROMPT",
     "NDROrchestrator",
     "NO_PROMISE_REPLIES",
     "OPENING_TEMPLATES",
     "OPT_OUT_REPLIES",
     "REMINDER_TEMPLATES",
     "SYSTEM_PROMPT",
+    "VERBALIZE_SYSTEM_PROMPT",
 ]
 
 logger = logging.getLogger("dellivery.orchestrator")
+
+
+def _norm_compare(text: str | None) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _sanitize_verified_facts_for_stage2(facts: dict[str, Any]) -> dict[str, Any]:
+    """Guarantees raw address_line1 never reaches Stage 2 even if added later."""
+    return {k: v for k, v in facts.items() if k not in {"line1", "address_line1", "customer_phone", "customer_name"} and v is not None}
 
 
 class NDROrchestrator:
@@ -168,7 +191,6 @@ class NDROrchestrator:
                 )
             ).scalars().all()
 
-            # 1. Hard Opt-Out Check: never send an opening message to an opted-out shipment
             tms_opted_out = bool(
                 (isinstance(ndr, dict) and ndr.get("opted_out"))
                 or (isinstance(ship_data, dict) and ship_data.get("opted_out"))
@@ -204,7 +226,6 @@ class NDROrchestrator:
                 await db.refresh(opted_conv)
                 return opted_conv, []
 
-            # 2. Deduplicate concurrent or repeated starts for an already-active conversation
             active_conv = next(
                 (c for c in existing_convs if c.status in {"active", "awaiting_confirmation"}),
                 None,
@@ -356,6 +377,154 @@ class NDROrchestrator:
             await db.commit()
             return [reminder_text]
 
+    async def _run_stage2_verbalize(
+        self,
+        db: AsyncSession,
+        *,
+        conv: Conversation,
+        shipment: Shipment,
+        brand_cfg: BrandConfig,
+        outcome: TurnOutcome,
+        lang: str,
+        masked_input: str,
+        recent_history_4: list[dict[str, str]],
+        last_agent_text: str | None,
+        remaining_budget: float,
+    ) -> tuple[str, str, str | None, dict[str, Any]]:
+        """
+        Runs Stage 2 grounded verbalization with strict timeout budget, non-duplication,
+        token leak, false-confirmation, no-promise, and multilingual fact checks.
+        Returns (reply_text, stage_used, verbalizer_fallback_reason, verbalize_meta).
+        """
+        if outcome.skip_verbalizer:
+            return outcome.reply_fallback, "stage1_extract+deterministic_template", None, {}
+
+        verbalize_timeout = min(4.0, remaining_budget)
+        if verbalize_timeout <= 0.4:
+            return (
+                outcome.reply_fallback,
+                "stage1_extract+deterministic_fallback",
+                "budget_exhausted",
+                {},
+            )
+
+        payload: dict[str, Any] = {
+            "brand": shipment.brand,
+            "brand_tone": brand_cfg.tone,
+            "tone_style_guide": TONE_STYLE_GUIDES.get(
+                brand_cfg.tone, TONE_STYLE_GUIDES["warm_professional"]
+            ),
+            "language": lang,
+            "outcome_code": outcome.outcome_code,
+            "confirmation_kind": outcome.confirmation_kind,
+            "verified_facts": _sanitize_verified_facts_for_stage2(outcome.verified_facts),
+            "missing_fields": outcome.missing_fields,
+            "already_collected_fields": outcome.already_collected_fields,
+            "validation_reason": outcome.validation_reason,
+            "attempt_count": outcome.attempt_count,
+            "escalation_offered": outcome.escalate_to_ops,
+            "faq_topic": outcome.faq_topic,
+            "faq_snippet": outcome.faq_snippet,
+            "grounding_refs": outcome.grounding_refs,
+            "recent_history": recent_history_4,
+        }
+        # Guardrail: include current masked_input on clarify/redirect and mixed FAQ turns
+        if outcome.outcome_code in {"clarify", "redirect"} or (
+            outcome.faq_topic != "none" and outcome.faq_snippet
+        ):
+            payload["latest_customer_message"] = masked_input
+
+        try:
+            verbalized, verb_meta = await self.llm.verbalize(
+                db,
+                conversation_id=conv.id,
+                system_prompt=VERBALIZE_SYSTEM_PROMPT,
+                user_prompt=json.dumps(payload, ensure_ascii=False),
+                timeout_seconds=verbalize_timeout,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Stage 2 verbalizer failed for conv=%s (%s); using deterministic fallback (no escalation)",
+                conv.id,
+                type(exc).__name__,
+            )
+            return (
+                outcome.reply_fallback,
+                "stage1_extract+deterministic_fallback",
+                f"error:{type(exc).__name__}",
+                {},
+            )
+
+        candidate = (verbalized.reply_text or "").strip()
+        if not candidate:
+            return outcome.reply_fallback, "stage1_extract+deterministic_fallback", "empty_reply", verb_meta
+        if _PLACEHOLDER_TOKEN_RE.search(candidate):
+            return (
+                outcome.reply_fallback,
+                "stage1_extract+deterministic_fallback",
+                "placeholder_token_leak",
+                verb_meta,
+            )
+        if violates_no_promise_policy(candidate):
+            return (
+                outcome.reply_fallback,
+                "stage1_extract+deterministic_fallback",
+                "no_promise_violation",
+                verb_meta,
+            )
+
+        if outcome.confirmation_kind:
+            if contains_premature_commitment(candidate, lang):
+                return (
+                    outcome.reply_fallback,
+                    "stage1_extract+deterministic_fallback",
+                    "premature_commitment",
+                    verb_meta,
+                )
+            if not verify_script_match(candidate, lang):
+                return (
+                    outcome.reply_fallback,
+                    "stage1_extract+deterministic_fallback",
+                    "script_mismatch",
+                    verb_meta,
+                )
+            intro_ok, intro_reason = check_confirmation_intro(candidate, outcome)
+            if not intro_ok:
+                return (
+                    outcome.reply_fallback,
+                    "stage1_extract+deterministic_fallback",
+                    intro_reason,
+                    verb_meta,
+                )
+            assembled = assemble_confirmation_reply(
+                candidate,
+                outcome.confirmation_summary_lines,
+                outcome.confirmation_cta or "",
+            )
+            return assembled, "stage1_extract+stage2_verbalize", None, verb_meta
+
+        fact_ok, fact_reason = verify_verbalized_reply(
+            candidate,
+            lang=lang,
+            outcome_code=outcome.outcome_code,
+            verified_facts=outcome.verified_facts,
+            missing_fields=outcome.missing_fields,
+        )
+        if not fact_ok:
+            return outcome.reply_fallback, "stage1_extract+deterministic_fallback", fact_reason, verb_meta
+
+        # Last-resort safety net against verbatim repeated replies
+        if last_agent_text and _norm_compare(candidate) == _norm_compare(last_agent_text):
+            if _norm_compare(outcome.reply_fallback) != _norm_compare(last_agent_text):
+                return (
+                    outcome.reply_fallback,
+                    "stage1_extract+deterministic_fallback",
+                    "duplicate_reply",
+                    verb_meta,
+                )
+
+        return candidate, "stage1_extract+stage2_verbalize", None, verb_meta
+
     async def handle_customer_message(
         self, db: AsyncSession, *, conversation_id: str, text: str
     ) -> list[str]:
@@ -391,6 +560,7 @@ class NDROrchestrator:
         )
         await db.commit()
 
+        # Stage 0 (0 LLM calls): opt-out, abuse/human guards, and pure Turn-2 confirmations
         if conv.opted_out:
             return []
         if is_opt_out_message(text):
@@ -408,10 +578,14 @@ class NDROrchestrator:
                 conv.pending_action_json = None
                 transition_conversation_status(conv, "active")
                 reply = msg_action_disabled(pending_action, lang)
+                outcome_code = "action_disabled"
+                refs = ["brand_cfg:allowed_actions"]
             else:
                 reply = await self._commit_pending_action_to_tms(
                     db, conv, shipment, conv.pending_action_json, lang
                 )
+                outcome_code = "committed_action"
+                refs = [f"tms:write:{pending_action}"]
             db.add(
                 Message(
                     conversation_id=conv.id,
@@ -419,7 +593,15 @@ class NDROrchestrator:
                     text=reply,
                     redacted_text=redact_for_logs(reply, extra_pii),
                     language=lang,
-                    metadata_json={"intent": "confirm_pending", "fast_path": True},
+                    metadata_json={
+                        "intent": "confirm_pending",
+                        "fast_path": True,
+                        "stage_used": "stage0_fast_path",
+                        "outcome_code": outcome_code,
+                        "validation_reason": None,
+                        "grounding_refs": refs,
+                        "verbalizer_fallback_reason": None,
+                    },
                 )
             )
             await db.commit()
@@ -434,32 +616,44 @@ class NDROrchestrator:
                 .order_by(Message.created_at.asc())
             )
         ).scalars().all()
-        recent_history = [
+        recent_history_8 = [
             {"sender": m.sender, "text": m.redacted_text}
             for m in history_rows[-8:]
         ]
+        recent_history_4 = [
+            {"sender": m.sender, "text": m.redacted_text}
+            for m in history_rows[-4:]
+        ]
+        last_agent_text = next(
+            (m.text for m in reversed(history_rows) if m.sender == "agent"),
+            None,
+        )
 
         pending_safe = None
-        if conv.pending_action_json:
+        if isinstance(conv.pending_action_json, dict):
             p = conv.pending_action_json
             pending_safe = {
                 "action": p.get("action"),
                 "status": p.get("status"),
-                "ready_to_write": p.get("ready_to_write"),
+                "ready_to_write": bool(p.get("ready_to_write")),
+                "missing_fields": list(p.get("missing_fields") or []),
+                "last_validation_reason": p.get("last_validation_reason"),
+                "attempt_count": int(p.get("attempt_count") or 0),
                 "has_line1": bool(p.get("line1")),
                 "has_landmark": bool(p.get("landmark")),
                 "has_pincode": bool(p.get("pincode")),
+                "has_date": bool(p.get("date")),
+                "has_slot": bool(p.get("slot")),
                 "date": p.get("date"),
                 "slot": p.get("slot"),
             }
 
-        user_prompt = json.dumps(
+        extract_user_prompt = json.dumps(
             {
                 "today_ist": today_ist().isoformat(),
                 "available_slots_today_ist": available_slots_for_date(today_ist()),
                 "valid_reattempt_dates_ist": [d.isoformat() for d in valid_reattempt_dates()],
                 "brand": shipment.brand,
-                "brand_tone": brand_cfg.tone,
                 "allowed_actions": brand_cfg.allowed_actions,
                 "supported_languages": brand_cfg.supported_languages,
                 "reason_code": shipment.reason_code,
@@ -473,25 +667,26 @@ class NDROrchestrator:
                 "items": [i.get("name") for i in (shipment.items_json or [])],
                 "detected_language": lang,
                 "pending_action": pending_safe,
-                "recent_history": recent_history,
+                "recent_history": recent_history_8,
                 "latest_customer_message": masked_input,
             },
             ensure_ascii=False,
         )
 
-        # Close the implicit SELECT transaction before awaiting external LLM calls (AUD-21)
+        # Close implicit SELECT transaction before awaiting external LLM calls (AUD-21)
         if db.in_transaction():
             await db.commit()
 
+        turn_start = time.monotonic()
         try:
-            decision, llm_meta = await self.llm.decide(
+            extraction, extract_meta = await self.llm.extract(
                 db,
                 conversation_id=conv.id,
-                system_prompt=SYSTEM_PROMPT,
-                user_prompt=user_prompt,
+                system_prompt=EXTRACT_SYSTEM_PROMPT,
+                user_prompt=extract_user_prompt,
             )
         except Exception as exc:
-            logger.error("All LLM providers failed for conv=%s: %s", conv.id, exc)
+            logger.error("Stage 1 LLM providers failed for conv=%s: %s", conv.id, exc)
             fallback_reply = llm_outage_fallback_reply(shipment.brand, lang)
             transition_conversation_status(conv, "escalated")
             transition_shipment_status(shipment, "escalated")
@@ -502,7 +697,14 @@ class NDROrchestrator:
                     text=fallback_reply,
                     redacted_text=fallback_reply,
                     language=lang,
-                    metadata_json={"intent": "llm_outage_fallback"},
+                    metadata_json={
+                        "intent": "llm_outage_fallback",
+                        "stage_used": "stage1_outage",
+                        "outcome_code": "llm_outage_fallback",
+                        "validation_reason": None,
+                        "grounding_refs": ["policy:outage_escalate"],
+                        "verbalizer_fallback_reason": type(exc).__name__,
+                    },
                 )
             )
             await self._log_timeline(
@@ -516,20 +718,62 @@ class NDROrchestrator:
             await db.commit()
             return [fallback_reply]
 
-        if decision.intent == "opt_out":
+        if extraction.intent == "opt_out":
             return await self._execute_opt_out(db, conv, shipment, lang)
 
-        reply = await self._apply_decision(
-            db, conv, shipment, brand_cfg, decision, text, mask_ctx, lang
+        # Deterministic validation, state merge, and TurnOutcome emission
+        outcome = await apply_agent_extraction(
+            self.tms, db, conv, shipment, brand_cfg, extraction, text, mask_ctx, lang
+        )
+        tone_ref = f"brand_cfg:tone={brand_cfg.tone}"
+        if tone_ref not in outcome.grounding_refs:
+            outcome.grounding_refs.append(tone_ref)
+
+        # Commit deterministic state changes before awaiting Stage 2 external call (AUD-21)
+        if not outcome.skip_verbalizer and db.in_transaction():
+            await db.commit()
+
+        remaining_budget = self.llm.OVERALL_DEADLINE_SECONDS - (time.monotonic() - turn_start)
+        reply, stage_used, verbalizer_fallback_reason, verb_meta = await self._run_stage2_verbalize(
+            db,
+            conv=conv,
+            shipment=shipment,
+            brand_cfg=brand_cfg,
+            outcome=outcome,
+            lang=lang,
+            masked_input=masked_input,
+            recent_history_4=recent_history_4,
+            last_agent_text=last_agent_text,
+            remaining_budget=remaining_budget,
         )
 
+        # Final outbound safety guards on full assembled message
         if reply and violates_no_promise_policy(reply):
-            logger.warning("Blocked unsafe promise in LLM output for conv=%s", conv.id)
+            logger.warning("Blocked unsafe promise in final output for conv=%s", conv.id)
             reply = NO_PROMISE_REPLIES.get(lang, NO_PROMISE_REPLIES["en"])
+            verbalizer_fallback_reason = verbalizer_fallback_reason or "final_no_promise_guard"
 
         if reply and _PLACEHOLDER_TOKEN_RE.search(reply):
-            logger.warning("Blocked leaked placeholder token in reply for conv=%s", conv.id)
+            logger.warning("Blocked leaked placeholder token in final reply for conv=%s", conv.id)
             reply = placeholder_fallback_reply(lang)
+            verbalizer_fallback_reason = verbalizer_fallback_reason or "final_placeholder_guard"
+
+        combined_meta: dict[str, Any] = {
+            "intent": extraction.intent,
+            "stage_used": stage_used,
+            "outcome_code": outcome.outcome_code,
+            "validation_reason": outcome.validation_reason,
+            "grounding_refs": list(outcome.grounding_refs),
+            "verbalizer_fallback_reason": verbalizer_fallback_reason,
+            "provider": verb_meta.get("provider") or extract_meta.get("provider"),
+            "model": verb_meta.get("model") or extract_meta.get("model"),
+            "input_tokens": int(extract_meta.get("input_tokens") or 0) + int(verb_meta.get("input_tokens") or 0),
+            "output_tokens": int(extract_meta.get("output_tokens") or 0) + int(verb_meta.get("output_tokens") or 0),
+            "cost_inr": round(
+                float(extract_meta.get("cost_inr") or 0.0) + float(verb_meta.get("cost_inr") or 0.0), 5
+            ),
+            "latency_ms": int(extract_meta.get("latency_ms") or 0) + int(verb_meta.get("latency_ms") or 0),
+        }
 
         replies: list[str] = []
         if reply:
@@ -540,7 +784,7 @@ class NDROrchestrator:
                     text=reply,
                     redacted_text=redact_for_logs(reply, extra_pii),
                     language=lang,
-                    metadata_json={"intent": decision.intent, **llm_meta},
+                    metadata_json=combined_meta,
                 )
             )
             replies.append(reply)
@@ -573,24 +817,24 @@ class NDROrchestrator:
         db: AsyncSession,
         conv: Conversation,
         shipment: Shipment,
-        decision: AgentDecision,
+        extraction: AgentExtraction | AgentDecision,
         raw_customer_text: str,
         lang: str,
-    ) -> str:
-        return await propose_reattempt(conv, decision, raw_customer_text, lang)
+    ) -> TurnOutcome:
+        return await propose_reattempt(conv, extraction, raw_customer_text, lang)
 
     async def _propose_address_update(
         self,
         db: AsyncSession,
         conv: Conversation,
         shipment: Shipment,
-        decision: AgentDecision,
+        extraction: AgentExtraction | AgentDecision,
         raw_customer_text: str,
         mask_ctx: Any,
         lang: str,
-    ) -> str:
+    ) -> TurnOutcome:
         return await propose_address_update(
-            self.tms, db, conv, shipment, decision, raw_customer_text, mask_ctx, lang
+            self.tms, db, conv, shipment, extraction, raw_customer_text, mask_ctx, lang
         )
 
     async def _commit_pending_action_to_tms(

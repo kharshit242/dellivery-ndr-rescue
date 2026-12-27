@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     ops_admin_email: str = "test@dellivery.com"
     ops_admin_password: str = "Oc6dsF89z7MxI_56yr4bfc47"
     ops_admin_password_hash: str = ""  # Optional scrypt$<salt_b64>$<dk_b64> (takes precedence over plaintext)
-    ops_admin_name: str = "Fatima (NDR Desk)"
+    ops_admin_name: str = "NDR Desk Ops"
     ops_users_json: str = ""  # Optional JSON list of per-agent accounts [{email,password|password_hash,name,role}]
     ops_token_ttl_hours: int = 12
     tms_key_retention_hours: int = 48  # Grace TTL after resolution before clearing stored TMS key

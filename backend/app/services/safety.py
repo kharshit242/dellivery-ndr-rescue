@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 # 1-to-1 Unicode digit normalization (Devanagari ०-९, Tamil ௦-௯ -> ASCII 0-9)
 _INDIC_DIGIT_TRANS = str.maketrans(
     "०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯",
     "01234567890123456789",
+)
+
+# Single source of truth for leaked placeholder/redaction tokens (case/whitespace tolerant)
+PLACEHOLDER_TOKEN_RE = re.compile(
+    r"\[\s*(?:SAVED_ADDRESS_LINE1|CUSTOMER_PII|REDACTED(?:_[A-Z_]+)?|UNIT_\d+)\s*\]",
+    re.IGNORECASE,
 )
 
 # Indian mobile numbers: 10 digits starting 6-9, with optional +91/91/0 and spaces/hyphens/dots
@@ -26,7 +33,7 @@ _UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# English bare house/building number + street/road/colony (e.g. "12, MG Road", "45/B Park Street")
+# English bare house/building number + street/road/colony (e.g. "12, MG Road", "45/B Park Street", "4th Cross")
 _STREET_ADDR_RE = re.compile(
     r"\b\d{1,4}(?:st|nd|rd|th|[A-Za-z])?(?:[/\-]\d{1,4}[A-Za-z]?)?,?\s+"
     r"(?:[A-Za-z0-9.'-]+\s+){0,3}"
@@ -55,6 +62,51 @@ _TA_STREET_RE = re.compile(
     r"(?:[\u0B80-\u0BFF.'\-]+\s+){1,3}"
     r"(?:சாலை|தெரு|நகர்|காலனி|அவென்யூ|பூங்கா|அபார்ட்மெண்ட்|குடியிருப்பு|வளாகம்|சந்து|தொகுதி)",
 )
+
+# Freeform building/apartment/society patterns WITHOUT Flat/House prefixes preceding cross/street/locality/pincode
+_FREEFORM_EN_BUILDING_RE = re.compile(
+    r"\b[A-Za-z][A-Za-z0-9.'-]*(?:\s+[A-Za-z0-9.'-]+){0,3}\s+"
+    r"(?:Apartments?|Apts?\.?|Residency|Residencies|Society|Soc\.?|Towers?|Heights|"
+    r"Complex|Enclave|Villas?|Mansions?|Arcades?|Bhavans?|Bhawans?|Niwas|Nivas|"
+    r"Sadan|Chambers|Plaza|Gardens?|Meadows|Greens|Court|Estates?|Homes?|Heritage)\b"
+    r"(?=\s*(?:,|\b(?:Cross|Main|Road|Rd\.?|Street|St\.?|Lane|Marg|Sector|Phase|Nagar|Colony|Layout|Ext\.?|Extension)\b|[1-9]\d{5}\b))",
+    re.IGNORECASE,
+)
+_FREEFORM_HI_BUILDING_RE = re.compile(
+    r"(?:[\u0900-\u097F.'\-]+\s+){1,3}"
+    r"(?:अपार्टमेंट्स?|अपार्टमेंट|रेजीडेंसी|रेसिडेंसी|सोसाइटी|सोसायटी|टावर्स?|टावर|हाइट्स|कॉम्प्लेक्स|एन्क्लेव|विला|भवन|निवास|सदन)"
+    rf"(?=\s*(?:,|रोड|मार्ग|गली|नगर|कॉलोनी|कालोनी|सेक्टर|{_D}{{6}}))",
+)
+_FREEFORM_TA_BUILDING_RE = re.compile(
+    r"(?:[\u0B80-\u0BFF.'\-]+\s+){1,3}"
+    r"(?:அபார்ட்மெண்ட்|அபார்ட்மென்ட்|ரெசிடென்சி|சொசைட்டி|டவர்ஸ்?|டவர்|ஹைட்ஸ்|காம்ப்ளக்ஸ்|வளாகம்|குடியிருப்பு|வில்லா|பவன்|நிவாஸ்)"
+    rf"(?=\s*(?:,|சாலை|தெரு|நகர்|காலனி|சந்து|தொகுதி|{_D}{{6}}))",
+)
+
+# Landmark preposition/postposition context guards (NEVER mask public landmarks as [UNIT_N])
+_LANDMARK_PRE_LEAD_RE = re.compile(
+    r"^(?:near|opp\.?|opposite|behind|beside|next\s+to|in\s+front\s+of|landmark|close\s+to|across\s+from)\b",
+    re.IGNORECASE,
+)
+_LANDMARK_PRE_CTX_RE = re.compile(
+    r"(?:^|[,.;!?\n—–])\s*(?:near|opp\.?|opposite|behind|beside|next\s+to|in\s+front\s+of|landmark|close\s+to|across\s+from)"
+    r"\s*[:\-]?\s+(?:[^\s,.;!?\n—–]+\s+){0,2}$"
+    r"|\b(?:near|opp\.?|opposite|behind|beside|next\s+to|in\s+front\s+of|landmark|close\s+to|across\s+from)"
+    r"\s*[:\-]?\s+(?:[^\s,.;!?\n—–]+\s+){0,2}$",
+    re.IGNORECASE,
+)
+_LANDMARK_POST_CTX_RE = re.compile(
+    r"^\s*(?:ke\s+paas|ke\s+pas|ke\s+samne|ke\s+saamne|ke\s+piche|ke\s+peeche|"
+    r"के\s+पास|के\s+सामने|के\s+पीछे|அருகில்|எதிரில்|பின்னால்)",
+    re.IGNORECASE,
+)
+_FREEFORM_LEAD_STOPWORDS = {
+    "it", "is", "at", "to", "in", "my", "the", "for", "from", "new", "updated", "address",
+    "addr", "deliver", "delivery", "wrong", "correct", "please", "pls", "send", "share",
+    "mera", "naye", "naya", "pata", "galat", "hai", "ko", "pe", "par", "mein", "ka", "ki", "ke",
+    "पता", "मेरा", "नया", "है", "को", "पर", "में", "का", "की", "के", "पुதிய",
+    "புதிய", "முகவரி", "என்", "தவறு",
+}
 
 # Common generic words excluded when splitting multi-word extra_pii into sub-tokens
 _EXTRA_PII_TOKEN_STOPWORDS = {
@@ -94,7 +146,6 @@ _STOP_EXACT = {
     "நிறுத்துங்கள்",
 }
 
-# Explicit messaging opt-out phrases (not suppressed by generic words like "today" or "delivery")
 _STRONG_OPT_OUT_PHRASES = (
     "stop bhejna band karo",
     "message band karo",
@@ -128,7 +179,6 @@ _STRONG_OPT_OUT_PHRASES = (
     "தொடர்பு கொள்ள வேண்டாம்",
 )
 
-# Softer "don't message / text / contact" phrases suppressed ONLY by a specific time-window qualifier
 _SOFT_MESSAGE_OPT_OUT_PHRASES = (
     "do not message",
     "don't message",
@@ -141,7 +191,6 @@ _SOFT_MESSAGE_OPT_OUT_PHRASES = (
     "dont contact",
 )
 
-# Call-specific phrases suppressed when customer gives an alternate delivery/channel instruction
 _CALL_OPT_OUT_PHRASES = (
     "stop calling",
     "do not call",
@@ -153,7 +202,6 @@ _CALL_OPT_OUT_PHRASES = (
     "அழைக்க வேண்டாம்",
 )
 
-# Specific time-window qualifiers (e.g. "don't message before 5pm, deliver tomorrow")
 _TIME_WINDOW_RE = re.compile(
     r"\b(?:before|after|till|until|between|around|at\s+\d|\d{1,2}\s*(?:am|pm)|"
     r"in\s+the\s+(?:morning|afternoon|evening)|morning|afternoon|evening|night)\b"
@@ -161,7 +209,6 @@ _TIME_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Alternate channel / drop-off instructions (e.g. "Don't call, leave with guard", "Don't call, WhatsApp me instead")
 _CALL_ALTERNATIVE_RE = re.compile(
     r"\b(?:whatsapp|text\s+me|message\s+me|msg\s+me|instead|leave|guard|security|watchman|"
     r"neighbour|neighbor|door|gate|reception|deliver|delivery|reschedule|reattempt|tomorrow|"
@@ -185,7 +232,6 @@ _COMMERCIAL_CONCEPT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit positive promise phrases that override any negative idiom (e.g., "Don't worry, you will get a full refund")
 _EXPLICIT_PROMISE_RE = re.compile(
     r"\b(?:can't\s+wait|cant\s+wait|"
     r"(?:will|shall|'ll)\s+(?:be\s+)?(?:give|offer|provide|process|issue|approve|grant|get|receive|waive|refund|discount|credit|send)|"
@@ -196,7 +242,6 @@ _EXPLICIT_PROMISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Strict refusal phrases that govern commercial offerings (bare "don't" or "can't" alone never bypasses)
 _STRICT_REFUSAL_RE = re.compile(
     r"\b(?:(?:cannot|can't|cant|unable\s+to|won't|will\s+not|do\s+not|not\s+(?:able\s+to|authorized\s+to|authorised\s+to|allowed\s+to|permitted\s+to|possible\s+to|eligible\s+for))"
     r"\s+(?:offer|give|provide|approve|process|issue|grant|waive|arrange|confirm|promise|apply|do|refund|discount|get|receive|avail|claim)|"
@@ -209,10 +254,72 @@ _STRICT_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Support redirect (valid ONLY when no explicit promise verb appears in the same clause)
 _SUPPORT_REDIRECT_RE = re.compile(
     r"\b(?:(?:please\s+)?(?:contact|reach\s+out\s+to)\s+(?:the\s+)?(?:brand|customer|our\s+)?(?:support|care)|support@)\b"
     r"|संपर्क\s+करें|தொடர்பு\s+கொள்ள",
+    re.IGNORECASE,
+)
+
+# False-confirmation guard (pre-commit turns must NEVER claim action is already done)
+_SENTENCE_SPLIT_RE = re.compile(r"[^.!?\n।;]+[.!?\n।;]?")
+
+_PAST_OR_DONE_COMMITMENT_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(
+        r"\b(?:all\s+set|you(?:'re|\s+are)\s+all\s+set|done|sorted|taken\s+care\s+of|"
+        r"(?:i|we)(?:'ve|\s+have)\s+(?:scheduled|rescheduled|booked|updated|changed|switched|sent|marked|cancelled|canceled|processed|submitted|confirmed|raised)|"
+        r"(?:has|have)\s+been\s+(?:scheduled|rescheduled|booked|updated|changed|switched|sent|marked|cancelled|canceled|processed|submitted|confirmed)|"
+        r"(?:is|are)\s+(?:now\s+)?(?:scheduled|rescheduled|booked|updated|changed|switched|sent|marked|cancelled|canceled|confirmed|locked\s+in))\b",
+        re.IGNORECASE,
+    ),
+    "hinglish": re.compile(
+        r"\b(?:done\s+hai|sab\s+set\s+hai|set\s+ho\s+gaya|"
+        r"(?:update|schedule|reschedule|book|confirm|mark|cancel|switch)\s+(?:ho\s+gaya|ho\s+gayi|kar\s+diya)|"
+        r"(?:bhej|kar)\s+diya(?:\s+hai)?|"
+        r"ho\s+gaya(?:\s+hai)?|ho\s+gayi(?:\s+hai)?)\b",
+        re.IGNORECASE,
+    ),
+    "hi": re.compile(
+        r"(?:तय\s+कर\s+दिया(?:\s+गया)?(?!\s+जाए)|तय\s+हो\s+गया|अपडेट\s+कर\s+दिया(?:\s+गया)?(?!\s+जाए)|अपडेट\s+हो\s+गया|"
+        r"बदल\s+दिया(?:\s+गया)?(?!\s+जाए)|बुक\s+हो\s+गया|बुक\s+कर\s+दिया(?:\s+गया)?(?!\s+जाए)|भेज\s+दिया(?:\s+गया)?(?!\s+जाए)|"
+        r"दर्ज\s+कर\s+दिया(?:\s+गया)?(?!\s+जाए)|रद्द\s+कर\s+दिया(?:\s+गया)?(?!\s+जाए)|हो\s+गया\s+है|हो\s+गई\s+है|सब\s+तैयार\s+है)"
+    ),
+    "ta": re.compile(
+        r"(?:புதுப்பிக்கப்பட்டது|புதுப்பிக்கப்பட்டுவிட்டது|மறுஅட்டவணை\s+செய்யப்பட்டது|"
+        r"பதிவு\s+செய்யப்பட்டது|அனுப்பப்பட்டது|மாற்றப்பட்டது|ரத்து\s+செய்யப்பட்டது|"
+        r"முடிந்துவிட்டது|உறுதி\s+செய்யப்பட்டது|திட்டமிடப்பட்டது)"
+    ),
+}
+
+_FUTURE_COMMITMENT_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(
+        r"\b(?:(?:will|shall|'ll)\s+(?:be\s+)?(?:scheduled|rescheduled|booked|updated|changed|switched|sent|marked|cancelled|canceled|schedule|reschedule|book|update|switch|cancel|mark))\b",
+        re.IGNORECASE,
+    ),
+    "hinglish": re.compile(
+        r"\b(?:kar\s+dunga|kar\s+doonga|kar\s+denge|bhej\s+dunga|bhej\s+denge|"
+        r"(?:schedule|book|update|switch|cancel)\s+ho\s+jayega)\b",
+        re.IGNORECASE,
+    ),
+    "hi": re.compile(
+        r"(?:कर\s+दूँगा|कर\s+दूंगा|कर\s+देंगे|कर\s+दिया\s+जाएगा|हो\s+जाएगा|भेज\s+दिया\s+जाएगा)"
+    ),
+    "ta": re.compile(
+        r"(?:புதுப்பிக்கப்படும்|மறுஅட்டவணை\s+செய்யப்படும்|அனுப்பப்படும்|மாற்றப்படும்|ரத்து\s+செய்யப்படும்)"
+    ),
+}
+
+_CONDITIONAL_MARKER_RE = re.compile(
+    r"\b(?:once|after|when|if|as\s+soon\s+as|pending|before|until|upon)\b"
+    r"|\b(?:jaise\s+hi|jab\s+aap|agar\s+aap|confirm\s+karne\s+ke\s+baad|ha[a]?n\s+bolne\s+ke\s+baad|confirmation\s+ke\s+baad)\b"
+    r"|पुष्टि\s+के\s+बाद|हाँ\s+लिखने\s+के\s+बाद|जैसे\s+ही\s+आप|यदि\s+आप|जब\s+आप"
+    r"|உறுதிப்படுத்திய\s+பிறகு|உறுதிப்படுத்தினால்|நீங்கள்\s+உறுதிப்படுத்தினால்|ஆம்\s+என\s+அனுப்பிய\s+பிறகு",
+    re.IGNORECASE,
+)
+
+_NEGATED_DONE_RE = re.compile(
+    r"\b(?:not\s+yet|not\s+(?:scheduled|booked|updated|confirmed|changed|cancelled|canceled|done)|"
+    r"isn't|aren't|haven't|hasn't|nothing\s+is|abhi\s+nahi|nhi\s+hua|nahi\s+hua)\b"
+    r"|अभी\s+नहीं|नहीं\s+हुआ|இன்னும்\s+இல்லை",
     re.IGNORECASE,
 )
 
@@ -226,7 +333,13 @@ class MaskContext:
             return text
         out = text
         for token, original in self.unit_map.items():
-            out = out.replace(token, original)
+            # token format: "[UNIT_N]"
+            num = token[6:-1]
+            pat = re.compile(rf"\[\s*unit\s*_\s*{re.escape(num)}\s*\]", re.IGNORECASE)
+            def _restore_orig(_m: re.Match[str], orig: str = original) -> str:
+                return orig
+
+            out = pat.sub(_restore_orig, out)
         return out
 
 
@@ -279,6 +392,86 @@ def _scrub_extra_pii(text: str, extra_pii: list[str] | None, replacement: str) -
     return out
 
 
+def _trim_leading_stopwords(span_text: str, start: int) -> tuple[str, int]:
+    """Trims leading filler words (e.g., 'It is Sunrise Residency' -> 'Sunrise Residency')."""
+    cur_text = span_text
+    cur_start = start
+    while True:
+        m = re.match(r"^([^\s]+)(\s+)", cur_text)
+        if not m:
+            break
+        first_word = m.group(1).strip(",.:;").lower()
+        if first_word in _FREEFORM_LEAD_STOPWORDS:
+            step = len(m.group(0))
+            cur_text = cur_text[step:]
+            cur_start += step
+        else:
+            break
+    return cur_text, cur_start
+
+
+def _sub_pattern_skip_landmark(
+    text: str, pattern: re.Pattern[str], make_replacement: Callable[[str], str]
+) -> str:
+    """Masks HI/TA street patterns while preserving landmark-preceded/followed spans without leading digits."""
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text
+    parts: list[str] = []
+    last = 0
+    for m in matches:
+        span = m.group(0)
+        if not re.match(rf"^\s*{_D}", span):
+            prefix = text[max(0, m.start() - 48) : m.start()]
+            suffix = text[m.end() : m.end() + 28]
+            if (
+                _LANDMARK_PRE_LEAD_RE.search(span)
+                or _LANDMARK_PRE_CTX_RE.search(prefix)
+                or _LANDMARK_POST_CTX_RE.match(suffix)
+            ):
+                continue
+        parts.append(text[last : m.start()])
+        parts.append(make_replacement(span))
+        last = m.end()
+    if last == 0:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _sub_freeform_buildings(
+    text: str, pattern: re.Pattern[str], make_replacement: Callable[[str], str]
+) -> str:
+    """Masks freeform building/apartment/society names while skipping public landmark spans."""
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text
+    parts: list[str] = []
+    last = 0
+    for m in matches:
+        raw_span = m.group(0)
+        if raw_span.find("[UNIT_") != -1 or raw_span.find("[REDACTED") != -1 or raw_span.find("[CUSTOMER_PII") != -1:
+            continue
+        trimmed_span, adj_start = _trim_leading_stopwords(raw_span, m.start())
+        if len(trimmed_span.split()) < 2:
+            continue
+        prefix = text[max(0, adj_start - 48) : adj_start]
+        suffix = text[m.end() : m.end() + 28]
+        if (
+            _LANDMARK_PRE_LEAD_RE.search(trimmed_span)
+            or _LANDMARK_PRE_CTX_RE.search(prefix)
+            or _LANDMARK_POST_CTX_RE.match(suffix)
+        ):
+            continue
+        parts.append(text[last:adj_start])
+        parts.append(make_replacement(trimmed_span))
+        last = m.end()
+    if last == 0:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def _clean_for_stop(text: str) -> str:
     """Strips emojis, symbols, and trailing/inline punctuation while keeping letters, digits, apostrophes."""
     raw = text.strip().lower().replace("’", "'")
@@ -302,11 +495,9 @@ def is_opt_out_message(text: str) -> bool:
     if cleaned in _STOP_EXACT:
         return True
 
-    # 1. Explicit messaging opt-outs (e.g. "Stop messaging me today", "Stop sending messages, I don't want the delivery")
     if any(phrase in cleaned for phrase in _STRONG_OPT_OUT_PHRASES):
         return True
 
-    # 2. Leading "stop ..." (e.g. "stop now", "stop please", "stop messaging...") unless delivery idiom ("stop by")
     if cleaned.startswith("stop "):
         rest = cleaned[5:].strip()
         if not rest.startswith(("by ", "at ", "near ")):
@@ -317,13 +508,11 @@ def is_opt_out_message(text: str) -> bool:
             if any(w in rest.split() or rest.startswith(w) for w in stop_follow_words):
                 return True
 
-    # 3. Soft messaging phrases ("don't message...") — suppressed only by specific time-window preferences
     if any(phrase in cleaned for phrase in _SOFT_MESSAGE_OPT_OUT_PHRASES):
         if _TIME_WINDOW_RE.search(cleaned):
             return False
         return True
 
-    # 4. Call-specific phrases ("don't call...") — suppressed when customer gives delivery/WhatsApp alternative
     if any(phrase in cleaned for phrase in _CALL_OPT_OUT_PHRASES):
         if _CALL_ALTERNATIVE_RE.search(cleaned) or _TIME_WINDOW_RE.search(cleaned):
             return False
@@ -344,15 +533,20 @@ def redact_for_logs(text: str, extra_pii: list[str] | None = None) -> str:
     out = _sub_phones(text, "[REDACTED_PHONE]")
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _scrub_extra_pii(out, extra_pii, "[REDACTED_PII]")
-    for pattern in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _HI_STREET_RE, _TA_UNIT_RE, _TA_STREET_RE):
+    for pattern in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _TA_UNIT_RE):
         out = pattern.sub("[REDACTED_UNIT]", out)
+    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
+        out = _sub_pattern_skip_landmark(out, l_pattern, lambda _span: "[REDACTED_UNIT]")
+    for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
+        out = _sub_freeform_buildings(out, ff_pattern, lambda _span: "[REDACTED_UNIT]")
     return out
 
 
 def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, MaskContext]:
     """
     Scrubs ASCII/Devanagari/Tamil phone numbers, emails, and known PII permanently, and
-    reversibly tokenizes EN/HI/TA house/flat units and street addresses so raw PII never reaches the LLM.
+    reversibly tokenizes EN/HI/TA house/flat units, numbered streets, and freeform building/society
+    names (excluding landmark-preceded/followed spans) so raw PII never reaches the LLM.
     """
     ctx = MaskContext()
     out = _sub_phones(text, "[REDACTED_PHONE]")
@@ -368,8 +562,20 @@ def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, Ma
         ctx.unit_map[token] = match.group(0)
         return token
 
-    for pattern in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _HI_STREET_RE, _TA_UNIT_RE, _TA_STREET_RE):
+    def _replace_freeform(span: str) -> str:
+        nonlocal idx
+        idx += 1
+        token = f"[UNIT_{idx}]"
+        ctx.unit_map[token] = span
+        return token
+
+    for pattern in (_UNIT_RE, _HI_UNIT_RE, _TA_UNIT_RE):
         out = pattern.sub(_replace_unit, out)
+    for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
+        out = _sub_freeform_buildings(out, ff_pattern, _replace_freeform)
+    out = _STREET_ADDR_RE.sub(_replace_unit, out)
+    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
+        out = _sub_pattern_skip_landmark(out, l_pattern, _replace_freeform)
     return out, ctx
 
 
@@ -392,4 +598,30 @@ def violates_no_promise_policy(reply_text: str) -> bool:
         if _SUPPORT_REDIRECT_RE.search(c):
             continue
         return True
+    return False
+
+
+def contains_premature_commitment(text: str, lang: str = "en") -> bool:
+    """
+    Rejects pre-commit Stage 2 lead-ins claiming an action is already scheduled, booked,
+    updated, or completed before customer confirmation & TMS write-back.
+    Clause/sentence aware so conditional phrasing ('Once you confirm, it will be scheduled') passes.
+    """
+    if not text or not text.strip():
+        return False
+    lang_key = lang if lang in _PAST_OR_DONE_COMMITMENT_RE else "en"
+    past_re = _PAST_OR_DONE_COMMITMENT_RE[lang_key]
+    fut_re = _FUTURE_COMMITMENT_RE[lang_key]
+
+    for raw_sent in _SENTENCE_SPLIT_RE.findall(text):
+        sent = raw_sent.strip()
+        if not sent or sent.endswith("?"):
+            continue
+        # Always check English leak patterns alongside localized script
+        past_hit = bool(past_re.search(sent) or (lang_key != "en" and _PAST_OR_DONE_COMMITMENT_RE["en"].search(sent)))
+        if past_hit and not _NEGATED_DONE_RE.search(sent):
+            return True
+        fut_hit = bool(fut_re.search(sent) or (lang_key != "en" and _FUTURE_COMMITMENT_RE["en"].search(sent)))
+        if fut_hit and not _CONDITIONAL_MARKER_RE.search(sent):
+            return True
     return False

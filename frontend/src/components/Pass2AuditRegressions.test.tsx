@@ -120,7 +120,7 @@ const sampleMetrics: OpsMetrics = {
 
 describe("Pass 2 frontend audit regressions", () => {
   it("keeps raw Ops token out of sessionStorage and clears chat/sim tokens on sign-out (AUD-01)", () => {
-    setOpsSession("ops-tok", { email: "test@dellivery.com", name: "Fatima", role: "ops_admin" });
+    setOpsSession("ops-tok", { email: "test@dellivery.com", name: "NDR Desk Ops", role: "ops_admin" });
     expect(window.sessionStorage.getItem("dellivery_ops_token")).toBeNull();
     saveSimulatorSession("conv-1", "DLV-1");
     for (let i = 0; i < 30; i++) {

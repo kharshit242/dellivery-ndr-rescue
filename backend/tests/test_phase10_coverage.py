@@ -13,7 +13,7 @@ from app.api.ops_routes import router as ops_router
 from app.config import Settings, get_settings
 from app.db.models import Base, BrandConfig, Conversation, Message, Shipment
 from app.db.session import get_db
-from app.services.llm_client import AgentDecision, LLMClient, _extract_json_payload
+from app.services.llm_client import AgentDecision, AgentExtraction, LLMClient, VerbalizedReply, _extract_json_payload
 from app.services.orchestrator import NDROrchestrator
 from app.services.outbox_effects import apply_tms_write_outcome
 from app.services.poller import process_no_reply_reminders, run_poll_cycle, sync_open_ndrs
@@ -196,34 +196,38 @@ async def test_orchestrator_full_action_flows_and_pincode_checks(sf):
         assert (await verify_pincode_serviceability(tms, "k", "999999")).serviceable is False
         assert (await verify_pincode_serviceability(tms, "k", "411021")).serviceable is True
 
-        decisions = iter([
-            AgentDecision(intent="no_promise", language="en", reply_text="No discounts."),
-            AgentDecision(intent="redirect", language="en", reply_text="Please choose delivery option."),
-            AgentDecision(
+        extractions = iter([
+            AgentExtraction(intent="no_promise", language="en"),
+            AgentExtraction(intent="redirect", language="en"),
+            AgentExtraction(
                 intent="address_update",
                 language="en",
                 address_line1="Flat 302, Shanti Apts",
                 address_landmark="SBI ATM",
                 address_pincode="41102",
-                reply_text="Checking pincode.",
             ),
-            AgentDecision(
+            AgentExtraction(
                 intent="address_update",
                 language="en",
                 address_pincode="411021",
-                reply_text="Confirm address?",
             ),
-            AgentDecision(intent="reattempt", language="en", day_offset=1, slot="evening", reply_text="Confirm?"),
-            AgentDecision(intent="reject_pending", language="en", reply_text="Okay, cancelled proposal."),
-            AgentDecision(intent="reattempt", language="en", day_offset=1, slot="evening", reply_text="Confirm?"),
-            AgentDecision(intent="rto", language="en", rto_reason="Do not want", reply_text="Confirm return?"),
-            AgentDecision(intent="confirm_pending", language="en", reply_text="Done."),
+            AgentExtraction(intent="reattempt", language="en", day_offset=1, slot="evening"),
+            AgentExtraction(intent="reject_pending", language="en"),
+            AgentExtraction(intent="reattempt", language="en", day_offset=1, slot="evening"),
+            AgentExtraction(intent="rto", language="en", rto_reason="Do not want"),
+            AgentExtraction(intent="confirm_pending", language="en"),
         ])
 
-        async def _decide(*args, **kwargs):
-            return next(decisions), {"provider": "mock", "model": "mock", "input_tokens": 10, "output_tokens": 5, "cost_inr": 0.001}
+        async def _extract(*args, **kwargs):
+            return next(extractions), {"stage": "extract", "provider": "mock", "model": "mock", "input_tokens": 10, "output_tokens": 5, "cost_inr": 0.001}
 
-        orch = NDROrchestrator(tms_client=tms, llm_client=SimpleNamespace(decide=_decide))
+        async def _verbalize(*args, **kwargs):
+            return VerbalizedReply(reply_text=""), {"stage": "verbalize", "provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 3, "cost_inr": 0.0005}
+
+        orch = NDROrchestrator(
+            tms_client=tms,
+            llm_client=SimpleNamespace(OVERALL_DEADLINE_SECONDS=15.0, extract=_extract, verbalize=_verbalize),
+        )
 
         async with sf() as db:
             conv, opening = await orch.start_conversation(db, awb="DLV-FLOW1", tms_api_key="k-flow")
@@ -344,12 +348,19 @@ async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
         tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
         tms._sleep_backoff = _noop
         llm_mock = SimpleNamespace(
-            decide=AsyncMock(
+            OVERALL_DEADLINE_SECONDS=15.0,
+            extract=AsyncMock(
                 return_value=(
-                    AgentDecision(intent="prepaid", language="en", reply_text="Switching to prepaid."),
-                    {"provider": "mock", "model": "mock", "input_tokens": 10, "output_tokens": 5, "cost_inr": 0.001},
+                    AgentExtraction(intent="prepaid", language="en"),
+                    {"stage": "extract", "provider": "mock", "model": "mock", "input_tokens": 10, "output_tokens": 5, "cost_inr": 0.001},
                 )
-            )
+            ),
+            verbalize=AsyncMock(
+                return_value=(
+                    VerbalizedReply(reply_text="Please review the payment switch below:"),
+                    {"stage": "verbalize", "provider": "mock", "model": "mock", "input_tokens": 5, "output_tokens": 5, "cost_inr": 0.0005},
+                )
+            ),
         )
         orch = NDROrchestrator(tms_client=tms, llm_client=llm_mock)
 
@@ -369,7 +380,7 @@ async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
             db.add(BrandConfig(brand_name="Wakefit", tone="warm_professional"))
             await db.commit()
 
-        token, _ = create_ops_token(OpsUser(email="test@dellivery.com", name="Fatima (NDR Desk)"), get_settings())
+        token, _ = create_ops_token(OpsUser(email="test@dellivery.com", name="NDR Desk Ops"), get_settings())
         ops_hdr = {"Authorization": f"Bearer {token}"}
 
         async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

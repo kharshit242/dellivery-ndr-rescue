@@ -765,7 +765,7 @@ async def test_pass1_state_machine_close_politely_preserves_rescued_and_id_looku
         # Addressing shipment by immutable Shipment.id works (AUD-19)
         login = await client.post(
             "/api/ops/auth/login",
-            json={"email": "fatima@dellivery.in", "password": "DelliveryOps@2026"},
+            json={"email": "test@dellivery.com", "password": "Oc6dsF89z7MxI_56yr4bfc47"},
         )
         assert login.status_code == 200
         hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -871,7 +871,7 @@ async def test_pass3_scrypt_cookie_csrf_db_revocation_and_delivered_flag(sf, mon
     async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         login = await client.post(
             "/api/ops/auth/login",
-            json={"email": "fatima@dellivery.in", "password": "VeryStrongOps!2026"},
+            json={"email": "test@dellivery.com", "password": "VeryStrongOps!2026"},
         )
         assert login.status_code == 200
         assert OPS_SESSION_COOKIE_NAME in login.cookies
@@ -881,7 +881,7 @@ async def test_pass3_scrypt_cookie_csrf_db_revocation_and_delivered_flag(sf, mon
 
         # GET works via HttpOnly cookie alone
         me = await client.get("/api/ops/auth/me")
-        assert me.status_code == 200 and me.json()["email"] == "fatima@dellivery.in"
+        assert me.status_code == 200 and me.json()["email"] == "test@dellivery.com"
 
         # Metrics exposes explicit delivered tracking availability flag (AUD-44)
         metrics = await client.get("/api/ops/metrics")

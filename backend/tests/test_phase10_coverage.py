@@ -369,7 +369,7 @@ async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
             db.add(BrandConfig(brand_name="Wakefit", tone="warm_professional"))
             await db.commit()
 
-        token, _ = create_ops_token(OpsUser(email="fatima@dellivery.in", name="Fatima (NDR Desk)"), get_settings())
+        token, _ = create_ops_token(OpsUser(email="test@dellivery.com", name="Fatima (NDR Desk)"), get_settings())
         ops_hdr = {"Authorization": f"Bearer {token}"}
 
         async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

@@ -43,7 +43,7 @@ async def session_factory():
 
 
 def _ops_headers() -> dict[str, str]:
-    token, _ = create_ops_token(OpsUser(email="fatima@dellivery.in", name="Fatima (NDR Desk)"), get_settings())
+    token, _ = create_ops_token(OpsUser(email="test@dellivery.com", name="Fatima (NDR Desk)"), get_settings())
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -318,7 +318,7 @@ async def test_ops_auth_tenant_isolation_phone_reveal_and_brand_validation(sessi
         # 2. Login returns valid Bearer token
         login = await client.post(
             "/api/ops/auth/login",
-            json={"email": "fatima@dellivery.in", "password": "DelliveryOps@2026"},
+            json={"email": "test@dellivery.com", "password": "Oc6dsF89z7MxI_56yr4bfc47"},
         )
         assert login.status_code == 200
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -338,13 +338,13 @@ async def test_ops_auth_tenant_isolation_phone_reveal_and_brand_validation(sessi
         rev = await client.post("/api/ops/shipments/DLV-SHARED/reveal-phone", headers=headers)
         assert rev.status_code == 200
         assert rev.json()["customer_phone"] == "9876543210"
-        assert rev.json()["revealed_by"] == "fatima@dellivery.in"
+        assert rev.json()["revealed_by"] == "test@dellivery.com"
 
         async with session_factory() as db:
             ev = (
                 await db.execute(select(TimelineEvent).where(TimelineEvent.event_type == "pii_phone_revealed"))
             ).scalar_one()
-            assert ev.details_json.get("actor_email") == "fatima@dellivery.in"
+            assert ev.details_json.get("actor_email") == "test@dellivery.com"
 
         # 6. Manual override enforces brand allowed_actions
         act_resp = await client.post(

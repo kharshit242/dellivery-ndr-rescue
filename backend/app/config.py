@@ -38,8 +38,8 @@ class Settings(BaseSettings):
     # Ops Auth & At-Rest Encryption (AUD-01, AUD-13)
     app_secret_key: str = "dev-insecure-change-me-in-production"
     app_secret_key_previous: str = ""  # Comma-separated prior keys for MultiFernet rotation
-    ops_admin_email: str = "fatima@dellivery.in"
-    ops_admin_password: str = "DelliveryOps@2026"
+    ops_admin_email: str = "test@dellivery.com"
+    ops_admin_password: str = "Oc6dsF89z7MxI_56yr4bfc47"
     ops_admin_password_hash: str = ""  # Optional scrypt$<salt_b64>$<dk_b64> (takes precedence over plaintext)
     ops_admin_name: str = "Fatima (NDR Desk)"
     ops_users_json: str = ""  # Optional JSON list of per-agent accounts [{email,password|password_hash,name,role}]

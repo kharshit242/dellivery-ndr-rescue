@@ -85,8 +85,6 @@ Copy [`.env.example`](.env.example) to `.env` and fill in values as needed:
 
 - **Ops Console Password:** `Oc6dsF89z7MxI_56yr4bfc47`
 
-  *(Intentional test/reviewer account — rotate after judging. For least-privilege access without policy editing, provision an `ops_agent` account via `OPS_USERS_JSON`.)*
-
 - **Customer Simulator (`/simulator`):** No login required
 
 ---

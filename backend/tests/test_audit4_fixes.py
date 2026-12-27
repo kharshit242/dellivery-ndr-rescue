@@ -360,11 +360,12 @@ async def test_p2_second_yes_returns_already_booked_reply(sf):
         await tms.aclose()
 
 
-# --- P2: Previously leaked public password rejected in production & no hardcoded default ---
+# --- P2: Old rotated default password remains rejected in production ---
 
-def test_p2_no_hardcoded_admin_password_and_leaked_password_rejected():
+def test_p2_reviewer_default_present_and_old_default_rejected():
     cfg_default = Settings(_env_file=None)
-    assert cfg_default.ops_admin_password == ""
+    assert cfg_default.ops_admin_email == "test@dellivery.com"
+    assert cfg_default.ops_admin_password == "Oc6dsF89z7MxI_56yr4bfc47"
 
     with pytest.raises(RuntimeError, match="OPS_ADMIN_PASSWORD"):
         validate_production_security(
@@ -372,7 +373,7 @@ def test_p2_no_hardcoded_admin_password_and_leaked_password_rejected():
                 _env_file=None,
                 environment="production",
                 app_secret_key="x" * 40,
-                ops_admin_password="Oc6dsF89z7MxI_56yr4bfc47",
+                ops_admin_password="DelliveryOps@2026",
                 tms_webhook_secret="w" * 24,
             )
         )

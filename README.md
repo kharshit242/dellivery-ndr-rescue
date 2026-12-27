@@ -40,8 +40,8 @@ Copy [`.env.example`](.env.example) to `.env` and fill in values as needed:
 | `DATABASE_URL` | `sqlite+aiosqlite:///./dev.db` | SQLite URL for local dev or PostgreSQL (`postgresql+asyncpg://...`) for production |
 | `APP_SECRET_KEY` | `replace_with_random_32_byte_secret` | Signing & Fernet encryption secret (≥32 chars required in production) |
 | `APP_SECRET_KEY_PREVIOUS` | *(empty)* | Comma-separated prior secrets for `MultiFernet` key rotation |
-| `OPS_ADMIN_EMAIL` | `test@dellivery.com` | Default Ops admin login email |
-| `OPS_ADMIN_PASSWORD` | *(required; no default)* | Ops admin password (min 12 chars in production; rotate after judging) |
+| `OPS_ADMIN_EMAIL` | `test@dellivery.com` | Default Ops reviewer/admin login email |
+| `OPS_ADMIN_PASSWORD` | `Oc6dsF89z7MxI_56yr4bfc47` | Default Ops reviewer/admin password (override via env; rotate after judging) |
 | `OPS_ADMIN_PASSWORD_HASH` | *(empty)* | Optional `scrypt$` password hash (takes precedence over `OPS_ADMIN_PASSWORD`) |
 | `OPS_ADMIN_NAME` | `NDR Desk Ops` | Display name for the admin account |
 | `OPS_USERS_JSON` | *(empty)* | Optional JSON list of accounts (`email`, `password` or `password_hash`, `name`, `role`) |
@@ -81,7 +81,11 @@ Copy [`.env.example`](.env.example) to `.env` and fill in values as needed:
 
 ## Test Logins
 
-- **Ops Console:** Configure credentials via `OPS_ADMIN_EMAIL` / `OPS_ADMIN_PASSWORD` (or `OPS_ADMIN_PASSWORD_HASH`) in the deployment environment — there is no hardcoded password default in code. For reviewers/judges who do not need policy editing, provision a least-privilege `ops_agent` account via `OPS_USERS_JSON` and rotate credentials after judging.
+- **Ops Console Email:** `test@dellivery.com`
+
+- **Ops Console Password:** `Oc6dsF89z7MxI_56yr4bfc47`
+
+  *(Intentional test/reviewer account — rotate after judging. For least-privilege access without policy editing, provision an `ops_agent` account via `OPS_USERS_JSON`.)*
 
 - **Customer Simulator (`/simulator`):** No login required
 

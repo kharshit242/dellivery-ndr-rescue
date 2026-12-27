@@ -27,6 +27,7 @@ from app.services.orchestrator_templates import (
     confirm_reattempt_summary,
     confirm_rto_prompt,
     confirm_rto_summary,
+    followup_reattempt_prompt,
     invalid_pincode_reply,
     lookup_faq_snippet,
     missing_address_reply,
@@ -34,6 +35,8 @@ from app.services.orchestrator_templates import (
     pick_date_slot_reply,
     reject_pending_reply,
     slot_passed_reply,
+    tms_write_pending_reply,
+    tms_write_rejected_reply,
 )
 from app.services.outbox_effects import apply_tms_write_outcome
 from app.services.safety import PLACEHOLDER_TOKEN_RE, normalize_indic_digits
@@ -45,8 +48,11 @@ from app.services.tms_client import TMSClient, TMSClientError
 from app.services.validators import (
     available_slots_for_date,
     extract_address_parts,
+    extract_city_from_text,
     extract_reattempt_parts,
+    extract_weekday_date,
     normalize_slot,
+    pincode_region_changed,
     today_ist,
     valid_reattempt_dates,
     validate_reattempt_date,
@@ -110,27 +116,50 @@ def clean_landmark(val: str | None) -> str | None:
     return cleaned
 
 
+def _clean_city(val: str | None) -> str | None:
+    cleaned = clean_field(val)
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"[0-9\u0966-\u096F\u0BE6-\u0BEF]", "", cleaned).strip(" ,.-")
+    if len(cleaned) < 2:
+        return None
+    return cleaned
+
+
 def _missing_address_fields(
-    line1: str | None, landmark: str | None, pincode: str | None
+    line1: str | None,
+    landmark: str | None,
+    pincode: str | None,
+    *,
+    city: str | None = None,
+    city_required: bool = False,
 ) -> list[str]:
     missing: list[str] = []
     if not line1:
         missing.append("line1")
     if not landmark:
         missing.append("landmark")
+    if city_required and not city:
+        missing.append("city")
     if not pincode:
         missing.append("pincode")
     return missing
 
 
 def _collected_address_fields(
-    line1: str | None, landmark: str | None, pincode: str | None
+    line1: str | None,
+    landmark: str | None,
+    pincode: str | None,
+    *,
+    city: str | None = None,
 ) -> list[str]:
     collected: list[str] = []
     if line1:
         collected.append("line1")
     if landmark:
         collected.append("landmark")
+    if city:
+        collected.append("city")
     if pincode:
         collected.append("pincode")
     return collected
@@ -233,9 +262,15 @@ async def propose_reattempt(
     prev_attempts = int(prev.get("attempt_count") or 0)
 
     fb_offset, fb_slot = extract_reattempt_parts(raw_customer_text)
+    wk_date = extract_weekday_date(raw_customer_text)
     new_slot = normalize_slot(extraction.slot) or fb_slot
-    day_offset = extraction.day_offset if extraction.day_offset is not None else fb_offset
-    explicit_date = None if day_offset is not None else (extraction.explicit_date or prev.get("date"))
+    if wk_date is not None:
+        # Deterministic weekday parsing overrides LLM date/offset errors (e.g., Tue booked as Wed)
+        day_offset = None
+        explicit_date: str | None = wk_date
+    else:
+        day_offset = extraction.day_offset if extraction.day_offset is not None else fb_offset
+        explicit_date = None if day_offset is not None else (extraction.explicit_date or prev.get("date"))
     slot = new_slot or normalize_slot(prev.get("slot"))
 
     today = today_ist()
@@ -422,9 +457,31 @@ async def propose_address_update(
     raw_pin = fb_pin or clean_field(
         normalize_indic_digits(extraction.address_pincode) if extraction.address_pincode else None
     )
+    llm_city = _clean_city(getattr(extraction, "address_city", None))
+    fb_city = extract_city_from_text(raw_customer_text)
+    new_city = llm_city or fb_city
+
+    # Capture optional delivery slot/date given in the same message as an address update (single write per confirm)
+    fu_offset, fu_slot = extract_reattempt_parts(raw_customer_text)
+    fu_wk_date = extract_weekday_date(raw_customer_text)
+    cand_fu_slot = normalize_slot(extraction.slot) or fu_slot
+    followup_reattempt = prev.get("followup_reattempt")
+    if cand_fu_slot and (fu_wk_date is not None or extraction.day_offset is not None or fu_offset is not None or extraction.explicit_date):
+        fu_check = validate_reattempt_date(
+            day_offset=None if fu_wk_date is not None else (extraction.day_offset if extraction.day_offset is not None else fu_offset),
+            explicit_date=fu_wk_date if fu_wk_date is not None else extraction.explicit_date,
+            slot=cand_fu_slot,
+        )
+        if fu_check.valid and fu_check.date_iso:
+            followup_reattempt = {
+                "date": fu_check.date_iso,
+                "slot": cand_fu_slot,
+                "sunday_shifted": fu_check.sunday_shifted,
+            }
 
     line1 = new_line1 or prev.get("line1")
     landmark = new_landmark or prev.get("landmark")
+    city = new_city or prev.get("city")
     pincode = raw_pin or prev.get("pincode")
     faq_snippet = lookup_faq_snippet(faq_topic, lang)
     refs = _faq_refs(faq_topic)
@@ -456,13 +513,15 @@ async def propose_address_update(
             attempts = prev_attempts + 1
             esc = attempts >= 3
             esc_contact = brand_cfg.support_contact if (esc and brand_cfg) else None
-            missing = _missing_address_fields(line1, landmark, None)
-            collected = _collected_address_fields(line1, landmark, None)
+            missing = _missing_address_fields(line1, landmark, None, city=city)
+            collected = _collected_address_fields(line1, landmark, None, city=city)
             conv.pending_action_json = {
                 "action": "address_update",
                 "line1": line1,
                 "landmark": landmark,
+                "city": city,
                 "pincode": None,
+                "followup_reattempt": followup_reattempt,
                 "status": "needs_pincode",
                 "missing_fields": missing,
                 "last_validation_reason": val_reason,
@@ -495,12 +554,16 @@ async def propose_address_update(
             )
         pincode = pin_res.pincode
 
-    if not line1 or not landmark or not pincode:
-        missing = _missing_address_fields(line1, landmark, pincode)
-        collected = _collected_address_fields(line1, landmark, pincode)
+    city_required = bool(pincode and pincode_region_changed(shipment.address_pincode, pincode))
+    if not line1 or not landmark or not pincode or (city_required and not city):
+        missing = _missing_address_fields(
+            line1, landmark, pincode, city=city, city_required=city_required
+        )
+        collected = _collected_address_fields(line1, landmark, pincode, city=city)
         progressed = bool(
             (new_line1 and not prev.get("line1"))
             or (new_landmark and not prev.get("landmark"))
+            or (new_city and not prev.get("city"))
             or (raw_pin and not prev.get("pincode"))
         )
         missing_reason: str | None
@@ -520,7 +583,9 @@ async def propose_address_update(
             "action": "address_update",
             "line1": line1,
             "landmark": landmark,
+            "city": city,
             "pincode": pincode,
+            "followup_reattempt": followup_reattempt,
             "status": "needs_pincode" if ("pincode" in missing and (line1 or landmark)) else "collecting_address",
             "missing_fields": missing,
             "last_validation_reason": missing_reason,
@@ -557,12 +622,14 @@ async def propose_address_update(
             escalate_to_ops=esc,
         )
 
+    effective_city = str(city or shipment.address_city)
     conv.pending_action_json = {
         "action": "address_update",
         "line1": line1,
         "landmark": landmark,
-        "city": shipment.address_city,
+        "city": effective_city,
         "pincode": pincode,
+        "followup_reattempt": followup_reattempt,
         "status": "ready",
         "missing_fields": [],
         "last_validation_reason": None,
@@ -575,32 +642,35 @@ async def propose_address_update(
         outcome_code="confirm_address_update",
         intent="address_update",
         language=lang,
-        reply_fallback=confirm_address_reply(str(line1), str(landmark), shipment.address_city, str(pincode), lang),
+        reply_fallback=confirm_address_reply(str(line1), str(landmark), effective_city, str(pincode), lang),
         verified_facts={
             "has_verified_address": True,
-            "city": shipment.address_city,
+            "city": effective_city,
             "pincode": str(pincode),
             "landmark": str(landmark),
+            "has_followup_reattempt": bool(followup_reattempt),
         },
         faq_topic=faq_topic,
         faq_snippet=faq_snippet,
         grounding_refs=refs,
         confirmation_kind="address_update",
         confirmation_summary_lines=confirm_address_summary(
-            str(line1), str(landmark), shipment.address_city, str(pincode), lang
+            str(line1), str(landmark), effective_city, str(pincode), lang
         ),
         confirmation_cta=CONFIRMATION_CTAS[lang],
     )
 
 
-async def commit_pending_action_to_tms(
+async def commit_pending_action_to_tms_outcome(
     tms: TMSClient,
     db: AsyncSession,
     conv: Conversation,
     shipment: Shipment,
     pending: dict[str, Any],
     lang: str,
-) -> str:
+    *,
+    support_contact: str = "support@dellivery.in",
+) -> tuple[str, str]:
     action = pending["action"]
     await log_timeline(
         db, shipment, "tms_write_attempted", f"Writing confirmed {action} to TMS", actor="ai_agent"
@@ -608,37 +678,81 @@ async def commit_pending_action_to_tms(
     await db.commit()
 
     pay_link = ""
-    if action == "reattempt":
-        outbox = await tms.schedule_reattempt(
-            db, conv.tms_api_key, shipment.awb, date_iso=pending["date"], slot=pending["slot"]
+    try:
+        if action == "reattempt":
+            outbox = await tms.schedule_reattempt(
+                db, conv.tms_api_key, shipment.awb, date_iso=pending["date"], slot=pending["slot"]
+            )
+        elif action == "address_update":
+            outbox = await tms.update_address(
+                db,
+                conv.tms_api_key,
+                shipment.awb,
+                line1=pending["line1"],
+                landmark=pending["landmark"],
+                city=pending["city"],
+                pincode=pending["pincode"],
+            )
+        elif action == "prepaid":
+            outbox = await tms.switch_to_prepaid(db, conv.tms_api_key, shipment.awb)
+            pay_link = str((outbox.response_payload or {}).get("payment_link") or "")
+        elif action == "rto":
+            outbox = await tms.confirm_rto(
+                db, conv.tms_api_key, shipment.awb, reason=pending.get("reason", "Customer refused")
+            )
+        else:
+            raise ValueError(f"Unsupported pending action: {action}")
+    except TMSClientError as exc:
+        is_permanent_4xx = (
+            exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code != 429
         )
-    elif action == "address_update":
-        outbox = await tms.update_address(
+        await log_timeline(
             db,
-            conv.tms_api_key,
-            shipment.awb,
-            line1=pending["line1"],
-            landmark=pending["landmark"],
-            city=pending["city"],
-            pincode=pending["pincode"],
+            shipment,
+            "tms_write_failed",
+            (
+                f"TMS rejected {action} (HTTP {exc.status_code})"
+                if is_permanent_4xx
+                else f"TMS {action} temporarily unavailable; queued for auto-retry"
+            ),
+            actor="system",
+            details={
+                "action": action,
+                "status_code": exc.status_code,
+                "rejected": is_permanent_4xx,
+                "error": str(exc)[:200],
+            },
         )
-    elif action == "prepaid":
-        outbox = await tms.switch_to_prepaid(db, conv.tms_api_key, shipment.awb)
-        pay_link = str((outbox.response_payload or {}).get("payment_link") or "")
-    elif action == "rto":
-        outbox = await tms.confirm_rto(
-            db, conv.tms_api_key, shipment.awb, reason=pending.get("reason", "Customer refused")
-        )
-    else:
-        raise ValueError(f"Unsupported pending action: {action}")
+        if is_permanent_4xx:
+            conv.pending_action_json = None
+            transition_conversation_status(conv, "active")
+            return tms_write_rejected_reply(action, support_contact, lang), "tms_write_rejected"
+        # Transient outage: keep pending_action_json so repeat confirmation reuses the same Idempotency-Key
+        return tms_write_pending_reply(action, lang), "tms_write_pending"
 
     reply = committed_action_reply(action, pending, shipment.brand, pay_link, lang)
+    followup = pending.get("followup_reattempt") if action == "address_update" else None
     apply_tms_write_outcome(
         shipment=shipment,
         conv=conv,
         action_type=action,
         payload=pending,
     )
+    if isinstance(followup, dict) and followup.get("date") and followup.get("slot"):
+        conv.pending_action_json = {
+            "action": "reattempt",
+            "status": "ready",
+            "date": followup["date"],
+            "slot": followup["slot"],
+            "sunday_shifted": bool(followup.get("sunday_shifted")),
+            "missing_fields": [],
+            "last_validation_reason": None,
+            "attempt_count": 0,
+            "ready_to_write": True,
+        }
+        transition_conversation_status(conv, "awaiting_confirmation")
+        reply = f"{reply}\n{followup_reattempt_prompt(str(followup['date']), str(followup['slot']), lang)}"
+
     await log_timeline(
         db,
         shipment,
@@ -650,6 +764,20 @@ async def commit_pending_action_to_tms(
             "idempotency_key": outbox.idempotency_key,
             "attempts": outbox.attempts,
         },
+    )
+    return reply, "committed_action"
+
+
+async def commit_pending_action_to_tms(
+    tms: TMSClient,
+    db: AsyncSession,
+    conv: Conversation,
+    shipment: Shipment,
+    pending: dict[str, Any],
+    lang: str,
+) -> str:
+    reply, _ = await commit_pending_action_to_tms_outcome(
+        tms, db, conv, shipment, pending, lang
     )
     return reply
 
@@ -668,11 +796,16 @@ def _pending_clarify_outcome(
     facts: dict[str, Any] = {}
     if action == "address_update":
         if not missing:
-            missing = _missing_address_fields(pending.get("line1"), pending.get("landmark"), pending.get("pincode"))
-        collected = _collected_address_fields(pending.get("line1"), pending.get("landmark"), pending.get("pincode"))
+            missing = _missing_address_fields(
+                pending.get("line1"), pending.get("landmark"), pending.get("pincode"), city=pending.get("city")
+            )
+        collected = _collected_address_fields(
+            pending.get("line1"), pending.get("landmark"), pending.get("pincode"), city=pending.get("city")
+        )
         facts = {
             "has_line1": bool(pending.get("line1")),
             "has_landmark": bool(pending.get("landmark")),
+            "has_city": bool(pending.get("city")),
             "has_pincode": bool(pending.get("pincode")),
         }
     elif action == "reattempt":
@@ -699,6 +832,8 @@ def _pending_clarify_outcome(
         faq_topic=faq_topic,
         faq_snippet=faq_snippet,
         grounding_refs=_faq_refs(faq_topic),
+        # Skip Stage 2 on mid-flow clarify turns with no FAQ grounding match so policies are never invented
+        skip_verbalizer=(intent != "redirect" and faq_topic == "none"),
     )
 
 
@@ -819,9 +954,11 @@ async def apply_agent_extraction(
                     grounding_refs=["brand_cfg:allowed_actions"],
                     skip_verbalizer=True,
                 )
-            receipt = await commit_pending_action_to_tms(tms, db, conv, shipment, pending, lang)
+            receipt, outcome_code = await commit_pending_action_to_tms_outcome(
+                tms, db, conv, shipment, pending, lang, support_contact=brand_cfg.support_contact
+            )
             return TurnOutcome(
-                outcome_code="committed_action",
+                outcome_code=outcome_code,
                 intent=intent,
                 language=lang,
                 reply_fallback=receipt,
@@ -835,11 +972,17 @@ async def apply_agent_extraction(
         esc = attempts >= 3
         esc_contact = brand_cfg.support_contact if esc else None
         if p_action == "address_update":
+            p_pin = pending.get("pincode")
+            city_req = bool(p_pin and pincode_region_changed(shipment.address_pincode, str(p_pin)))
             missing = _missing_address_fields(
-                pending.get("line1"), pending.get("landmark"), pending.get("pincode")
+                pending.get("line1"),
+                pending.get("landmark"),
+                p_pin,
+                city=pending.get("city"),
+                city_required=city_req,
             )
             collected = _collected_address_fields(
-                pending.get("line1"), pending.get("landmark"), pending.get("pincode")
+                pending.get("line1"), pending.get("landmark"), p_pin, city=pending.get("city")
             )
             conv.pending_action_json = {
                 **pending,
@@ -948,6 +1091,8 @@ async def apply_agent_extraction(
         or fb_line1
         or clean_landmark(mask_ctx.restore(extraction.address_landmark))
         or fb_landmark
+        or _clean_city(getattr(extraction, "address_city", None))
+        or extract_city_from_text(raw_customer_text)
         or fb_pin
         or clean_field(normalize_indic_digits(extraction.address_pincode) if extraction.address_pincode else None)
     )
@@ -1017,6 +1162,8 @@ async def apply_agent_extraction(
         faq_topic=faq_topic,
         faq_snippet=faq_snippet,
         grounding_refs=_faq_refs(faq_topic),
+        # Skip Stage 2 on clarify turns with no FAQ grounding match so policies are never invented
+        skip_verbalizer=(intent != "redirect" and faq_topic == "none"),
     )
 
 

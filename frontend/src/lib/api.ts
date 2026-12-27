@@ -108,8 +108,9 @@ export const api = {
     }>(`/api/ops/shipments${qs ? `?${qs}` : ""}`);
   },
 
-  getShipmentDetail: async (ref: string) => {
-    const res = await apiFetch<ShipmentDetail>(`/api/ops/shipments/${encodeURIComponent(ref)}`);
+  getShipmentDetail: async (ref: string, includeEval = false) => {
+    const qs = includeEval ? "?include_eval=true" : "";
+    const res = await apiFetch<ShipmentDetail>(`/api/ops/shipments/${encodeURIComponent(ref)}${qs}`);
     if (res.conversation?.id && res.conversation?.chat_token) {
       saveChatToken(res.conversation.id, res.conversation.chat_token);
     }

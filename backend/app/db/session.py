@@ -20,7 +20,7 @@ def _prepare_db_config(raw_url: str) -> tuple[str, dict]:
         raw_url = raw_url.replace("postgres://", "postgresql+asyncpg://", 1)
 
     if not raw_url.startswith("postgresql+asyncpg://"):
-        return raw_url, {"pool_pre_ping": True}
+        return raw_url, {"pool_pre_ping": True, "hide_parameters": True}
 
     parts = urlsplit(raw_url)
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -37,6 +37,7 @@ def _prepare_db_config(raw_url: str) -> tuple[str, dict]:
         "pool_recycle": 300,
         "pool_size": 5,
         "max_overflow": 2,
+        "hide_parameters": True,
     }
     # Cloud SQL Auth Proxy Unix sockets encrypt traffic at the proxy layer; TCP hosts can require SSL
     if not is_cloudsql_socket and (ssl_requested or "neon.tech" in parts.netloc):

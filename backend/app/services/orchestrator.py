@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import BrandConfig, Conversation, Message, Shipment
@@ -24,6 +25,7 @@ from app.services.orchestrator_actions import (
     apply_agent_decision,
     apply_agent_extraction,
     commit_pending_action_to_tms,
+    commit_pending_action_to_tms_outcome,
     execute_opt_out,
     propose_address_update,
     propose_reattempt,
@@ -104,6 +106,7 @@ class NDROrchestrator:
         self.llm = llm_client
         self._start_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
         self._reminder_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        self._conv_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
     async def _log_timeline(
         self,
@@ -164,6 +167,20 @@ class NDROrchestrator:
                     break
         lock = asyncio.Lock()
         self._reminder_locks[conversation_id] = lock
+        return lock
+
+    def _get_conv_lock(self, conversation_id: str) -> asyncio.Lock:
+        lock = self._conv_locks.get(conversation_id)
+        if lock is not None:
+            self._conv_locks.move_to_end(conversation_id)
+            return lock
+        if len(self._conv_locks) >= 2048:
+            for k, lk in list(self._conv_locks.items()):
+                if not lk.locked():
+                    self._conv_locks.pop(k, None)
+                    break
+        lock = asyncio.Lock()
+        self._conv_locks[conversation_id] = lock
         return lock
 
     async def start_conversation(
@@ -560,7 +577,7 @@ class NDROrchestrator:
         )
         await db.commit()
 
-        # Stage 0 (0 LLM calls): opt-out, abuse/human guards, and pure Turn-2 confirmations
+        # Stage 0 (0 LLM calls, lock-free): opt-out and human/abuse checks run immediately so STOP never waits
         if conv.opted_out:
             return []
         if is_opt_out_message(text):
@@ -568,229 +585,265 @@ class NDROrchestrator:
         if conv.status == "closed_abuse" or conv.mode == "human":
             return []
 
-        if (
-            conv.pending_action_json
-            and conv.pending_action_json.get("ready_to_write")
-            and _is_direct_confirmation(text)
-        ):
-            pending_action = str(conv.pending_action_json.get("action") or "")
-            if pending_action not in brand_cfg.allowed_actions:
-                conv.pending_action_json = None
-                transition_conversation_status(conv, "active")
-                reply = msg_action_disabled(pending_action, lang)
-                outcome_code = "action_disabled"
-                refs = ["brand_cfg:allowed_actions"]
-            else:
-                reply = await self._commit_pending_action_to_tms(
-                    db, conv, shipment, conv.pending_action_json, lang
+        conv_lock = self._get_conv_lock(conv.id)
+        async with conv_lock:
+            # Re-read state inside the lock so concurrent 'yes'/STOP/takeover never race
+            await db.refresh(conv, attribute_names=["opted_out", "mode", "status", "pending_action_json"])
+            await db.refresh(shipment)
+            if conv.opted_out or conv.status == "closed_abuse" or conv.mode == "human":
+                return []
+
+            if (
+                conv.pending_action_json
+                and conv.pending_action_json.get("ready_to_write")
+                and _is_direct_confirmation(text)
+            ):
+                pending_action = str(conv.pending_action_json.get("action") or "")
+                if pending_action not in brand_cfg.allowed_actions:
+                    conv.pending_action_json = None
+                    transition_conversation_status(conv, "active")
+                    reply = msg_action_disabled(pending_action, lang)
+                    outcome_code = "action_disabled"
+                    refs = ["brand_cfg:allowed_actions"]
+                else:
+                    reply, outcome_code = await commit_pending_action_to_tms_outcome(
+                        self.tms,
+                        db,
+                        conv,
+                        shipment,
+                        conv.pending_action_json,
+                        lang,
+                        support_contact=brand_cfg.support_contact,
+                    )
+                    refs = [f"tms:write:{pending_action}"]
+                db.add(
+                    Message(
+                        conversation_id=conv.id,
+                        sender="agent",
+                        text=reply,
+                        redacted_text=redact_for_logs(reply, extra_pii),
+                        language=lang,
+                        metadata_json={
+                            "intent": "confirm_pending",
+                            "fast_path": True,
+                            "stage_used": "stage0_fast_path",
+                            "outcome_code": outcome_code,
+                            "validation_reason": None,
+                            "grounding_refs": refs,
+                            "verbalizer_fallback_reason": None,
+                        },
+                    )
                 )
-                outcome_code = "committed_action"
-                refs = [f"tms:write:{pending_action}"]
-            db.add(
-                Message(
+                try:
+                    await db.commit()
+                except IntegrityError:
+                    await db.rollback()
+                    return []
+                return [reply]
+
+            masked_input, mask_ctx = mask_for_llm(text, extra_pii=extra_pii)
+
+            history_rows = (
+                await db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conv.id)
+                    .order_by(Message.created_at.asc())
+                )
+            ).scalars().all()
+            recent_history_8 = [
+                {"sender": m.sender, "text": m.redacted_text}
+                for m in history_rows[-8:]
+            ]
+            recent_history_4 = [
+                {"sender": m.sender, "text": m.redacted_text}
+                for m in history_rows[-4:]
+            ]
+            last_agent_text = next(
+                (m.text for m in reversed(history_rows) if m.sender == "agent"),
+                None,
+            )
+
+            pending_safe = None
+            if isinstance(conv.pending_action_json, dict):
+                p = conv.pending_action_json
+                pending_safe = {
+                    "action": p.get("action"),
+                    "status": p.get("status"),
+                    "ready_to_write": bool(p.get("ready_to_write")),
+                    "missing_fields": list(p.get("missing_fields") or []),
+                    "last_validation_reason": p.get("last_validation_reason"),
+                    "attempt_count": int(p.get("attempt_count") or 0),
+                    "has_line1": bool(p.get("line1")),
+                    "has_landmark": bool(p.get("landmark")),
+                    "has_city": bool(p.get("city")),
+                    "has_pincode": bool(p.get("pincode")),
+                    "has_date": bool(p.get("date")),
+                    "has_slot": bool(p.get("slot")),
+                    "date": p.get("date"),
+                    "slot": p.get("slot"),
+                }
+
+            today_d = today_ist()
+            extract_user_prompt = json.dumps(
+                {
+                    "today_ist": today_d.isoformat(),
+                    "today_weekday_ist": today_d.strftime("%a"),
+                    "available_slots_today_ist": available_slots_for_date(today_d),
+                    "valid_reattempt_dates_ist": [
+                        f"{d.isoformat()} ({d.strftime('%a')})" for d in valid_reattempt_dates(today_d)
+                    ],
+                    "brand": shipment.brand,
+                    "allowed_actions": brand_cfg.allowed_actions,
+                    "supported_languages": brand_cfg.supported_languages,
+                    "reason_code": shipment.reason_code,
+                    "courier_remark": (
+                        redact_for_logs(shipment.courier_remark, extra_pii)
+                        if shipment.courier_remark
+                        else None
+                    ),
+                    "cod_amount": shipment.cod_amount,
+                    "city": shipment.address_city,
+                    "items": [i.get("name") for i in (shipment.items_json or [])],
+                    "detected_language": lang,
+                    "pending_action": pending_safe,
+                    "recent_history": recent_history_8,
+                    "latest_customer_message": masked_input,
+                },
+                ensure_ascii=False,
+            )
+
+            # Close implicit SELECT transaction before awaiting external LLM calls (AUD-21)
+            if db.in_transaction():
+                await db.commit()
+
+            turn_start = time.monotonic()
+            try:
+                extraction, extract_meta = await self.llm.extract(
+                    db,
                     conversation_id=conv.id,
-                    sender="agent",
-                    text=reply,
-                    redacted_text=redact_for_logs(reply, extra_pii),
-                    language=lang,
-                    metadata_json={
-                        "intent": "confirm_pending",
-                        "fast_path": True,
-                        "stage_used": "stage0_fast_path",
-                        "outcome_code": outcome_code,
-                        "validation_reason": None,
-                        "grounding_refs": refs,
-                        "verbalizer_fallback_reason": None,
-                    },
+                    system_prompt=EXTRACT_SYSTEM_PROMPT,
+                    user_prompt=extract_user_prompt,
                 )
+            except Exception as exc:
+                logger.error("Stage 1 LLM providers failed for conv=%s: %s", conv.id, type(exc).__name__)
+                await db.refresh(conv, attribute_names=["opted_out", "mode", "status"])
+                if conv.opted_out or conv.mode == "human" or conv.status == "closed_abuse":
+                    return []
+                fallback_reply = llm_outage_fallback_reply(shipment.brand, lang)
+                transition_conversation_status(conv, "escalated")
+                transition_shipment_status(shipment, "escalated")
+                db.add(
+                    Message(
+                        conversation_id=conv.id,
+                        sender="agent",
+                        text=fallback_reply,
+                        redacted_text=fallback_reply,
+                        language=lang,
+                        metadata_json={
+                            "intent": "llm_outage_fallback",
+                            "stage_used": "stage1_outage",
+                            "outcome_code": "llm_outage_fallback",
+                            "validation_reason": None,
+                            "grounding_refs": ["policy:outage_escalate"],
+                            "verbalizer_fallback_reason": type(exc).__name__,
+                        },
+                    )
+                )
+                await self._log_timeline(
+                    db,
+                    shipment,
+                    "llm_outage_escalated",
+                    "LLM providers unavailable; sent graceful fallback and escalated to ops desk",
+                    actor="system",
+                    details={"error": type(exc).__name__},
+                )
+                await db.commit()
+                return [fallback_reply]
+
+            # Re-read opted_out/mode immediately after Stage 1 LLM call (STOP or takeover may have arrived!)
+            await db.refresh(conv, attribute_names=["opted_out", "mode", "status", "pending_action_json"])
+            if conv.opted_out or conv.mode == "human" or conv.status == "closed_abuse":
+                return []
+
+            if extraction.intent == "opt_out":
+                return await self._execute_opt_out(db, conv, shipment, lang)
+
+            outcome = await apply_agent_extraction(
+                self.tms, db, conv, shipment, brand_cfg, extraction, text, mask_ctx, lang
             )
-            await db.commit()
-            return [reply]
+            tone_ref = f"brand_cfg:tone={brand_cfg.tone}"
+            if tone_ref not in outcome.grounding_refs:
+                outcome.grounding_refs.append(tone_ref)
 
-        masked_input, mask_ctx = mask_for_llm(text, extra_pii=extra_pii)
+            if not outcome.skip_verbalizer and db.in_transaction():
+                await db.commit()
 
-        history_rows = (
-            await db.execute(
-                select(Message)
-                .where(Message.conversation_id == conv.id)
-                .order_by(Message.created_at.asc())
+            remaining_budget = self.llm.OVERALL_DEADLINE_SECONDS - (time.monotonic() - turn_start)
+            reply, stage_used, verbalizer_fallback_reason, verb_meta = await self._run_stage2_verbalize(
+                db,
+                conv=conv,
+                shipment=shipment,
+                brand_cfg=brand_cfg,
+                outcome=outcome,
+                lang=lang,
+                masked_input=masked_input,
+                recent_history_4=recent_history_4,
+                last_agent_text=last_agent_text,
+                remaining_budget=remaining_budget,
             )
-        ).scalars().all()
-        recent_history_8 = [
-            {"sender": m.sender, "text": m.redacted_text}
-            for m in history_rows[-8:]
-        ]
-        recent_history_4 = [
-            {"sender": m.sender, "text": m.redacted_text}
-            for m in history_rows[-4:]
-        ]
-        last_agent_text = next(
-            (m.text for m in reversed(history_rows) if m.sender == "agent"),
-            None,
-        )
 
-        pending_safe = None
-        if isinstance(conv.pending_action_json, dict):
-            p = conv.pending_action_json
-            pending_safe = {
-                "action": p.get("action"),
-                "status": p.get("status"),
-                "ready_to_write": bool(p.get("ready_to_write")),
-                "missing_fields": list(p.get("missing_fields") or []),
-                "last_validation_reason": p.get("last_validation_reason"),
-                "attempt_count": int(p.get("attempt_count") or 0),
-                "has_line1": bool(p.get("line1")),
-                "has_landmark": bool(p.get("landmark")),
-                "has_pincode": bool(p.get("pincode")),
-                "has_date": bool(p.get("date")),
-                "has_slot": bool(p.get("slot")),
-                "date": p.get("date"),
-                "slot": p.get("slot"),
+            # Re-read opted_out/mode after Stage 2 before emitting any reply
+            await db.refresh(conv, attribute_names=["opted_out", "mode", "status"])
+            if conv.opted_out or conv.mode == "human" or conv.status == "closed_abuse":
+                return []
+
+            if reply and violates_no_promise_policy(reply):
+                logger.warning("Blocked unsafe promise in final output for conv=%s", conv.id)
+                reply = NO_PROMISE_REPLIES.get(lang, NO_PROMISE_REPLIES["en"])
+                verbalizer_fallback_reason = verbalizer_fallback_reason or "final_no_promise_guard"
+
+            if reply and _PLACEHOLDER_TOKEN_RE.search(reply):
+                logger.warning("Blocked leaked placeholder token in final reply for conv=%s", conv.id)
+                reply = placeholder_fallback_reply(lang)
+                verbalizer_fallback_reason = verbalizer_fallback_reason or "final_placeholder_guard"
+
+            combined_meta: dict[str, Any] = {
+                "intent": extraction.intent,
+                "stage_used": stage_used,
+                "outcome_code": outcome.outcome_code,
+                "validation_reason": outcome.validation_reason,
+                "grounding_refs": list(outcome.grounding_refs),
+                "verbalizer_fallback_reason": verbalizer_fallback_reason,
+                "provider": verb_meta.get("provider") or extract_meta.get("provider"),
+                "model": verb_meta.get("model") or extract_meta.get("model"),
+                "input_tokens": int(extract_meta.get("input_tokens") or 0) + int(verb_meta.get("input_tokens") or 0),
+                "output_tokens": int(extract_meta.get("output_tokens") or 0) + int(verb_meta.get("output_tokens") or 0),
+                "cost_inr": round(
+                    float(extract_meta.get("cost_inr") or 0.0) + float(verb_meta.get("cost_inr") or 0.0), 5
+                ),
+                "latency_ms": int(extract_meta.get("latency_ms") or 0) + int(verb_meta.get("latency_ms") or 0),
             }
 
-        extract_user_prompt = json.dumps(
-            {
-                "today_ist": today_ist().isoformat(),
-                "available_slots_today_ist": available_slots_for_date(today_ist()),
-                "valid_reattempt_dates_ist": [d.isoformat() for d in valid_reattempt_dates()],
-                "brand": shipment.brand,
-                "allowed_actions": brand_cfg.allowed_actions,
-                "supported_languages": brand_cfg.supported_languages,
-                "reason_code": shipment.reason_code,
-                "courier_remark": (
-                    redact_for_logs(shipment.courier_remark, extra_pii)
-                    if shipment.courier_remark
-                    else None
-                ),
-                "cod_amount": shipment.cod_amount,
-                "city": shipment.address_city,
-                "items": [i.get("name") for i in (shipment.items_json or [])],
-                "detected_language": lang,
-                "pending_action": pending_safe,
-                "recent_history": recent_history_8,
-                "latest_customer_message": masked_input,
-            },
-            ensure_ascii=False,
-        )
-
-        # Close implicit SELECT transaction before awaiting external LLM calls (AUD-21)
-        if db.in_transaction():
-            await db.commit()
-
-        turn_start = time.monotonic()
-        try:
-            extraction, extract_meta = await self.llm.extract(
-                db,
-                conversation_id=conv.id,
-                system_prompt=EXTRACT_SYSTEM_PROMPT,
-                user_prompt=extract_user_prompt,
-            )
-        except Exception as exc:
-            logger.error("Stage 1 LLM providers failed for conv=%s: %s", conv.id, exc)
-            fallback_reply = llm_outage_fallback_reply(shipment.brand, lang)
-            transition_conversation_status(conv, "escalated")
-            transition_shipment_status(shipment, "escalated")
-            db.add(
-                Message(
-                    conversation_id=conv.id,
-                    sender="agent",
-                    text=fallback_reply,
-                    redacted_text=fallback_reply,
-                    language=lang,
-                    metadata_json={
-                        "intent": "llm_outage_fallback",
-                        "stage_used": "stage1_outage",
-                        "outcome_code": "llm_outage_fallback",
-                        "validation_reason": None,
-                        "grounding_refs": ["policy:outage_escalate"],
-                        "verbalizer_fallback_reason": type(exc).__name__,
-                    },
+            replies: list[str] = []
+            if reply:
+                db.add(
+                    Message(
+                        conversation_id=conv.id,
+                        sender="agent",
+                        text=reply,
+                        redacted_text=redact_for_logs(reply, extra_pii),
+                        language=lang,
+                        metadata_json=combined_meta,
+                    )
                 )
-            )
-            await self._log_timeline(
-                db,
-                shipment,
-                "llm_outage_escalated",
-                "LLM providers unavailable; sent graceful fallback and escalated to ops desk",
-                actor="system",
-                details={"error": str(exc)[:200]},
-            )
-            await db.commit()
-            return [fallback_reply]
+                replies.append(reply)
 
-        if extraction.intent == "opt_out":
-            return await self._execute_opt_out(db, conv, shipment, lang)
-
-        # Deterministic validation, state merge, and TurnOutcome emission
-        outcome = await apply_agent_extraction(
-            self.tms, db, conv, shipment, brand_cfg, extraction, text, mask_ctx, lang
-        )
-        tone_ref = f"brand_cfg:tone={brand_cfg.tone}"
-        if tone_ref not in outcome.grounding_refs:
-            outcome.grounding_refs.append(tone_ref)
-
-        # Commit deterministic state changes before awaiting Stage 2 external call (AUD-21)
-        if not outcome.skip_verbalizer and db.in_transaction():
-            await db.commit()
-
-        remaining_budget = self.llm.OVERALL_DEADLINE_SECONDS - (time.monotonic() - turn_start)
-        reply, stage_used, verbalizer_fallback_reason, verb_meta = await self._run_stage2_verbalize(
-            db,
-            conv=conv,
-            shipment=shipment,
-            brand_cfg=brand_cfg,
-            outcome=outcome,
-            lang=lang,
-            masked_input=masked_input,
-            recent_history_4=recent_history_4,
-            last_agent_text=last_agent_text,
-            remaining_budget=remaining_budget,
-        )
-
-        # Final outbound safety guards on full assembled message
-        if reply and violates_no_promise_policy(reply):
-            logger.warning("Blocked unsafe promise in final output for conv=%s", conv.id)
-            reply = NO_PROMISE_REPLIES.get(lang, NO_PROMISE_REPLIES["en"])
-            verbalizer_fallback_reason = verbalizer_fallback_reason or "final_no_promise_guard"
-
-        if reply and _PLACEHOLDER_TOKEN_RE.search(reply):
-            logger.warning("Blocked leaked placeholder token in final reply for conv=%s", conv.id)
-            reply = placeholder_fallback_reply(lang)
-            verbalizer_fallback_reason = verbalizer_fallback_reason or "final_placeholder_guard"
-
-        combined_meta: dict[str, Any] = {
-            "intent": extraction.intent,
-            "stage_used": stage_used,
-            "outcome_code": outcome.outcome_code,
-            "validation_reason": outcome.validation_reason,
-            "grounding_refs": list(outcome.grounding_refs),
-            "verbalizer_fallback_reason": verbalizer_fallback_reason,
-            "provider": verb_meta.get("provider") or extract_meta.get("provider"),
-            "model": verb_meta.get("model") or extract_meta.get("model"),
-            "input_tokens": int(extract_meta.get("input_tokens") or 0) + int(verb_meta.get("input_tokens") or 0),
-            "output_tokens": int(extract_meta.get("output_tokens") or 0) + int(verb_meta.get("output_tokens") or 0),
-            "cost_inr": round(
-                float(extract_meta.get("cost_inr") or 0.0) + float(verb_meta.get("cost_inr") or 0.0), 5
-            ),
-            "latency_ms": int(extract_meta.get("latency_ms") or 0) + int(verb_meta.get("latency_ms") or 0),
-        }
-
-        replies: list[str] = []
-        if reply:
-            db.add(
-                Message(
-                    conversation_id=conv.id,
-                    sender="agent",
-                    text=reply,
-                    redacted_text=redact_for_logs(reply, extra_pii),
-                    language=lang,
-                    metadata_json=combined_meta,
-                )
-            )
-            replies.append(reply)
-
-        await db.commit()
-        return replies
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                return []
+            return replies
 
     async def _execute_opt_out(
         self, db: AsyncSession, conv: Conversation, shipment: Shipment, lang: str

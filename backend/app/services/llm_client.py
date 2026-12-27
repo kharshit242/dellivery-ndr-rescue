@@ -43,7 +43,7 @@ _NIM_EXTRACT_EXAMPLE = (
     'close_politely|no_promise|redirect|opt_out|clarify",'
     '"language":"en|hinglish|hi|ta",'
     '"day_offset":null,"explicit_date":null,"slot":null,'
-    '"address_line1":null,"address_landmark":null,"address_pincode":null,'
+    '"address_line1":null,"address_landmark":null,"address_city":null,"address_pincode":null,'
     '"rto_reason":null,"faq_topic":"address_fee|courier_call|delivery_window|payment_options|none"}'
 )
 
@@ -81,6 +81,7 @@ class AgentDecision(BaseModel):
         description="House/flat/plot + apartment + street/area (keep [UNIT_X] tokens intact)",
     )
     address_landmark: str | None = None
+    address_city: str | None = None
     address_pincode: str | None = None
     rto_reason: str | None = None
     reply_text: str = Field(description="Concise WhatsApp-style reply in the customer's exact script")
@@ -115,6 +116,7 @@ class AgentExtraction(BaseModel):
         description="House/flat/plot + building/apartment + street/area (keep [UNIT_X] tokens intact)",
     )
     address_landmark: str | None = None
+    address_city: str | None = None
     address_pincode: str | None = None
     rto_reason: str | None = None
     faq_topic: FaqTopic = "none"

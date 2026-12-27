@@ -54,13 +54,23 @@ async def ops_login(body: OpsLoginReq, request: Request, response: Response):
         "access_token": token,
         "token_type": "bearer",
         "expires_in": expires_in,
-        "user": {"email": user.email, "name": user.name, "role": user.role},
+        "user": {
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "eval_hooks_enabled": bool(settings.enable_eval_hooks),
+        },
     }
 
 
 @router.get("/ops/auth/me")
 async def ops_me(user: OpsUser = Depends(require_ops_auth)):
-    return {"email": user.email, "name": user.name, "role": user.role}
+    return {
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "eval_hooks_enabled": bool(get_settings().enable_eval_hooks),
+    }
 
 
 @router.post("/ops/auth/logout")

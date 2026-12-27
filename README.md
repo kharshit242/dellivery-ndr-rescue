@@ -85,7 +85,7 @@ Copy [`.env.example`](.env.example) to `.env` and fill in values as needed:
 
 - **Ops Console Password:** `Oc6dsF89z7MxI_56yr4bfc47`
 
-- **Customer Simulator (`/simulator`):** No login required 
+- **Customer Simulator (`/simulator`):** No login required
 
 ---
 

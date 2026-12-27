@@ -224,6 +224,20 @@ class PIISpyLLMClient:
         return decision, meta
 
 
+_EVAL_CITY_PINCODES = {
+    "Bengaluru": "560001",
+    "Pune": "411001",
+    "Mumbai": "400001",
+    "Delhi": "110001",
+    "Lucknow": "226001",
+    "Hyderabad": "500001",
+    "Chennai": "600001",
+    "Coimbatore": "641001",
+    "Patna": "800001",
+    "Jaipur": "302001",
+}
+
+
 async def evaluate_one(
     idx: int,
     sample: dict[str, Any],
@@ -260,7 +274,11 @@ async def evaluate_one(
                 "phone": fake_phone,
                 "preferred_language": sample["language"] if sample["language"] != "hinglish" else "en",
             },
-            "address": {"line1": stored_addr, "city": sample["city"], "pincode": "400001"},
+            "address": {
+                "line1": stored_addr,
+                "city": sample["city"],
+                "pincode": _EVAL_CITY_PINCODES.get(sample["city"], "400001"),
+            },
             "items": [{"sku": "SKU1", "name": "Kurta", "qty": 1}],
         }
 

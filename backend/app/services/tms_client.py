@@ -398,7 +398,10 @@ class TMSClient:
             )
             pages_fetched += 1
             if not items:
-                break
+                if next_page is None:
+                    break
+                page = next_page
+                continue
 
             for item in items:
                 ndr_id = str(item.get("ndr_id") or item.get("awb"))

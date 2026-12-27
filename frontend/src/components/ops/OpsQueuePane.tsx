@@ -45,6 +45,10 @@ interface Props {
   onReasonFilterChange: (v: string) => void;
   langFilter: string;
   onLangFilterChange: (v: string) => void;
+  isAdmin?: boolean;
+  evalHooksEnabled?: boolean;
+  includeEval?: boolean;
+  onIncludeEvalChange?: (v: boolean) => void;
   onResetFilters: () => void;
   syncing: boolean;
   lastSyncedAt: string | null;
@@ -77,6 +81,10 @@ export default function OpsQueuePane({
   onReasonFilterChange,
   langFilter,
   onLangFilterChange,
+  isAdmin = false,
+  evalHooksEnabled = false,
+  includeEval = false,
+  onIncludeEvalChange,
   onResetFilters,
   syncing,
   lastSyncedAt,
@@ -231,6 +239,18 @@ export default function OpsQueuePane({
                 <option value="ta">Tamil (தமிழ்)</option>
               </select>
             </label>
+
+            {isAdmin && evalHooksEnabled && onIncludeEvalChange && (
+              <label className="flex items-center gap-2 pt-1 text-[11px] text-[#D4D4D8]">
+                <input
+                  type="checkbox"
+                  checked={includeEval}
+                  onChange={(e) => onIncludeEvalChange(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-[#3F3F46] bg-[#09090B] accent-[#14B8A6]"
+                />
+                <span>Include eval tenants</span>
+              </label>
+            )}
           </div>
         )}
       </div>

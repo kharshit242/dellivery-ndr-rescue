@@ -145,6 +145,7 @@ export interface OpsUser {
   email: string;
   name: string;
   role: string;
+  eval_hooks_enabled?: boolean;
 }
 
 export interface EvalReport {

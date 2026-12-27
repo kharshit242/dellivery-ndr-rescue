@@ -253,4 +253,45 @@ describe("Ops UI component regression suite", () => {
     expect(screen.getByText("brand_cfg:tone=formal_premium")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Hide grounding details/i }).getAttribute("aria-expanded")).toBe("true");
   });
+
+  it("shows Include eval tenants checkbox only for ops_admin when evalHooksEnabled is true", () => {
+    const baseProps = {
+      metrics: null,
+      uncontactedCount: 0,
+      shipments: [],
+      totalMatching: 0,
+      initialLoading: false,
+      loadingMore: false,
+      queueError: null,
+      selectedAwb: null,
+      search: "",
+      onSearchChange: vi.fn(),
+      filterOpen: true,
+      onToggleFilterOpen: vi.fn(),
+      onCloseFilter: vi.fn(),
+      filterPopoverRef: { current: null },
+      activeFilterCount: 0,
+      contactFilter: "all",
+      onContactFilterChange: vi.fn(),
+      statusFilter: "all",
+      onStatusFilterChange: vi.fn(),
+      reasonFilter: "all",
+      onReasonFilterChange: vi.fn(),
+      langFilter: "all",
+      onLangFilterChange: vi.fn(),
+      onIncludeEvalChange: vi.fn(),
+      onResetFilters: vi.fn(),
+      syncing: false,
+      lastSyncedAt: null,
+      onSyncNow: vi.fn(),
+      onSelectShipment: vi.fn(),
+      onLoadMore: vi.fn(),
+    };
+
+    const { rerender } = render(<OpsQueuePane {...baseProps} isAdmin={true} evalHooksEnabled={false} />);
+    expect(screen.queryByText(/Include eval tenants/i)).toBeNull();
+
+    rerender(<OpsQueuePane {...baseProps} isAdmin={true} evalHooksEnabled={true} />);
+    expect(screen.getByText(/Include eval tenants/i)).toBeTruthy();
+  });
 });

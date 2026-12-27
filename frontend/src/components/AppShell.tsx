@@ -235,7 +235,13 @@ function AppShellInner({ initialTab }: { initialTab: AppTab }) {
           />
         ) : (
           <>
-            {tab === "ops" && <OpsConsole opsRole={opsUser?.role} onOpenCustomerChat={openSimulator} />}
+            {tab === "ops" && (
+              <OpsConsole
+                opsRole={opsUser?.role}
+                evalHooksEnabled={Boolean(opsUser?.eval_hooks_enabled)}
+                onOpenCustomerChat={openSimulator}
+              />
+            )}
             {tab === "chat" && (
               <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden mx-auto w-full max-w-[1600px] p-3.5">
                 <CustomerSimulator

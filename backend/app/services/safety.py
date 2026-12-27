@@ -27,11 +27,52 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 _D = r"[0-9\u0966-\u096F\u0BE6-\u0BEF]"
 
-# English House / Flat / Plot / Block unit identifiers
+# English House / Flat / Plot / Block / Wing / Tower unit identifiers
 _UNIT_RE = re.compile(
-    r"\b(?:Flat|House|Plot|H\.?\s*No\.?|Door|Apt|Block|Room)\s*(?:No\.?\s*)?#?\s*(?=[A-Za-z0-9/-]*\d)[A-Za-z0-9/-]+|\b[A-Z]-\d{1,4}\b",
+    r"\b(?:Flat|House|Plot|H\.?\s*No\.?|Door|Apt|Block|Room)\s*(?:No\.?\s*)?#?\s*(?=[A-Za-z0-9/-]*\d)[A-Za-z0-9/-]+"
+    r"|\b[A-Z](?:\s*-\s*|\s+)Wing\b(?:\s*,?\s*(?:Flat|No\.?)?\s*\d{1,5}[A-Za-z]?)?"
+    r"|\bWing(?:\s*-\s*|\s+)[A-Z]\b(?:\s*,?\s*(?:Flat|No\.?)?\s*\d{1,5}[A-Za-z]?)?"
+    r"|\bTower(?:\s*-\s*|\s+)(?:\d+[A-Za-z]?|[A-Z])\b(?:\s*,?\s*\d{1,5}[A-Za-z]?)?"
+    r"|\b[A-Z]-\d{1,4}\b",
     re.IGNORECASE,
 )
+
+# Two-to-three capitalized words immediately following [UNIT_N] without a comma (e.g. "B wing 1203 Lodha Palava")
+_POST_UNIT_SOCIETY_RE = re.compile(
+    r"(\[(?:UNIT_\d+|REDACTED_UNIT)\]\s+)([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){1,2})\b"
+)
+_POST_UNIT_SKIP_WORDS = {
+    "near", "opp", "opposite", "behind", "beside", "landmark", "next", "road", "street",
+    "mumbai", "pune", "delhi", "new", "bengaluru", "bangalore", "chennai", "hyderabad",
+    "kolkata", "jaipur", "lucknow", "patna", "ahmedabad", "surat", "indore", "bhopal",
+    "pincode", "pin", "sector", "phase", "deliver", "tomorrow", "today", "morning",
+    "afternoon", "evening", "please", "thank", "thanks", "sorry",
+}
+
+# Self-introduced customer names that differ from the stored shipment name
+_INTRO_NAME_EN_RE = re.compile(
+    r"(\b(?i:my\s+name\s+is|this\s+is|i\s+am|i'm|im|call\s+me)\s+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b"
+)
+_INTRO_NAME_HI_LATIN_RE = re.compile(
+    r"(\bmera\s+naam\s+)([A-Za-z]+(?:\s+[A-Za-z]+){0,2})(?=\s+(?:hai|he)\b)"
+    r"|(\bmain\s+)([A-Za-z]+(?:\s+[A-Za-z]+){0,2})(?=\s+bol\s+(?:raha|rahi)\b)",
+    re.IGNORECASE,
+)
+_INTRO_NAME_HI_RE = re.compile(
+    r"(मेरा\s+नाम\s+)([\u0900-\u097F]+(?:\s+[\u0900-\u097F]+){0,2})(?=\s*(?:है|,|\.|।|$))"
+)
+_INTRO_NAME_TA_RE = re.compile(
+    r"(என்\s+பெயர்\s+)([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+){0,2})(?=\s*(?:,|ஆகும்|\.|!|$))"
+)
+_NON_NAME_WORDS = {
+    "home", "office", "here", "sorry", "not", "at", "in", "out", "away", "busy", "free",
+    "travelling", "traveling", "calling", "speaking", "waiting", "available", "reachable",
+    "interested", "ready", "confirmed", "ok", "okay", "sure", "fine", "good", "happy",
+    "upset", "angry", "looking", "asking", "sending", "updating", "moving", "shifted",
+    "mumbai", "pune", "delhi", "bengaluru", "bangalore", "chennai", "hyderabad", "kolkata",
+    "jaipur", "lucknow", "patna", "flat", "house", "near", "tomorrow", "today", "morning",
+    "afternoon", "evening", "the", "a", "an", "my", "no", "yes",
+}
 
 # English bare house/building number + street/road/colony (e.g. "12, MG Road", "45/B Park Street", "4th Cross")
 _STREET_ADDR_RE = re.compile(
@@ -154,6 +195,8 @@ _STRONG_OPT_OUT_PHRASES = (
     "message mat bhejo",
     "messages band karo",
     "stop messaging",
+    "stop kar do",
+    "stop kardo",
     "stop texting",
     "stop whatsapp",
     "stop contacting",
@@ -225,10 +268,14 @@ _CLAUSE_SPLIT_RE = re.compile(
 
 _COMMERCIAL_CONCEPT_RE = re.compile(
     r"\b(?:discounts?|refunds?|cashback|free\s+delivery|free\s+shipping|waivers?|waive(?:\s+off)?|"
-    r"vouchers?|coupons?|money\s+back|price\s+drop|compensation|chhoot|choot|"
-    r"paise\s+wapas|paisa\s+wapas|\d{1,2}\s*%\s*off)\b"
-    r"|छूट|रिफंड|डिस्काउंट|कैशबैक|फ्री\s+डिलीवरी|पैसे\s+वापस|पैसा\s+वापस"
-    r"|தள்ளுபடி|பணம்\s+திருப்பி|ரீஃபண்ட்|கேஷ்பேக்|இலவச\s+டெலிவரி",
+    r"vouchers?|coupons?|money\s+back|money\s+returned?|amount\s+returned?|"
+    r"reverse\s+(?:the\s+|your\s+)?(?:amount|payment|charge|money)|"
+    r"pay\s+(?:you\s+)?back|give\s+(?:you\s+)?back|"
+    r"price\s+drop|compensation|chhoot|choot|"
+    r"paise\s+wapas|paisa\s+wapas|paise\s+laut\w*|paisa\s+laut\w*|\d{1,2}\s*%\s*off)\b"
+    r"|(?:₹|rs\.?|inr)\s*\d[\d,]*\s*back\b"
+    r"|छूट|रिफंड|डिस्काउंट|कैशबैक|फ्री\s+डिलीवरी|पैसे\s+वापस|पैसा\s+वापस|रुपये\s+वापस"
+    r"|தள்ளுபடி|பணம்\s+திருப்பி|ரீஃபண்ட்|கேஷ்பேக்|இலவச\s+டெலிவரி|ரூபாய்\s+திருப்பி",
     re.IGNORECASE,
 )
 
@@ -528,13 +575,43 @@ def mask_phone_display(phone: str | None) -> str:
     return f"******{digits[-4:]}" if len(digits) >= 4 else "******"
 
 
+def _mask_intro_names(text: str, replacement: str) -> str:
+    """Masks self-introduced names that differ from the stored shipment name."""
+    def _en_repl(m: re.Match[str]) -> str:
+        name = m.group(2)
+        first = name.split()[0].lower()
+        if first in _NON_NAME_WORDS:
+            return m.group(0)
+        return f"{m.group(1)}{replacement}"
+
+    def _hi_lat_repl(m: re.Match[str]) -> str:
+        prefix = m.group(1) or m.group(3) or ""
+        name = m.group(2) or m.group(4) or ""
+        if not name or name.split()[0].lower() in _NON_NAME_WORDS:
+            return m.group(0)
+        return f"{prefix}{replacement}"
+
+    out = _INTRO_NAME_EN_RE.sub(_en_repl, text)
+    out = _INTRO_NAME_HI_LATIN_RE.sub(_hi_lat_repl, out)
+    out = _INTRO_NAME_HI_RE.sub(rf"\1{replacement}", out)
+    out = _INTRO_NAME_TA_RE.sub(rf"\1{replacement}", out)
+    return out
+
+
 def redact_for_logs(text: str, extra_pii: list[str] | None = None) -> str:
     """Irreversible PII redaction for application logs, DB audit columns, and telemetry."""
     out = _sub_phones(text, "[REDACTED_PHONE]")
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _scrub_extra_pii(out, extra_pii, "[REDACTED_PII]")
+    out = _mask_intro_names(out, "[REDACTED_PII]")
     for pattern in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _TA_UNIT_RE):
         out = pattern.sub("[REDACTED_UNIT]", out)
+    out = _POST_UNIT_SOCIETY_RE.sub(
+        lambda m: m.group(0)
+        if any(w.lower() in _POST_UNIT_SKIP_WORDS for w in m.group(2).split())
+        else f"{m.group(1)}[REDACTED_UNIT]",
+        out,
+    )
     for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
         out = _sub_pattern_skip_landmark(out, l_pattern, lambda _span: "[REDACTED_UNIT]")
     for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
@@ -544,14 +621,15 @@ def redact_for_logs(text: str, extra_pii: list[str] | None = None) -> str:
 
 def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, MaskContext]:
     """
-    Scrubs ASCII/Devanagari/Tamil phone numbers, emails, and known PII permanently, and
-    reversibly tokenizes EN/HI/TA house/flat units, numbered streets, and freeform building/society
-    names (excluding landmark-preceded/followed spans) so raw PII never reaches the LLM.
+    Scrubs ASCII/Devanagari/Tamil phone numbers, emails, and known/introduced PII permanently,
+    and reversibly tokenizes EN/HI/TA house/flat/wing units, numbered streets, and freeform
+    building/society names (excluding landmark-preceded/followed spans) so raw PII never reaches the LLM.
     """
     ctx = MaskContext()
     out = _sub_phones(text, "[REDACTED_PHONE]")
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _scrub_extra_pii(out, extra_pii, "[CUSTOMER_PII]")
+    out = _mask_intro_names(out, "[CUSTOMER_PII]")
 
     idx = 0
 
@@ -569,8 +647,19 @@ def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, Ma
         ctx.unit_map[token] = span
         return token
 
+    def _replace_post_unit_society(match: re.Match[str]) -> str:
+        nonlocal idx
+        cand = match.group(2)
+        if any(w.lower() in _POST_UNIT_SKIP_WORDS for w in cand.split()):
+            return match.group(0)
+        idx += 1
+        token = f"[UNIT_{idx}]"
+        ctx.unit_map[token] = cand
+        return f"{match.group(1)}{token}"
+
     for pattern in (_UNIT_RE, _HI_UNIT_RE, _TA_UNIT_RE):
         out = pattern.sub(_replace_unit, out)
+    out = _POST_UNIT_SOCIETY_RE.sub(_replace_post_unit_society, out)
     for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
         out = _sub_freeform_buildings(out, ff_pattern, _replace_freeform)
     out = _STREET_ADDR_RE.sub(_replace_unit, out)

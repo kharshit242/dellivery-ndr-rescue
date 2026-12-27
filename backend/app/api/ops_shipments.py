@@ -37,32 +37,38 @@ async def list_ops_shipments(
     language: str | None = None,
     contact_state: str | None = None,
     q: str | None = None,
+    include_eval: bool = False,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
     tenant_hash = _ops_tenant_hash()
-
-    conv_ranked = (
-        select(
-            Conversation.id.label("conv_id"),
-            Conversation.shipment_id.label("shipment_id"),
-            Conversation.status.label("conv_status"),
-            Conversation.mode.label("conv_mode"),
-            Conversation.detected_language.label("detected_language"),
-            Conversation.reminder_sent_at.label("reminder_sent_at"),
-            Conversation.opted_out.label("opted_out"),
-            func.row_number()
-            .over(
-                partition_by=Conversation.shipment_id,
-                order_by=cast(Any, [desc(Conversation.updated_at), desc(Conversation.created_at)]),
+    if include_eval:
+        if user.role != "ops_admin" or not get_settings().enable_eval_hooks:
+            raise HTTPException(
+                status_code=403,
+                detail="Eval tenants filter requires ops_admin role and ENABLE_EVAL_HOOKS=true",
             )
-            .label("rn"),
+
+    conv_ranked_base = select(
+        Conversation.id.label("conv_id"),
+        Conversation.shipment_id.label("shipment_id"),
+        Conversation.status.label("conv_status"),
+        Conversation.mode.label("conv_mode"),
+        Conversation.detected_language.label("detected_language"),
+        Conversation.reminder_sent_at.label("reminder_sent_at"),
+        Conversation.opted_out.label("opted_out"),
+        func.row_number()
+        .over(
+            partition_by=Conversation.shipment_id,
+            order_by=cast(Any, [desc(Conversation.updated_at), desc(Conversation.created_at)]),
         )
-        .where(Conversation.tenant_key_hash == tenant_hash)
-        .subquery()
+        .label("rn"),
     )
+    if not include_eval:
+        conv_ranked_base = conv_ranked_base.where(Conversation.tenant_key_hash == tenant_hash)
+    conv_ranked = conv_ranked_base.subquery()
     lc = select(conv_ranked).where(conv_ranked.c.rn == 1).subquery("lc")
     effective_lang = func.coalesce(lc.c.detected_language, Shipment.preferred_language, "en")
 
@@ -77,8 +83,9 @@ async def list_ops_shipments(
             lc.c.opted_out,
         )
         .outerjoin(lc, Shipment.id == lc.c.shipment_id)
-        .where(Shipment.tenant_key_hash == tenant_hash)
     )
+    if not include_eval:
+        stmt = stmt.where(Shipment.tenant_key_hash == tenant_hash)
 
     if status and status != "all":
         if status == "resolved":
@@ -219,11 +226,26 @@ async def list_ops_shipments(
 @router.get("/ops/shipments/{awb}")
 async def get_ops_shipment_detail(
     awb: str,
+    include_eval: bool = False,
     user: OpsUser = Depends(require_ops_auth),
     db: AsyncSession = Depends(get_db),
 ):
     tenant_hash = _ops_tenant_hash()
     shipment = await _find_ops_shipment(db, awb, tenant_hash)
+    if not shipment and include_eval:
+        if user.role != "ops_admin" or not get_settings().enable_eval_hooks:
+            raise HTTPException(
+                status_code=403,
+                detail="Eval tenants filter requires ops_admin role and ENABLE_EVAL_HOOKS=true",
+            )
+        shipment = (
+            await db.execute(
+                select(Shipment)
+                .where(or_(Shipment.id == awb, Shipment.awb == awb))
+                .order_by(desc(Shipment.updated_at))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
     if not shipment:
         raise HTTPException(status_code=404, detail=f"Shipment {awb} not found")
 

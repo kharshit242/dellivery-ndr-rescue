@@ -96,6 +96,15 @@ class TurnOutcome:
     escalate_to_ops: bool = False
 
 
+def format_date_with_weekday(date_iso: str) -> str:
+    """Formats '2026-12-29' as 'Tue, 29 Dec' so customers can catch wrong-day bookings immediately."""
+    try:
+        d = date.fromisoformat((date_iso or "").strip()[:10])
+        return f"{d.strftime('%a')}, {d.day} {d.strftime('%b')}"
+    except ValueError:
+        return date_iso
+
+
 def lookup_faq_snippet(faq_topic: str | None, lang: str) -> str | None:
     if not faq_topic or faq_topic == "none":
         return None
@@ -228,12 +237,14 @@ RULES:
    - Keep [UNIT_1], [UNIT_2] tokens unchanged inside `address_line1` (e.g., "[UNIT_1], [UNIT_2], Sector 21").
    - Put house/flat/plot/building/apartment + street/sector/colony in `address_line1`.
    - Put ONLY the landmark name in `address_landmark` (omit "near", "opp", "opposite", "landmark", "ke paas", "के पास", "அருகில்").
+   - Put the city name in `address_city` whenever mentioned (e.g., "Pune", "Mumbai", "Bengaluru").
    - Put ANY pincode digits mentioned (even invalid 5-digit ones like "41102" or Indic digits) into `address_pincode`.
    - Never extract FAQ questions or complaints into `address_line1` or `address_landmark`.
 5. REATTEMPT EXTRACTION (IST):
    - today/aaj/आज/இன்று=0, tomorrow/kal/कल/நாளை=1, day after/parso/परसों/நாளை மறுநாள்=2.
-   - `explicit_date`: YYYY-MM-DD only when customer gave an explicit calendar date.
+   - `explicit_date`: YYYY-MM-DD only when customer gave an explicit calendar date or weekday name (always cross-check weekday labels in `valid_reattempt_dates_ist`).
    - `slot`: "morning", "afternoon", or "evening".
+   - If the customer gives BOTH an address update AND a preferred delivery date/slot in one message, keep `intent="address_update"` AND populate `day_offset`/`explicit_date`/`slot` so the slot is carried over.
 6. Never invent fields not stated in `latest_customer_message`. Leave unmentioned fields null."""
 
 VERBALIZE_SYSTEM_PROMPT = f"""You are Stage 2 (grounded WhatsApp reply writer) for Dellivery's multilingual NDR rescue assistant.
@@ -275,6 +286,31 @@ def resolve_brand_language(lang: str, brand_cfg: BrandConfig) -> str:
     return "en" if "en" in allowed else allowed[0]
 
 
+def _format_opener_remark(reason_code: str, raw_remark: str | None, lang: str) -> str:
+    """Drops contradictory or wrong-script English remarks inside openers."""
+    cleaned = (raw_remark or "").strip()
+    low = cleaned.lower()
+    is_phone_remark = any(k in low for k in ("phone", "switched off", "no answer", "not reachable", "unreachable"))
+    is_addr_remark = "address" in low
+
+    if reason_code == "ADDRESS_ISSUE":
+        if not cleaned or is_phone_remark or (lang in {"hi", "ta"} and cleaned.isascii()):
+            return {
+                "en": "address incomplete",
+                "hinglish": "address incomplete",
+                "hi": "पता अधूरा है",
+                "ta": "முகவரி முழுமையற்றது",
+            }[lang]
+        return cleaned
+
+    if reason_code == "CUSTOMER_REFUSED":
+        if not cleaned or is_phone_remark or is_addr_remark or (lang in {"hi", "ta"} and cleaned.isascii()):
+            return ""
+        return cleaned
+
+    return cleaned or "delivery issue"
+
+
 def build_opening_message(
     shipment: Shipment, brand_cfg: BrandConfig | None = None
 ) -> tuple[str, str]:
@@ -291,9 +327,9 @@ def build_opening_message(
     tpl = templates.get(lang, templates["en"])
     item_name = shipment.items_json[0]["name"] if shipment.items_json else "order item"
 
-    remark = shipment.courier_remark or "delivery issue"
-    if shipment.reason_code == "ADDRESS_ISSUE" and "phone" in remark.lower():
-        remark = "address incomplete"
+    remark = _format_opener_remark(shipment.reason_code, shipment.courier_remark, lang)
+    if not remark:
+        tpl = tpl.replace(" ({remark})", "")
 
     text = tpl.format(
         brand=shipment.brand,
@@ -414,7 +450,7 @@ def confirm_reattempt_summary(date_iso: str, slot: str, sunday_shifted: bool, la
             "hi": "ध्यान दें: रविवार को डिलीवरी नहीं होती, इसलिए सोमवार चुना गया है।",
             "ta": "குறிப்பு: ஞாயிற்றுக்கிழமை டெலிவரி இல்லை, எனவே திங்கட்கிழமைக்கு மாற்றப்பட்டுள்ளது.",
         }[lang])
-    lines.append(f"{date_iso} ({slot_label})")
+    lines.append(f"{format_date_with_weekday(date_iso)} ({slot_label})")
     return lines
 
 
@@ -449,6 +485,7 @@ _FIELD_LABELS: dict[str, dict[str, str]] = {
     "en": {
         "line1": "house/flat number",
         "landmark": "nearby landmark",
+        "city": "city",
         "pincode": "valid 6-digit pincode",
         "date": "delivery date",
         "slot": "time slot (morning/afternoon/evening)",
@@ -456,6 +493,7 @@ _FIELD_LABELS: dict[str, dict[str, str]] = {
     "hinglish": {
         "line1": "house/flat number",
         "landmark": "landmark",
+        "city": "city/shahar",
         "pincode": "sahi 6-digit pincode",
         "date": "delivery date",
         "slot": "time slot (subah/dopahar/shaam)",
@@ -463,6 +501,7 @@ _FIELD_LABELS: dict[str, dict[str, str]] = {
     "hi": {
         "line1": "घर/फ्लैट नंबर",
         "landmark": "नज़दीकी लैंडमार्क",
+        "city": "शहर",
         "pincode": "6 अंकों का पिनकोड",
         "date": "डिलीवरी की तारीख",
         "slot": "समय (सुबह/दोपहर/शाम)",
@@ -470,6 +509,7 @@ _FIELD_LABELS: dict[str, dict[str, str]] = {
     "ta": {
         "line1": "வீடு/பிளாட் எண்",
         "landmark": "அருகிலுள்ள அடையாளம்",
+        "city": "நகரம்",
         "pincode": "6 இலக்க பின்கோடு",
         "date": "டெலிவரி தேதி",
         "slot": "நேரம் (காலை/மதியம்/மாலை)",
@@ -696,15 +736,48 @@ def check_confirmation_intro(intro: str, outcome: TurnOutcome) -> tuple[bool, st
     return True, None
 
 
+def tms_write_pending_reply(action: str, lang: str) -> str:
+    return {
+        "en": "We have your request and are confirming it with the courier. We'll send a confirmation message as soon as it goes through.",
+        "hinglish": "Humne aapki request receive kar li hai aur courier se confirm kar rahe hain. Confirm hote hi hum aapko message bhej denge.",
+        "hi": "हमें आपका अनुरोध मिल गया है और हम कूरियर से इसकी पुष्टि कर रहे हैं। पुष्टि होते ही हम आपको संदेश भेजेंगे।",
+        "ta": "உங்கள் கோரிக்கை பெறப்பட்டது, கூரியருடன் உறுதிப்படுத்தி வருகிறோம். உறுதியானதும் உடனே செய்தி அனுப்புவோம்.",
+    }[lang]
+
+
+def tms_write_rejected_reply(action: str, support_contact: str, lang: str) -> str:
+    return {
+        "en": f"Sorry, the courier could not accept that {action.replace('_', ' ')} update. Please reach our support team at {support_contact} for assistance.",
+        "hinglish": f"Maafi chahte hain, courier ne yeh {action.replace('_', ' ')} request accept nahi ki. Kripya hamari support team {support_contact} se sampark karein.",
+        "hi": f"क्षमा कीजिए, कूरियर ने यह अनुरोध स्वीकार नहीं किया। कृपया सहायता के लिए हमारी सपोर्ट टीम {support_contact} से संपर्क करें।",
+        "ta": f"மன்னிக்கவும், கூரியர் இந்தக் கோரிக்கையை ஏற்க முடியவில்லை. உதவிக்கு எங்கள் ஆதரவுக் குழுவை {support_contact} இல் தொடர்பு கொள்ளவும்.",
+    }[lang]
+
+
+def followup_reattempt_prompt(date_iso: str, slot: str, lang: str) -> str:
+    date_lbl = format_date_with_weekday(date_iso)
+    slot_lbl = LOCALIZED_SLOTS.get(lang, LOCALIZED_SLOTS["en"]).get(slot, slot)
+    return {
+        "en": f"Would you also like me to schedule delivery for {date_lbl} ({slot_lbl})? Reply YES to confirm.",
+        "hinglish": f"Kya main delivery {date_lbl} ({slot_lbl}) ke liye bhi schedule kar doon? Confirm karne ke liye Haan likhein.",
+        "hi": f"क्या मैं डिलीवरी {date_lbl} ({slot_lbl}) के लिए भी तय कर दूँ? पुष्टि के लिए हाँ लिखें।",
+        "ta": f"டெலிவரியை {date_lbl} ({slot_lbl}) அன்றும் திட்டமிடலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்.",
+    }[lang]
+
+
 def committed_action_reply(
     action: str, pending: dict[str, Any], brand: str, pay_link: str, lang: str
 ) -> str:
     if action == "reattempt":
+        date_lbl = format_date_with_weekday(str(pending["date"]))
+        slot_lbl = LOCALIZED_SLOTS.get(lang, LOCALIZED_SLOTS["en"]).get(
+            str(pending["slot"]), str(pending["slot"])
+        )
         return {
-            "en": f"Done! Your delivery is rescheduled for {pending['date']} ({pending['slot']}).",
-            "hinglish": f"Done! Aapki delivery {pending['date']} ({pending['slot']}) ke liye schedule ho gayi hai.",
-            "hi": f"धन्यवाद! आपकी डिलीवरी {pending['date']} ({pending['slot']}) के लिए तय कर दी गई है।",
-            "ta": f"நன்றி! உங்கள் டெலிவரி {pending['date']} ({pending['slot']}) அன்று மறுஅட்டவணை செய்யப்பட்டுள்ளது.",
+            "en": f"Done! Your delivery is rescheduled for {date_lbl} ({slot_lbl}).",
+            "hinglish": f"Done! Aapki delivery {date_lbl} ({slot_lbl}) ke liye schedule ho gayi hai.",
+            "hi": f"धन्यवाद! आपकी डिलीवरी {date_lbl} ({slot_lbl}) के लिए तय कर दी गई है।",
+            "ta": f"நன்றி! உங்கள் டெலிவரி {date_lbl} ({slot_lbl}) அன்று மறுஅட்டவணை செய்யப்பட்டுள்ளது.",
         }[lang]
     if action == "address_update":
         return {

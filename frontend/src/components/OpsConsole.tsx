@@ -9,10 +9,15 @@ import { useOpsConsole } from "./ops/useOpsConsole";
 
 interface Props {
   opsRole?: string;
+  evalHooksEnabled?: boolean;
   onOpenCustomerChat: (convId: string, awb: string) => void;
 }
 
-export default function OpsConsole({ opsRole = "ops_admin", onOpenCustomerChat }: Props) {
+export default function OpsConsole({
+  opsRole = "ops_admin",
+  evalHooksEnabled = false,
+  onOpenCustomerChat,
+}: Props) {
   const ops = useOpsConsole();
 
   return (
@@ -165,11 +170,16 @@ export default function OpsConsole({ opsRole = "ops_admin", onOpenCustomerChat }
           onReasonFilterChange={ops.setReasonFilter}
           langFilter={ops.langFilter}
           onLangFilterChange={ops.setLangFilter}
+          isAdmin={opsRole === "ops_admin"}
+          evalHooksEnabled={evalHooksEnabled}
+          includeEval={ops.includeEval}
+          onIncludeEvalChange={ops.setIncludeEval}
           onResetFilters={() => {
             ops.setContactFilter("all");
             ops.setStatusFilter("all");
             ops.setReasonFilter("all");
             ops.setLangFilter("all");
+            ops.setIncludeEval(false);
           }}
           syncing={ops.syncing}
           lastSyncedAt={ops.lastSyncedAt}

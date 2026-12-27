@@ -13,7 +13,13 @@ from app.config import Settings
 from app.db.models import BrandConfig, Conversation, Message, PollerState, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import AsyncSessionLocal
 from app.services.orchestrator import NDROrchestrator
+from app.services.orchestrator_templates import (
+    committed_action_reply,
+    followup_reattempt_prompt,
+)
 from app.services.outbox_effects import apply_tms_write_outcome
+from app.services.safety import redact_for_logs
+from app.services.state_machine import transition_conversation_status
 from app.services.tms_client import DELIVERY_ACTION_TYPES, TMSClient, TMSClientError, hash_api_key
 
 logger = logging.getLogger("dellivery.poller")
@@ -109,8 +115,11 @@ async def sync_open_ndrs(
             )
             pages_fetched += 1
             if not items:
-                next_page_cursor = 1
-                break
+                if next_page is None:
+                    next_page_cursor = 1
+                    break
+                page = next_page
+                continue
 
             for ndr in items:
                 ndr_key = str(ndr.get("ndr_id") or ndr.get("awb"))
@@ -224,24 +233,33 @@ async def retry_failed_outbox_writes(
     default_api_key: str = "",
     max_attempts: int = 8,
     limit: int = 10,
+    stale_pending_minutes: int = 2,
     session_factory=AsyncSessionLocal,
 ) -> dict[str, int]:
     """
-    Sweeps transient `failed` `tms_outbox` rows (skipping `superseded` and permanent `rejected` rows),
-    reuses their exact persisted Idempotency-Key, and syncs Shipment + Conversation on success (AUD-02, 07, 37).
+    Sweeps transient `failed` AND crash-orphaned `pending` `tms_outbox` rows (skipping `superseded`
+    and permanent `rejected` rows), reuses their exact persisted Idempotency-Key, syncs
+    Shipment + Conversation, and sends the customer confirmation receipt on delivery success.
     """
     retried = 0
     succeeded = 0
     failed = 0
     superseded = 0
     default_hash = hash_api_key(default_api_key) if default_api_key else None
+    stale_pending_cutoff = datetime.now(UTC) - timedelta(minutes=max(0, stale_pending_minutes))
 
     async with session_factory() as db:
         rows = (
             await db.execute(
                 select(TmsOutbox)
                 .where(
-                    TmsOutbox.status == "failed",
+                    or_(
+                        TmsOutbox.status == "failed",
+                        and_(
+                            TmsOutbox.status == "pending",
+                            TmsOutbox.updated_at <= stale_pending_cutoff,
+                        ),
+                    ),
                     TmsOutbox.attempts < max_attempts,
                 )
                 .order_by(TmsOutbox.updated_at.asc())
@@ -313,12 +331,64 @@ async def retry_failed_outbox_writes(
                     )
                 ).scalar_one_or_none()
                 if shipment is not None:
+                    req_payload = rec.request_payload if isinstance(rec.request_payload, dict) else {}
+                    followup = (
+                        conv.pending_action_json.get("followup_reattempt")
+                        if conv is not None
+                        and rec.action_type == "address_update"
+                        and isinstance(conv.pending_action_json, dict)
+                        and conv.pending_action_json.get("action") == "address_update"
+                        else None
+                    )
                     apply_tms_write_outcome(
                         shipment=shipment,
                         conv=conv,
                         action_type=rec.action_type,
-                        payload=rec.request_payload if isinstance(rec.request_payload, dict) else {},
+                        payload=req_payload,
                     )
+                    if conv is not None and rec.action_type in DELIVERY_ACTION_TYPES:
+                        pay_link = str((updated.response_payload or {}).get("payment_link") or "")
+                        lang = conv.detected_language if conv.detected_language in {"en", "hinglish", "hi", "ta"} else "en"
+                        receipt = committed_action_reply(
+                            rec.action_type, req_payload, shipment.brand, pay_link, lang
+                        )
+                        if (
+                            not conv.opted_out
+                            and isinstance(followup, dict)
+                            and followup.get("date")
+                            and followup.get("slot")
+                        ):
+                            conv.pending_action_json = {
+                                "action": "reattempt",
+                                "status": "ready",
+                                "date": followup["date"],
+                                "slot": followup["slot"],
+                                "sunday_shifted": bool(followup.get("sunday_shifted")),
+                                "missing_fields": [],
+                                "last_validation_reason": None,
+                                "attempt_count": 0,
+                                "ready_to_write": True,
+                            }
+                            transition_conversation_status(conv, "awaiting_confirmation")
+                            receipt = f"{receipt}\n{followup_reattempt_prompt(str(followup['date']), str(followup['slot']), lang)}"
+                        extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
+                        db.add(
+                            Message(
+                                conversation_id=conv.id,
+                                sender="agent",
+                                text=receipt,
+                                redacted_text=redact_for_logs(receipt, extra_pii),
+                                language=lang,
+                                metadata_json={
+                                    "intent": "confirm_pending",
+                                    "stage_used": "outbox_retry_receipt",
+                                    "outcome_code": "committed_action",
+                                    "validation_reason": None,
+                                    "grounding_refs": [f"tms:write:{rec.action_type}", "source:outbox_retry"],
+                                    "verbalizer_fallback_reason": None,
+                                },
+                            )
+                        )
                     db.add(
                         TimelineEvent(
                             shipment_id=shipment.id,
@@ -472,7 +542,7 @@ async def run_poll_cycle(
             except TMSClientError as exc:
                 logger.warning("Transient TMS error during NDR sync stage: %s", exc)
             except Exception as exc:
-                logger.exception("Unexpected error during NDR sync stage: %s", exc)
+                logger.error("Unexpected error during NDR sync stage (%s)", type(exc).__name__)
 
         try:
             rem_res = await process_no_reply_reminders(
@@ -483,7 +553,7 @@ async def run_poll_cycle(
             if rem_res["reminded"] or rem_res["escalated"]:
                 logger.info("Reminder sweep: %s", rem_res)
         except Exception as exc:
-            logger.exception("Unexpected error during reminder sweep stage: %s", exc)
+            logger.error("Unexpected error during reminder sweep stage (%s)", type(exc).__name__)
 
         try:
             outbox_res = await retry_failed_outbox_writes(
@@ -494,7 +564,7 @@ async def run_poll_cycle(
             if outbox_res["retried"] or outbox_res["superseded"]:
                 logger.info("Outbox retry sweep: %s", outbox_res)
         except Exception as exc:
-            logger.exception("Unexpected error during outbox retry stage: %s", exc)
+            logger.error("Unexpected error during outbox retry stage (%s)", type(exc).__name__)
 
         purge_res: dict[str, int] | None = None
         try:
@@ -505,7 +575,7 @@ async def run_poll_cycle(
             if purge_res["cleared"]:
                 logger.info("Purged expired conversation TMS keys: %s", purge_res)
         except Exception as exc:
-            logger.exception("Unexpected error during conversation key cleanup stage: %s", exc)
+            logger.error("Unexpected error during conversation key cleanup stage (%s)", type(exc).__name__)
 
         return {
             "sync": sync_res,

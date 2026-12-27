@@ -47,6 +47,10 @@ _ADDR_PIN_TAIL_RE = re.compile(
     r"(?:,\s*|\s+)(?:pin(?:code)?|पिनकोड|பின்கோடு)?[\s:\-]*(\d{4,7})\s*$",
     re.IGNORECASE,
 )
+_ADDR_MID_PIN_AND_TAIL_RE = re.compile(
+    r"(?:,\s*|\s+)(?:pin(?:code)?|पिनकोड|பின்கோடு)?[\s:\-]*\b[1-9]\d{5}\b(?=\s*[.।!?;]\s*\S).*$",
+    re.IGNORECASE | re.DOTALL,
+)
 _LANDMARK_PRE_RE = re.compile(
     r"(?:^|,\s*|\s+)(?:near|landmark|opp\.?|opposite|behind|beside|next\s+to|in\s+front\s+of)[\s:\-]+([^,.?!;—–]+)",
     re.IGNORECASE,
@@ -95,14 +99,55 @@ _ACK_ONLY_SET = _NEUTRAL_ACK_WORDS | {
 # Negated date/slot phrases stripped before fallback extraction (AUD-39)
 _DAY_OR_SLOT_TOKENS = (
     r"(?:day\s+after\s+tomorrow|tomorrow|tmrw|today|morning|afternoon|evening|"
-    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham)"
+    r"kal|parso|parson|aaj|subah|dopahar|shaam|sham|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|"
+    r"somwar|somvaar|mangalwar|mangalvaar|budhwar|budhvaar|guruwar|guruvaar|shukrawar|shukravaar|"
+    r"shaniwar|shanivaar|rabiwar|ravivar|raviwaar|itwaar)"
 )
 _NEGATED_DAY_OR_SLOT_RE = re.compile(
     rf"\b(?:not|no|never|dont|don't|cannot|can't)\s+(?:in\s+the\s+|on\s+|for\s+)?{_DAY_OR_SLOT_TOKENS}\b"
     rf"|\b{_DAY_OR_SLOT_TOKENS}\s+(?:nahi|nhi|mat)\b"
     rf"|\b{_DAY_OR_SLOT_TOKENS}\s+not\b(?!\s+(?:in\s+the\s+|on\s+|for\s+)?{_DAY_OR_SLOT_TOKENS}\b)"
-    r"|(?:कल|परसों|आज|सुबह|दोपहर|शाम)\s*(?:नहीं|मत)",
+    r"|(?:कल|परसों|आज|सुबह|दोपहर|शाम|सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार|इतवार)\s*(?:नहीं|मत)",
     re.IGNORECASE,
+)
+
+# Multilingual weekday parsers (Monday=0 .. Sunday=6)
+_WEEKDAY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
+    (0, re.compile(r"\b(?:monday|mon|somwar|somvaar)\b|सोमवार|திங்கட்கிழமை|திங்கள்", re.IGNORECASE)),
+    (1, re.compile(r"\b(?:tuesday|tues|tue|mangalwar|mangalvaar)\b|मंगलवार|செவ்வாய்க்கிழமை|செவ்வாய்", re.IGNORECASE)),
+    (2, re.compile(r"\b(?:wednesday|wed|budhwar|budhvaar)\b|बुधवार|புதன்கிழமை|புதன்", re.IGNORECASE)),
+    (3, re.compile(r"\b(?:thursday|thurs|thur|thu|guruwar|guruvaar|brihaspatiwar)\b|गुरुवार|बृहस्पतिवार|वीरवार|வியாழக்கிழமை|வியாழன்", re.IGNORECASE)),
+    (4, re.compile(r"\b(?:friday|fri|shukrawar|shukravaar)\b|शुक्रवार|வெள்ளிக்கிழமை|வெள்ளி", re.IGNORECASE)),
+    (5, re.compile(r"\b(?:saturday|sat|shaniwar|shanivaar)\b|शनिवार|சனிக்கிழமை|சனி", re.IGNORECASE)),
+    (6, re.compile(r"\b(?:sunday|sun|rabiwar|ravivar|raviwaar|itwaar)\b|रविवार|इतवार|ஞாயிற்றுக்கிழமை|ஞாயிறு", re.IGNORECASE)),
+)
+_NEXT_WEEK_MOD_RE = re.compile(r"\bnext\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b", re.IGNORECASE)
+
+# Major Indian cities fallback extractor for cross-city address updates
+_KNOWN_INDIAN_CITIES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Mumbai", re.compile(r"\b(?:mumbai|bombay)\b|मुंबई|மும்பை", re.IGNORECASE)),
+    ("Pune", re.compile(r"\bpune\b|पुणे|புனே", re.IGNORECASE)),
+    ("Bengaluru", re.compile(r"\b(?:bengaluru|bangalore)\b|बेंगलुरु|बंगलौर|பெங்களூரு|பெங்களூர்", re.IGNORECASE)),
+    ("Delhi", re.compile(r"\b(?:new\s+delhi|delhi)\b|दिल्ली|டெல்லி", re.IGNORECASE)),
+    ("Hyderabad", re.compile(r"\bhyderabad\b|हैदराबाद|ஹைதராபாத்", re.IGNORECASE)),
+    ("Chennai", re.compile(r"\bchennai\b|चेन्नई|சென்னை", re.IGNORECASE)),
+    ("Kolkata", re.compile(r"\b(?:kolkata|calcutta)\b|कोलकाता|கொல்கத்தா", re.IGNORECASE)),
+    ("Ahmedabad", re.compile(r"\bahmedabad\b|अहमदाबाद|அகமதாபாத்", re.IGNORECASE)),
+    ("Jaipur", re.compile(r"\bjaipur\b|जयपुर|ஜெய்ப்பூர்", re.IGNORECASE)),
+    ("Lucknow", re.compile(r"\blucknow\b|लखनऊ|லக்னோ", re.IGNORECASE)),
+    ("Patna", re.compile(r"\bpatna\b|पटना|பாட்னா", re.IGNORECASE)),
+    ("Surat", re.compile(r"\bsurat\b|सूरत", re.IGNORECASE)),
+    ("Indore", re.compile(r"\bindore\b|इंदौर", re.IGNORECASE)),
+    ("Bhopal", re.compile(r"\bbhopal\b|भोपाल", re.IGNORECASE)),
+    ("Nagpur", re.compile(r"\bnagpur\b|नागपुर", re.IGNORECASE)),
+    ("Coimbatore", re.compile(r"\bcoimbatore\b|கோயம்புத்தூர்", re.IGNORECASE)),
+    ("Kochi", re.compile(r"\b(?:kochi|cochin)\b|कोच्चि|கொச்சி", re.IGNORECASE)),
+    ("Gurugram", re.compile(r"\b(?:gurugram|gurgaon)\b|गुरुग्राम|गुड़गांव", re.IGNORECASE)),
+    ("Noida", re.compile(r"\bnoida\b|नोएडा", re.IGNORECASE)),
+    ("Thane", re.compile(r"\bthane\b|ठाणे", re.IGNORECASE)),
+    ("Chandigarh", re.compile(r"\bchandigarh\b|चंडीगढ़", re.IGNORECASE)),
 )
 
 _DAY2_RE = re.compile(r"\b(?:day\s+after(?:\s+tomorrow)?|parso|parson)\b|परसों|நாளை\s+மறுநாள்", re.IGNORECASE)
@@ -150,6 +195,11 @@ _ADDRESS_FIELD_SYNONYMS: dict[str, tuple[str, ...]] = {
         "pincode", "pin", "zip", "6-digit", "6 digit",
         "पिनकोड", "पिन",
         "பின்கோடு", "பின்",
+    ),
+    "city": (
+        "city", "shahar", "shehar", "town",
+        "शहर",
+        "நகரம்",
     ),
 }
 
@@ -468,6 +518,24 @@ def _is_non_address_message(text: str) -> bool:
     return False
 
 
+def _strip_trailing_non_address_sentences(body: str) -> str:
+    """Strips pincode+tail and trailing slot/question sentences from fallback address line1."""
+    cleaned = _ADDR_MID_PIN_AND_TAIL_RE.sub("", body)
+    cleaned = _ADDR_PIN_TAIL_RE.sub("", cleaned).strip(" ,.")
+    sents = re.split(r"(?<=[.।!?;])\s+", cleaned)
+    while len(sents) > 1:
+        tail = sents[-1].strip(" ,.")
+        if (
+            not _UNIT_START_RE.search(tail)
+            and not _BUILDING_KEYWORD_RE.search(tail)
+            and (extract_reattempt_parts(tail) != (None, None) or _QUESTION_HINT_RE.search(tail))
+        ):
+            sents.pop()
+        else:
+            break
+    return " ".join(sents).strip(" ,.")
+
+
 def extract_address_parts(
     raw_text: str,
     *,
@@ -497,6 +565,8 @@ def extract_address_parts(
         landmark = landmark_raw.strip(" ,.-—–")
         body = (without_pin[: m_pre.start()] + without_pin[m_pre.end() :]).strip(" ,.-—–")
 
+    body = _strip_trailing_non_address_sentences(body)
+
     line1: str | None = None
     m_unit = _UNIT_START_RE.search(body)
     if m_unit:
@@ -515,10 +585,50 @@ def extract_address_parts(
     return line1 or None, landmark or None, pincode
 
 
-def extract_reattempt_parts(raw_text: str) -> tuple[int | None, str | None]:
+def extract_weekday_date(raw_text: str, *, ref_date: date | None = None) -> str | None:
+    """
+    Deterministically parses weekday names across EN/Hinglish/HI/TA into a concrete ISO date.
+    Returns YYYY-MM-DD (next occurrence 0..6 days ahead, or +7 when 'next <same weekday>' is used).
+    """
+    cleaned = _NEGATED_DAY_OR_SLOT_RE.sub(" ", raw_text or "")
+    base = ref_date or today_ist()
+    for target_wd, pattern in _WEEKDAY_PATTERNS:
+        if pattern.search(cleaned):
+            delta = (target_wd - base.weekday()) % 7
+            if delta == 0 and _NEXT_WEEK_MOD_RE.search(cleaned):
+                delta = 7
+            return (base + timedelta(days=delta)).isoformat()
+    return None
+
+
+def extract_city_from_text(raw_text: str) -> str | None:
+    """Deterministic fallback extractor for major Indian cities across EN/Hinglish/HI/TA."""
+    text = raw_text or ""
+    last_city: str | None = None
+    last_pos = -1
+    for canonical, pattern in _KNOWN_INDIAN_CITIES:
+        for m in pattern.finditer(text):
+            if m.start() >= last_pos:
+                last_pos = m.start()
+                last_city = canonical
+    return last_city
+
+
+def pincode_region_changed(old_pincode: str | None, new_pincode: str | None) -> bool:
+    """Returns True when the 2-digit postal region differs (e.g. Mumbai 400xxx vs Pune 411xxx)."""
+    old_digits = normalize_indic_digits(old_pincode or "").strip()
+    new_digits = normalize_indic_digits(new_pincode or "").strip()
+    if len(old_digits) < 2 or len(new_digits) < 2:
+        return False
+    return old_digits[:2] != new_digits[:2]
+
+
+def extract_reattempt_parts(
+    raw_text: str, *, ref_date: date | None = None
+) -> tuple[int | None, str | None]:
     """
     Word-bounded, negation-aware fallback extractor for (day_offset, slot) across
-    English, Hinglish, Hindi Devanagari, and Tamil (AUD-39).
+    English, Hinglish, Hindi Devanagari, and Tamil — including weekday names (AUD-39).
     """
     cleaned = _NEGATED_DAY_OR_SLOT_RE.sub(" ", raw_text or "")
 
@@ -529,6 +639,11 @@ def extract_reattempt_parts(raw_text: str) -> tuple[int | None, str | None]:
         day_offset = 1
     elif _DAY0_RE.search(cleaned):
         day_offset = 0
+    else:
+        wk_iso = extract_weekday_date(cleaned, ref_date=ref_date)
+        if wk_iso is not None:
+            base = ref_date or today_ist()
+            day_offset = (date.fromisoformat(wk_iso) - base).days
 
     slot: str | None = None
     if _SLOT_MORNING_RE.search(cleaned):

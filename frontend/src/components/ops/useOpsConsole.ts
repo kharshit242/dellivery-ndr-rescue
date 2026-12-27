@@ -55,6 +55,7 @@ export function useOpsConsole() {
   const [contactFilter, setContactFilter] = useState("all");
   const [reasonFilter, setReasonFilter] = useState("all");
   const [langFilter, setLangFilter] = useState("all");
+  const [includeEval, setIncludeEval] = useState(false);
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
@@ -145,6 +146,7 @@ export function useOpsConsole() {
           contact_state: contactFilter,
           reason_code: reasonFilter,
           language: langFilter,
+          include_eval: includeEval ? "true" : "",
           q: debouncedSearch,
           limit: String(limitToFetch),
           offset: "0",
@@ -171,7 +173,7 @@ export function useOpsConsole() {
         setInitialLoading(false);
       }
     },
-    [statusFilter, contactFilter, reasonFilter, langFilter, debouncedSearch]
+    [statusFilter, contactFilter, reasonFilter, langFilter, includeEval, debouncedSearch]
   );
 
   const loadListAndMetrics = useCallback(async () => {
@@ -183,7 +185,7 @@ export function useOpsConsole() {
       if (!force && sendingRef.current) return;
       const reqSeq = ++detailReqSeqRef.current;
       try {
-        const d = await api.getShipmentDetail(resolveShipmentRef(awb));
+        const d = await api.getShipmentDetail(resolveShipmentRef(awb), includeEval);
         if (selectedAwbRef.current !== awb || reqSeq !== detailReqSeqRef.current) return;
         if (!force && sendingRef.current) return;
         shipmentIdByAwbRef.current[d.shipment.awb] = d.shipment.id;
@@ -196,7 +198,7 @@ export function useOpsConsole() {
         setDetailError(err instanceof Error ? err.message : `Failed to load shipment ${awb}.`);
       }
     },
-    [resolveShipmentRef]
+    [resolveShipmentRef, includeEval]
   );
 
   useEffect(() => {
@@ -230,6 +232,7 @@ export function useOpsConsole() {
         contact_state: contactFilter,
         reason_code: reasonFilter,
         language: langFilter,
+        include_eval: includeEval ? "true" : "",
         q: debouncedSearch,
         limit: String(PAGE_SIZE),
         offset: "0",
@@ -256,7 +259,7 @@ export function useOpsConsole() {
     return () => {
       cancelled = true;
     };
-  }, [statusFilter, contactFilter, reasonFilter, langFilter, debouncedSearch]);
+  }, [statusFilter, contactFilter, reasonFilter, langFilter, includeEval, debouncedSearch]);
 
   useEffect(() => {
     selectedAwbRef.current = selectedAwb;
@@ -275,7 +278,7 @@ export function useOpsConsole() {
     }
     const reqSeq = ++detailReqSeqRef.current;
     api
-      .getShipmentDetail(resolveShipmentRef(selectedAwb))
+      .getShipmentDetail(resolveShipmentRef(selectedAwb), includeEval)
       .then((d) => {
         if (!cancelled && reqSeq === detailReqSeqRef.current && selectedAwbRef.current === selectedAwb) {
           shipmentIdByAwbRef.current[d.shipment.awb] = d.shipment.id;
@@ -293,7 +296,7 @@ export function useOpsConsole() {
     return () => {
       cancelled = true;
     };
-  }, [selectedAwb, resolveShipmentRef]);
+  }, [selectedAwb, resolveShipmentRef, includeEval]);
 
   useEffect(() => {
     const timers = revealTimersRef.current;
@@ -455,6 +458,7 @@ export function useOpsConsole() {
         contact_state: contactFilter,
         reason_code: reasonFilter,
         language: langFilter,
+        include_eval: includeEval ? "true" : "",
         q: debouncedSearch,
         limit: String(LOAD_MORE_STEP),
         offset: String(shipments.length),
@@ -746,6 +750,7 @@ export function useOpsConsole() {
     statusFilter !== "all",
     reasonFilter !== "all",
     langFilter !== "all",
+    includeEval,
   ].filter(Boolean).length;
   const lowSample = (metrics?.resolved ?? 0) < 5;
   const uncontactedCount =
@@ -784,6 +789,8 @@ export function useOpsConsole() {
     setReasonFilter,
     langFilter,
     setLangFilter,
+    includeEval,
+    setIncludeEval,
     search,
     setSearch,
     filterOpen,

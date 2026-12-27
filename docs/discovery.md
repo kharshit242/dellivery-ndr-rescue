@@ -1,7 +1,7 @@
 # Dellivery NDR Rescue — Discovery Note
 
 ## 1. Today's Process
-Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first attempt** (unreachable, address/pincode issues, COD not ready, future delivery request, or refusal). Today, a 40-person NDR desk in Gurugram works daily spreadsheets and makes manual phone calls, reaching only **~35%** of customers—often after hub cutoff when parcels are already marked Return-to-Origin (RTO). Each RTO costs brands **₹150–₹200** in two-way freight.
+Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first attempt** *(illustrative pilot brief baseline)* (unreachable, address/pincode issues, COD not ready, future delivery request, or refusal). Today, a 40-person NDR desk in Gurugram works daily spreadsheets and makes manual phone calls, reaching only **~35%** of customers *(illustrative pilot brief baseline)*—often after hub cutoff when parcels are already marked Return-to-Origin (RTO). Each RTO costs brands **₹150–₹200** in two-way freight.
 
 ## 2. Users
 - **Dellivery NDR Ops Team (40 agents) & Last-Mile Ops Lead:** Need a filtered live queue, multilingual transcripts, one-click human takeover, audit trails, and rescue cost under **₹10/shipment**.
@@ -12,8 +12,8 @@ Dellivery ships COD orders for ~2,000 D2C brands; **~18% fail on the first attem
 ## 3. Success Metrics (4-Week Pilot Targets)
 | Metric | Baseline | Target | Measurement |
 | :--- | :--- | :--- | :--- |
-| **RTO Rate** | 31% | **< 24%** | Confirmed RTOs / total pilot NDRs |
-| **Re-attempt Delivery Success** | Manual / low | **> 70%** | Rescheduled shipments delivered on next attempt *(booking-only in mock TMS)* |
+| **RTO Rate** | 31% *(illustrative brief baseline)* | **< 24%** | Confirmed RTOs / total pilot NDRs |
+| **Re-attempt Delivery Success** | TBD *(not tracked in mock TMS)* | **> 70%** | Rescheduled shipments delivered on next attempt *(booking-only in mock TMS)* |
 | **Median Time to Resolve** | Hours–days | **< 2 hours** | `Conversation.created_at → resolved_at` (live: `attempted_at → resolved_at`) |
 | **Time to First Outreach** | Post-cutoff | **< 30 min** | `ndr_ingested → first outbound` *(when auto-outreach is enabled; not yet in KPI API)* |
 | **Cost / Rescued Shipment** | High manual | **< ₹10** | `(LLM INR + est. ₹0.12 WhatsApp utility) / booked rescue` |

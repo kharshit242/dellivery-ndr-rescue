@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 import pytest
 import pytest_asyncio
 import respx
 from app.config import Settings
-from app.db.models import Base, Conversation, Message, Shipment, TimelineEvent, TmsOutbox
+from app.db.models import Base, BrandConfig, Conversation, Message, Shipment, TimelineEvent, TmsOutbox
 from app.services.llm_client import AgentExtraction, LLMClient, VerbalizedReply
 from app.services.ndr_schema import parse_ndr_payload
 from app.services.orchestrator import NDROrchestrator
@@ -18,10 +18,10 @@ from app.services.orchestrator_templates import (
     format_date_with_weekday,
     pick_date_slot_reply,
 )
-from app.services.poller import sync_open_ndrs
+from app.services.poller import retry_failed_outbox_writes, sync_open_ndrs
 from app.services.safety import mask_for_llm, redact_for_logs
 from app.services.security import validate_production_security
-from app.services.tms_client import TMSClient
+from app.services.tms_client import TMSClient, hash_api_key
 from app.services.validators import detect_language, has_english_only_lead_in
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -376,3 +376,123 @@ def test_p2_no_hardcoded_admin_password_and_leaked_password_rejected():
                 tms_webhook_secret="w" * 24,
             )
         )
+
+
+# --- Gap 1: Hinglish English-only lead-in guard also runs on confirmation turns ---
+
+@pytest.mark.asyncio
+async def test_gap1_hinglish_confirmation_turn_rejects_english_lead_in(sf):
+    with respx.mock(base_url="https://mock-tms.local") as mock:
+        mock.get("/v1/ndr", params={"awb": "DLV-HL-CONF"}).mock(
+            return_value=httpx.Response(200, json={"items": [_ndr("DLV-HL-CONF", lang="hinglish")]})
+        )
+        tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+        llm = _SeqLLM(
+            [AgentExtraction(intent="reattempt", language="hinglish", day_offset=1, slot="evening")],
+            [VerbalizedReply(reply_text="We are very sorry for the trouble you experienced with your delivery.")],
+        )
+        orch = NDROrchestrator(tms_client=tms, llm_client=llm)
+
+        async with sf() as db:
+            conv, _ = await orch.start_conversation(db, awb="DLV-HL-CONF", tms_api_key="k-hl-conf")
+            conv_id = conv.id
+        async with sf() as db:
+            replies = await orch.handle_customer_message(
+                db, conversation_id=conv_id, text="kal shaam ko bhej do"
+            )
+        assert "We are very sorry" not in replies[0]
+        assert "Kripya apna naya delivery slot neeche check karein" in replies[0]
+        async with sf() as check_db:
+            msg = (
+                await check_db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conv_id, Message.sender == "agent")
+                    .order_by(Message.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one()
+            assert msg.metadata_json["verbalizer_fallback_reason"] == "english_lead_in"
+        await tms.aclose()
+
+
+# --- Gap 2: Poller outbox retry respects brand allowed_actions for re-attempt follow-ups ---
+
+@pytest.mark.asyncio
+async def test_gap2_outbox_retry_skips_reattempt_followup_when_brand_disables_reattempt(sf):
+    with respx.mock(base_url="https://mock-tms.local") as mock:
+        mock.post("/v1/shipments/DLV-NO-RE1/address").mock(
+            return_value=httpx.Response(200, json={"status": "ok"})
+        )
+        mock.post("/v1/shipments/DLV-NO-RE2/payment-mode").mock(
+            return_value=httpx.Response(200, json={"payment_link": "https://pay.example/no-re"})
+        )
+        t_hash = hash_api_key("k-nore")
+        stale_ts = datetime.now(UTC) - timedelta(minutes=5)
+        async with sf() as db:
+            db.add(
+                BrandConfig(
+                    brand_name="NoReattemptBrand",
+                    tone="warm_professional",
+                    allowed_actions=["address_update", "prepaid"],
+                    supported_languages=["en"],
+                    support_contact="support@nore.in",
+                )
+            )
+            s1 = Shipment(
+                tenant_key_hash=t_hash, ndr_id="N-NR1", awb="DLV-NO-RE1", brand="NoReattemptBrand",
+                reason_code="ADDRESS_ISSUE", customer_name="Asha", customer_phone="9876543210",
+                address_line1="12 Old", address_city="Mumbai", address_pincode="400001", resolution_status="active",
+            )
+            s2 = Shipment(
+                tenant_key_hash=t_hash, ndr_id="N-NR2", awb="DLV-NO-RE2", brand="NoReattemptBrand",
+                reason_code="COD_NOT_READY", customer_name="Asha", customer_phone="9876543210",
+                address_line1="12 Old", address_city="Mumbai", address_pincode="400001", resolution_status="active",
+            )
+            db.add_all([s1, s2])
+            await db.flush()
+            c1 = Conversation(
+                shipment_id=s1.id, awb=s1.awb, tenant_key_hash=t_hash, tms_api_key="k-nore",
+                status="awaiting_confirmation", detected_language="en",
+                pending_action_json={
+                    "action": "address_update",
+                    "followup_reattempt": {"date": "2026-12-29", "slot": "evening", "sunday_shifted": False},
+                },
+            )
+            c2 = Conversation(
+                shipment_id=s2.id, awb=s2.awb, tenant_key_hash=t_hash, tms_api_key="k-nore",
+                status="awaiting_confirmation", detected_language="en",
+                pending_action_json={"action": "prepaid"},
+            )
+            db.add_all([c1, c2])
+            db.add_all([
+                TmsOutbox(
+                    idempotency_key="k-nr-1", tenant_key_hash=t_hash, awb=s1.awb,
+                    action_type="address_update", endpoint="/v1/shipments/DLV-NO-RE1/address",
+                    request_payload={"line1": "Flat 9", "landmark": "SBI", "city": "Mumbai", "pincode": "400013"},
+                    status="failed", attempts=1, updated_at=stale_ts,
+                ),
+                TmsOutbox(
+                    idempotency_key="k-nr-2", tenant_key_hash=t_hash, awb=s2.awb,
+                    action_type="prepaid", endpoint="/v1/shipments/DLV-NO-RE2/payment-mode",
+                    request_payload={"mode": "prepaid"},
+                    status="failed", attempts=1, updated_at=stale_ts,
+                ),
+            ])
+            await db.commit()
+            c1_id, c2_id = c1.id, c2.id
+
+        tms = TMSClient("https://mock-tms.local", rate_limit_per_min=600)
+        res = await retry_failed_outbox_writes(tms, session_factory=sf)
+        assert res["succeeded"] == 2
+
+        async with sf() as check_db:
+            for cid in (c1_id, c2_id):
+                c_after = (await check_db.execute(select(Conversation).where(Conversation.id == cid))).scalar_one()
+                assert c_after.pending_action_json is None
+                assert c_after.status == "active"
+                msg = (
+                    await check_db.execute(select(Message).where(Message.conversation_id == cid, Message.sender == "agent"))
+                ).scalar_one()
+                assert "schedule delivery" not in msg.text.lower()
+                assert "which delivery date" not in msg.text.lower()
+        await tms.aclose()

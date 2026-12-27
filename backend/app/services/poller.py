@@ -13,6 +13,7 @@ from sqlalchemy.exc import DataError, IntegrityError
 from app.config import Settings
 from app.db.models import BrandConfig, Conversation, Message, PollerState, Shipment, TimelineEvent, TmsOutbox
 from app.db.session import AsyncSessionLocal
+from app.services.ndr_ingestion import get_brand_config
 from app.services.orchestrator import NDROrchestrator
 from app.services.orchestrator_templates import (
     committed_action_reply,
@@ -373,8 +374,12 @@ async def retry_failed_outbox_writes(
                         receipt = committed_action_reply(
                             rec.action_type, req_payload, shipment.brand, pay_link, lang
                         )
+                        allow_reattempt_followup = False
+                        if rec.action_type in {"address_update", "prepaid"} and not conv.opted_out:
+                            brand_cfg = await get_brand_config(db, shipment.brand)
+                            allow_reattempt_followup = "reattempt" in brand_cfg.allowed_actions
                         if (
-                            not conv.opted_out
+                            allow_reattempt_followup
                             and isinstance(followup, dict)
                             and followup.get("date")
                             and followup.get("slot")
@@ -393,8 +398,8 @@ async def retry_failed_outbox_writes(
                             transition_conversation_status(conv, "awaiting_confirmation")
                             receipt = f"{receipt}\n{followup_reattempt_prompt(str(followup['date']), str(followup['slot']), lang)}"
                         elif (
-                            rec.action_type in {"address_update", "prepaid"}
-                            and not conv.opted_out
+                            allow_reattempt_followup
+                            and rec.action_type in {"address_update", "prepaid"}
                             and shipment.resolution_status != "rescued"
                         ):
                             conv.pending_action_json = {

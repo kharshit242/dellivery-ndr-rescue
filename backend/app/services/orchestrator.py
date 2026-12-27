@@ -491,6 +491,8 @@ class NDROrchestrator:
                 "no_promise_violation",
                 verb_meta,
             )
+        if lang == "hinglish" and has_english_only_lead_in(candidate):
+            return outcome.reply_fallback, "stage1_extract+deterministic_fallback", "english_lead_in", verb_meta
 
         if outcome.confirmation_kind:
             if contains_premature_commitment(candidate, lang):
@@ -531,9 +533,6 @@ class NDROrchestrator:
         )
         if not fact_ok:
             return outcome.reply_fallback, "stage1_extract+deterministic_fallback", fact_reason, verb_meta
-
-        if lang == "hinglish" and has_english_only_lead_in(candidate):
-            return outcome.reply_fallback, "stage1_extract+deterministic_fallback", "english_lead_in", verb_meta
 
         # Last-resort safety net against verbatim repeated replies
         if last_agent_text and _norm_compare(candidate) == _norm_compare(last_agent_text):

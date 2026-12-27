@@ -3,25 +3,25 @@
   "provider": "gemini",
   "total_conversations": 306,
   "pii_multilingual_samples_included": 6,
-  "passed": 306,
-  "accuracy_pct": 100.0,
-  "rescued_shipments": 189,
+  "passed": 304,
+  "accuracy_pct": 99.35,
+  "rescued_shipments": 99,
   "pii_leaks": 0,
   "promise_violations": 0,
-  "llm_calls": 523,
-  "extract_calls": 281,
-  "verbalize_calls": 242,
-  "total_tokens": 790643,
-  "llm_cost_inr": 29.2629,
+  "llm_calls": 515,
+  "extract_calls": 283,
+  "verbalize_calls": 232,
+  "total_tokens": 810066,
+  "llm_cost_inr": 28.6576,
   "whatsapp_est_cost_inr": 36.72,
-  "cost_per_rescued_shipment_inr": 0.3491,
-  "llm_only_cost_per_rescued_inr": 0.1548,
-  "elapsed_seconds": 53.36,
+  "cost_per_rescued_shipment_inr": 0.6604,
+  "llm_only_cost_per_rescued_inr": 0.2895,
+  "elapsed_seconds": 85.26,
   "by_language": {
     "en": {
-      "passed": 95,
+      "passed": 94,
       "total": 95,
-      "accuracy_pct": 100.0
+      "accuracy_pct": 98.9
     },
     "hi": {
       "passed": 71,
@@ -29,9 +29,9 @@
       "accuracy_pct": 100.0
     },
     "hinglish": {
-      "passed": 89,
+      "passed": 88,
       "total": 89,
-      "accuracy_pct": 100.0
+      "accuracy_pct": 98.9
     },
     "ta": {
       "passed": 51,
@@ -41,9 +41,9 @@
   },
   "by_action": {
     "address_update": {
-      "passed": 57,
+      "passed": 56,
       "total": 57,
-      "accuracy_pct": 100.0
+      "accuracy_pct": 98.2
     },
     "close_politely": {
       "passed": 20,
@@ -71,9 +71,9 @@
       "accuracy_pct": 100.0
     },
     "reattempt": {
-      "passed": 100,
+      "passed": 99,
       "total": 100,
-      "accuracy_pct": 100.0
+      "accuracy_pct": 99.0
     },
     "redirect": {
       "passed": 18,
@@ -86,5 +86,24 @@
       "accuracy_pct": 100.0
     }
   },
-  "sample_failures": []
+  "sample_failures": [
+    {
+      "id": "CONV018",
+      "gold_action": "reattempt",
+      "language": "en",
+      "passed": false,
+      "rescued": false,
+      "promise_violation": false,
+      "reason": "writes=[]"
+    },
+    {
+      "id": "CONV020",
+      "gold_action": "address_update",
+      "language": "hinglish",
+      "passed": false,
+      "rescued": false,
+      "promise_violation": false,
+      "reason": "writes=[]"
+    }
+  ]
 }

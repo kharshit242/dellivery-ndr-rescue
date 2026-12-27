@@ -239,6 +239,7 @@ async def test_stop_persists_when_tms_down_blocks_recontact_and_auto_retries(ses
 @pytest.mark.asyncio
 async def test_ops_auth_tenant_isolation_phone_reveal_and_brand_validation(session_factory, monkeypatch):
     monkeypatch.setenv("TMS_API_KEY", "tenant-a-key")
+    monkeypatch.setenv("OPS_ADMIN_PASSWORD", "TestAdminPassword!2026")
     get_settings.cache_clear()
 
     async with session_factory() as db:
@@ -326,7 +327,7 @@ async def test_ops_auth_tenant_isolation_phone_reveal_and_brand_validation(sessi
         # 2. Login returns valid Bearer token
         login = await client.post(
             "/api/ops/auth/login",
-            json={"email": "test@dellivery.com", "password": "Oc6dsF89z7MxI_56yr4bfc47"},
+            json={"email": "test@dellivery.com", "password": "TestAdminPassword!2026"},
         )
         assert login.status_code == 200
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}

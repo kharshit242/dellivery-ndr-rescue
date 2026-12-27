@@ -108,11 +108,11 @@ def test_weekday_parsing_and_localized_receipts():
     assert extract_reattempt_parts("ok deliver tuesday morning", ref_date=sun) == (2, "morning")
     assert format_date_with_weekday("2026-12-29") == "Tue, 29 Dec"
 
-    # Issue #8 bullet 1: HI and TA receipts localize slots & include weekday
+    # Issue #8 bullet 1 + Audit 4 P2: HI and TA receipts localize slots, weekday, and month
     hi_receipt = committed_action_reply("reattempt", {"date": "2026-12-28", "slot": "morning"}, "Wakefit", "", "hi")
     ta_receipt = committed_action_reply("reattempt", {"date": "2026-12-28", "slot": "evening"}, "Wakefit", "", "ta")
-    assert "morning" not in hi_receipt and "सुबह" in hi_receipt and "Mon, 28 Dec" in hi_receipt
-    assert "evening" not in ta_receipt and "மாலை" in ta_receipt and "Mon, 28 Dec" in ta_receipt
+    assert "morning" not in hi_receipt and "सुबह" in hi_receipt and "सोम, 28 दिसंबर" in hi_receipt and "Mon" not in hi_receipt
+    assert "evening" not in ta_receipt and "மாலை" in ta_receipt and "திங்கள், 28 டிசம்பர்" in ta_receipt and "Dec" not in ta_receipt
 
 
 # --- Blocker 4: DB engine hide_parameters=True ---
@@ -479,6 +479,7 @@ async def test_concurrent_yes_and_stop_during_llm_never_race(sf):
 async def test_admin_only_include_eval_filter(sf, monkeypatch):
     monkeypatch.setenv("TMS_API_KEY", "main-key")
     monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+    monkeypatch.setenv("OPS_ADMIN_PASSWORD", "TestAdminPassword!2026")
     monkeypatch.setenv("OPS_USERS_JSON", json.dumps([
         {"email": "agent@dellivery.in", "password": "AgentPassword!2026", "name": "Agent", "role": "ops_agent"}
     ]))
@@ -512,7 +513,7 @@ async def test_admin_only_include_eval_filter(sf, monkeypatch):
         login_body = (
             await client.post(
                 "/api/ops/auth/login",
-                json={"email": "test@dellivery.com", "password": "Oc6dsF89z7MxI_56yr4bfc47"},
+                json={"email": "test@dellivery.com", "password": "TestAdminPassword!2026"},
             )
         ).json()
         assert login_body["user"]["eval_hooks_enabled"] is True

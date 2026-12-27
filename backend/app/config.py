@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     app_secret_key: str = "dev-insecure-change-me-in-production"
     app_secret_key_previous: str = ""  # Comma-separated prior keys for MultiFernet rotation
     ops_admin_email: str = "test@dellivery.com"
-    ops_admin_password: str = "Oc6dsF89z7MxI_56yr4bfc47"
+    ops_admin_password: str = ""  # Required via env (or OPS_ADMIN_PASSWORD_HASH); no hardcoded default
     ops_admin_password_hash: str = ""  # Optional scrypt$<salt_b64>$<dk_b64> (takes precedence over plaintext)
     ops_admin_name: str = "NDR Desk Ops"
     ops_users_json: str = ""  # Optional JSON list of per-agent accounts [{email,password|password_hash,name,role}]

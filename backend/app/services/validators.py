@@ -30,7 +30,30 @@ _STRONG_HINGLISH_MARKERS = {
     "dijiye", "karwa", "bulao",
 }
 _WEAK_HINGLISH_MARKERS = {"mat", "band", "hu", "pe", "kaar"}
-_NEUTRAL_ACK_WORDS = {"ok", "okay", "k", "kk", "hmm", "hm", "ji", "thx", "ty"}
+_NEUTRAL_ACK_WORDS = {
+    "ok", "okay", "k", "kk", "hmm", "hm", "ji", "thx", "ty",
+    "yes", "no", "yeah", "yep", "nope", "sure", "confirm", "confirmed", "correct",
+    "stop", "unsubscribe", "optout", "opt", "out",
+}
+_EXPLICIT_ENGLISH_WORDS = {
+    "the", "is", "are", "was", "were", "have", "has", "had", "will", "would", "could", "should",
+    "can", "cannot", "cant", "don", "dont", "want", "need", "please", "pls", "deliver", "delivery",
+    "tomorrow", "today", "morning", "afternoon", "evening", "cancel", "return", "refund", "discount",
+    "cashback", "address", "reschedule", "reattempt", "schedule", "update", "switch", "prepaid",
+    "payment", "link", "hello", "hi", "hey", "thanks", "thank", "sorry", "help", "send", "change",
+    "what", "why", "when", "where", "who", "how", "won", "wrong", "order", "my", "you", "your",
+}
+_HINGLISH_REPLY_MARKERS = _STRONG_HINGLISH_MARKERS | _WEAK_HINGLISH_MARKERS | {
+    "maafi", "asuvidha", "shukriya", "dhanyawad", "aapke", "aapki", "hum", "humari", "humara",
+    "hamari", "hamara", "humare", "yeh", "ye", "woh", "neeche", "karein", "kijiye", "kar",
+    "gaya", "gayi", "tha", "thi", "hoga", "hogi", "chahte", "chahenge", "jaanch", "bata",
+    "batayein", "de", "diya", "liye", "liya", "di", "ko", "ka", "ki", "ke", "se", "par",
+    "bhi", "ya", "aur", "koi", "baat", "kuch", "dobara", "samay", "din", "shahar", "pata",
+    "galti", "zaroor", "bilkul", "dukh", "khed", "pareshani", "dikkat", "mushkil", "dikha",
+    "raha", "rahi", "rahe", "doosra", "dusra", "naya", "naye", "nayi", "poora", "pura", "puri",
+    "apna", "apne", "apni", "meri", "mere", "ho", "rakh", "rakhein", "bheja", "bhejein",
+    "bhejenge", "karega", "karenge", "sampark", "madad", "sahayata",
+}
 
 # Same-day delivery slot cutoffs in IST (hours) — AUD-14
 SLOT_CUTOFF_HOURS_IST: dict[str, int] = {
@@ -211,7 +234,8 @@ def detect_language(text: str, fallback: str = "en") -> str:
         return "ta"
     if _DEVANAGARI_RE.search(text):
         return "hi"
-    words = set(re.findall(r"[a-zA-Z]+", text.lower()))
+    raw_words = re.findall(r"[a-zA-Z]+", text.lower())
+    words = set(raw_words)
     if not words:
         return safe_fallback
     if words <= _NEUTRAL_ACK_WORDS:
@@ -220,7 +244,25 @@ def detect_language(text: str, fallback: str = "en") -> str:
         return "hinglish"
     if len(words & _WEAK_HINGLISH_MARKERS) >= 2:
         return "hinglish"
+    # Keep the conversation language for pure Latin STOP phrases (e.g. "please stop", "stop messaging")
+    if is_opt_out_message(text):
+        return safe_fallback
+    # Keep the conversation language for very short Latin answers (e.g. "Bengaluru", "Pune", "SBI ATM")
+    if safe_fallback != "en" and len(raw_words) <= 2 and not (words & _EXPLICIT_ENGLISH_WORDS):
+        return safe_fallback
     return "en"
+
+
+def has_english_only_lead_in(text: str) -> bool:
+    """Returns True when a Hinglish reply opens with a pure English sentence (no Roman-Hindi markers)."""
+    if not text or not text.strip():
+        return False
+    for part in re.split(r"[.!?।;\n]+", text.strip()):
+        words = re.findall(r"[a-zA-Z]+", part.lower())
+        if len(words) < 3:
+            continue
+        return not (set(words) & _HINGLISH_REPLY_MARKERS)
+    return False
 
 
 def verify_script_match(text: str, lang: str) -> bool:

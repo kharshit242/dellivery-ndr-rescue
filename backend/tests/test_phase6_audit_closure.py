@@ -741,6 +741,7 @@ def test_pass1_comma_splice_and_sector_phase_pii():
 async def test_pass1_state_machine_close_politely_preserves_rescued_and_id_lookup(sf, monkeypatch):
     monkeypatch.setenv("TMS_API_KEY", "k-pass1")
     monkeypatch.setenv("ENABLE_EVAL_HOOKS", "false")
+    monkeypatch.setenv("OPS_ADMIN_PASSWORD", "TestAdminPassword!2026")
     get_settings.cache_clear()
 
     class _AbuseLLM:
@@ -804,7 +805,7 @@ async def test_pass1_state_machine_close_politely_preserves_rescued_and_id_looku
         # Addressing shipment by immutable Shipment.id works (AUD-19)
         login = await client.post(
             "/api/ops/auth/login",
-            json={"email": "test@dellivery.com", "password": "Oc6dsF89z7MxI_56yr4bfc47"},
+            json={"email": "test@dellivery.com", "password": "TestAdminPassword!2026"},
         )
         assert login.status_code == 200
         hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}

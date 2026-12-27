@@ -24,6 +24,7 @@ from app.services.ndr_schema import parse_ndr_payload
 from app.services.orchestrator_actions import (
     apply_agent_decision,
     apply_agent_extraction,
+    build_already_booked_reply,
     commit_pending_action_to_tms,
     commit_pending_action_to_tms_outcome,
     execute_opt_out,
@@ -70,6 +71,7 @@ from app.services.tms_client import TMSClient, hash_api_key
 from app.services.validators import (
     available_slots_for_date,
     detect_language,
+    has_english_only_lead_in,
     today_ist,
     valid_reattempt_dates,
     verify_script_match,
@@ -530,6 +532,9 @@ class NDROrchestrator:
         if not fact_ok:
             return outcome.reply_fallback, "stage1_extract+deterministic_fallback", fact_reason, verb_meta
 
+        if lang == "hinglish" and has_english_only_lead_in(candidate):
+            return outcome.reply_fallback, "stage1_extract+deterministic_fallback", "english_lead_in", verb_meta
+
         # Last-resort safety net against verbatim repeated replies
         if last_agent_text and _norm_compare(candidate) == _norm_compare(last_agent_text):
             if _norm_compare(outcome.reply_fallback) != _norm_compare(last_agent_text):
@@ -557,8 +562,9 @@ class NDROrchestrator:
         brand_cfg = await self._get_brand_config(db, shipment.brand)
 
         text = text[:2000]
+        prev_lang = self._resolve_brand_language(conv.detected_language, brand_cfg)
         lang = self._resolve_brand_language(
-            detect_language(text, fallback=conv.detected_language), brand_cfg
+            detect_language(text, fallback=prev_lang), brand_cfg
         )
         conv.detected_language = lang
         extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
@@ -614,8 +620,10 @@ class NDROrchestrator:
                         conv.pending_action_json,
                         lang,
                         support_contact=brand_cfg.support_contact,
+                        allow_reattempt_followup=("reattempt" in brand_cfg.allowed_actions),
                     )
                     refs = [f"tms:write:{pending_action}"]
+                reply_preview = redact_for_logs(reply, extra_pii)[:200]
                 db.add(
                     Message(
                         conversation_id=conv.id,
@@ -633,6 +641,66 @@ class NDROrchestrator:
                             "verbalizer_fallback_reason": None,
                         },
                     )
+                )
+                await self._log_timeline(
+                    db,
+                    shipment,
+                    "agent_replied",
+                    f"AI replied ({lang}): {reply_preview}",
+                    actor="ai_agent",
+                    details={
+                        "conversation_id": conv.id,
+                        "intent": "confirm_pending",
+                        "outcome_code": outcome_code,
+                        "stage_used": "stage0_fast_path",
+                        "reply_preview": reply_preview,
+                    },
+                )
+                try:
+                    await db.commit()
+                except IntegrityError:
+                    await db.rollback()
+                    return []
+                return [reply]
+
+            if (
+                not conv.pending_action_json
+                and _is_direct_confirmation(text)
+                and shipment.resolution_status in {"rescued", "rto"}
+            ):
+                reply = await build_already_booked_reply(db, conv, shipment, lang)
+                reply_preview = redact_for_logs(reply, extra_pii)[:200]
+                db.add(
+                    Message(
+                        conversation_id=conv.id,
+                        sender="agent",
+                        text=reply,
+                        redacted_text=redact_for_logs(reply, extra_pii),
+                        language=lang,
+                        metadata_json={
+                            "intent": "confirm_pending",
+                            "fast_path": True,
+                            "stage_used": "stage0_already_booked",
+                            "outcome_code": "already_booked",
+                            "validation_reason": None,
+                            "grounding_refs": [f"shipment:status={shipment.resolution_status}"],
+                            "verbalizer_fallback_reason": None,
+                        },
+                    )
+                )
+                await self._log_timeline(
+                    db,
+                    shipment,
+                    "agent_replied",
+                    f"AI replied ({lang}): {reply_preview}",
+                    actor="ai_agent",
+                    details={
+                        "conversation_id": conv.id,
+                        "intent": "confirm_pending",
+                        "outcome_code": "already_booked",
+                        "stage_used": "stage0_already_booked",
+                        "reply_preview": reply_preview,
+                    },
                 )
                 try:
                     await db.commit()
@@ -792,9 +860,14 @@ class NDROrchestrator:
                 remaining_budget=remaining_budget,
             )
 
-            # Re-read opted_out/mode after Stage 2 before emitting any reply
+            # Re-read opted_out/mode after Stage 2 before emitting any reply.
+            # Do not bail out on our own close_politely transition set in apply_agent_extraction.
             await db.refresh(conv, attribute_names=["opted_out", "mode", "status"])
-            if conv.opted_out or conv.mode == "human" or conv.status == "closed_abuse":
+            if (
+                conv.opted_out
+                or conv.mode == "human"
+                or (conv.status == "closed_abuse" and outcome.outcome_code != "close_politely")
+            ):
                 return []
 
             if reply and violates_no_promise_policy(reply):
@@ -826,6 +899,7 @@ class NDROrchestrator:
 
             replies: list[str] = []
             if reply:
+                reply_preview = redact_for_logs(reply, extra_pii)[:200]
                 db.add(
                     Message(
                         conversation_id=conv.id,
@@ -836,6 +910,38 @@ class NDROrchestrator:
                         metadata_json=combined_meta,
                     )
                 )
+                if outcome.confirmation_kind:
+                    action_lbl = outcome.confirmation_kind.replace("_", " ")
+                    await self._log_timeline(
+                        db,
+                        shipment,
+                        "action_proposed",
+                        f"Proposed {action_lbl} ({lang}); awaiting confirmation — {reply_preview}",
+                        actor="ai_agent",
+                        details={
+                            "conversation_id": conv.id,
+                            "intent": extraction.intent,
+                            "outcome_code": outcome.outcome_code,
+                            "confirmation_kind": outcome.confirmation_kind,
+                            "stage_used": stage_used,
+                            "reply_preview": reply_preview,
+                        },
+                    )
+                else:
+                    await self._log_timeline(
+                        db,
+                        shipment,
+                        "agent_replied",
+                        f"AI replied ({lang}): {reply_preview}",
+                        actor="ai_agent",
+                        details={
+                            "conversation_id": conv.id,
+                            "intent": extraction.intent,
+                            "outcome_code": outcome.outcome_code,
+                            "stage_used": stage_used,
+                            "reply_preview": reply_preview,
+                        },
+                    )
                 replies.append(reply)
 
             try:

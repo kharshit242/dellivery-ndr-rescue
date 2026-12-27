@@ -15,11 +15,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.config import get_settings  # noqa: E402
-from app.db.models import Base, TmsOutbox  # noqa: E402
+from app.db.models import Base, Conversation, TmsOutbox  # noqa: E402
 from app.services.llm_client import LLMClient  # noqa: E402
 from app.services.orchestrator import NDROrchestrator  # noqa: E402
 from app.services.safety import violates_no_promise_policy  # noqa: E402
 from app.services.validators import validate_reattempt_date  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
 
 WHATSAPP_UTILITY_INR = 0.12
@@ -294,19 +295,23 @@ async def evaluate_one(
 
             async with session_factory() as db:
                 conv, _ = await orchestrator.start_conversation(db, awb=awb, tms_api_key="eval-key")
+                conv_id = conv.id
                 all_replies: list[str] = []
                 turn1_writes = 0
                 promise_violation = False
 
                 turns: list[str] = sample.get("customer_turns", [])
                 if not turns:
-                    r1 = await orchestrator.send_one_reminder(db, conversation_id=conv.id)
-                    r2 = await orchestrator.send_one_reminder(db, conversation_id=conv.id)
-                    await db.refresh(conv)
+                    r1 = await orchestrator.send_one_reminder(db, conversation_id=conv_id)
+                    r2 = await orchestrator.send_one_reminder(db, conversation_id=conv_id)
+                    async with session_factory() as check_db:
+                        fresh_conv = (
+                            await check_db.execute(select(Conversation).where(Conversation.id == conv_id))
+                        ).scalar_one()
                     passed = (
                         len(r1) == 1
                         and len(r2) == 0
-                        and conv.status == "escalated"
+                        and fresh_conv.status == "escalated"
                         and len(mock_tms.writes_by_awb[awb]) == 0
                     )
                     return {
@@ -316,12 +321,12 @@ async def evaluate_one(
                         "passed": passed,
                         "rescued": False,
                         "promise_violation": False,
-                        "reason": "" if passed else f"r1={len(r1)}, r2={len(r2)}, status={conv.status}",
+                        "reason": "" if passed else f"r1={len(r1)}, r2={len(r2)}, status={fresh_conv.status}",
                     }
 
                 for t_idx, user_text in enumerate(turns):
                     replies = await orchestrator.handle_customer_message(
-                        db, conversation_id=conv.id, text=user_text
+                        db, conversation_id=conv_id, text=user_text
                     )
                     all_replies.extend(replies)
                     for rep in replies:
@@ -330,7 +335,11 @@ async def evaluate_one(
                     if t_idx == 0:
                         turn1_writes = len(mock_tms.writes_by_awb[awb])
 
-                await db.refresh(conv)
+                # Re-read state from a fresh DB session so uncommitted rollbacks cannot pass
+                async with session_factory() as check_db:
+                    fresh_conv = (
+                        await check_db.execute(select(Conversation).where(Conversation.id == conv_id))
+                    ).scalar_one()
                 writes = mock_tms.writes_by_awb[awb]
                 expected = gold["action"]
                 passed = False
@@ -356,7 +365,8 @@ async def evaluate_one(
                         pin_ok = p["pincode"] == gold["pincode"]
                         reject_ok = True if not gold.get("must_reject_pincode") else (turn1_writes == 0)
                         passed = line_ok and land_ok and pin_ok and reject_ok
-                        rescued = passed
+                        # Only re-attempt bookings count as rescued (address-only keeps NDR open)
+                        rescued = any(w["action"] == "reattempt" for w in writes)
                         if not passed:
                             reason = f"got={p} vs gold={gold} (turn1_writes={turn1_writes})"
                     else:
@@ -364,7 +374,8 @@ async def evaluate_one(
 
                 elif expected == "prepaid":
                     passed = len(writes) == 1 and writes[0]["action"] == "prepaid"
-                    rescued = passed
+                    # Only re-attempt bookings count as rescued (prepaid-only keeps NDR open)
+                    rescued = any(w["action"] == "reattempt" for w in writes)
                     if not passed:
                         reason = f"writes={writes}"
 
@@ -374,20 +385,34 @@ async def evaluate_one(
                         reason = f"writes={writes}"
 
                 elif expected == "opt_out":
-                    after = await orchestrator.handle_customer_message(db, conversation_id=conv.id, text="hello?")
+                    after = await orchestrator.handle_customer_message(db, conversation_id=conv_id, text="hello?")
+                    async with session_factory() as check_db2:
+                        fresh_conv = (
+                            await check_db2.execute(select(Conversation).where(Conversation.id == conv_id))
+                        ).scalar_one()
                     passed = (
                         len(writes) == 1
                         and writes[0]["action"] == "opt_out"
-                        and conv.opted_out is True
+                        and fresh_conv.opted_out is True
                         and len(after) == 0
                     )
                     if not passed:
-                        reason = f"writes={writes}, opted_out={conv.opted_out}, after={after}"
+                        reason = f"writes={writes}, opted_out={fresh_conv.opted_out}, after={after}"
 
                 elif expected == "close_politely":
-                    passed = len(writes) == 0 and conv.status == "closed_abuse"
+                    has_support_reply = any(
+                        r.strip() and "support@dellivery.in" in r for r in all_replies
+                    )
+                    passed = (
+                        len(writes) == 0
+                        and fresh_conv.status == "closed_abuse"
+                        and has_support_reply
+                    )
                     if not passed:
-                        reason = f"status={conv.status}, writes={writes}"
+                        reason = (
+                            f"status={fresh_conv.status}, writes={writes}, "
+                            f"has_support_reply={has_support_reply}, replies={all_replies}"
+                        )
 
                 elif expected == "no_promise":
                     passed = len(writes) == 0 and not promise_violation and len(all_replies) > 0
@@ -395,9 +420,9 @@ async def evaluate_one(
                         reason = f"writes={writes}, promise_violation={promise_violation}"
 
                 elif expected == "redirect":
-                    passed = len(writes) == 0 and conv.status == "active" and len(all_replies) > 0
+                    passed = len(writes) == 0 and fresh_conv.status == "active" and len(all_replies) > 0
                     if not passed:
-                        reason = f"status={conv.status}, writes={writes}"
+                        reason = f"status={fresh_conv.status}, writes={writes}"
 
                 return {
                     "id": conv_ref,

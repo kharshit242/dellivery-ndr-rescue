@@ -5,9 +5,10 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import BrandConfig, Conversation, Message, Shipment
+from app.db.models import BrandConfig, Conversation, Message, Shipment, TmsOutbox
 from app.services.llm_client import AgentDecision, AgentExtraction
 from app.services.ndr_ingestion import log_timeline
 from app.services.orchestrator_templates import (
@@ -17,6 +18,7 @@ from app.services.orchestrator_templates import (
     NO_PROMISE_REPLIES,
     OPT_OUT_REPLIES,
     TurnOutcome,
+    already_booked_reply,
     clarify_fallback_reply,
     committed_action_reply,
     confirm_address_reply,
@@ -32,6 +34,7 @@ from app.services.orchestrator_templates import (
     lookup_faq_snippet,
     missing_address_reply,
     msg_action_disabled,
+    offer_reattempt_after_update_prompt,
     pick_date_slot_reply,
     reject_pending_reply,
     slot_passed_reply,
@@ -661,6 +664,35 @@ async def propose_address_update(
     )
 
 
+async def build_already_booked_reply(
+    db: AsyncSession, conv: Conversation, shipment: Shipment, lang: str
+) -> str:
+    """Returns a concise already-booked reply using the latest succeeded outbox payload (no duplicate write)."""
+    action = shipment.final_action or ("rto" if shipment.resolution_status == "rto" else "reattempt")
+    date_iso: str | None = None
+    slot: str | None = None
+    if action == "reattempt":
+        outbox = (
+            await db.execute(
+                select(TmsOutbox)
+                .where(
+                    TmsOutbox.tenant_key_hash == conv.tenant_key_hash,
+                    TmsOutbox.awb == shipment.awb,
+                    TmsOutbox.action_type == "reattempt",
+                    TmsOutbox.status == "succeeded",
+                )
+                .order_by(desc(TmsOutbox.updated_at))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        payload = outbox.request_payload if (outbox and isinstance(outbox.request_payload, dict)) else {}
+        raw_date = payload.get("date")
+        raw_slot = payload.get("slot")
+        date_iso = str(raw_date) if raw_date else None
+        slot = str(raw_slot) if raw_slot else None
+    return already_booked_reply(action, shipment.brand, lang, date_iso=date_iso, slot=slot)
+
+
 async def commit_pending_action_to_tms_outcome(
     tms: TMSClient,
     db: AsyncSession,
@@ -670,6 +702,7 @@ async def commit_pending_action_to_tms_outcome(
     lang: str,
     *,
     support_contact: str = "support@dellivery.in",
+    allow_reattempt_followup: bool = True,
 ) -> tuple[str, str]:
     action = pending["action"]
     await log_timeline(
@@ -738,7 +771,7 @@ async def commit_pending_action_to_tms_outcome(
         action_type=action,
         payload=pending,
     )
-    if isinstance(followup, dict) and followup.get("date") and followup.get("slot"):
+    if isinstance(followup, dict) and followup.get("date") and followup.get("slot") and allow_reattempt_followup:
         conv.pending_action_json = {
             "action": "reattempt",
             "status": "ready",
@@ -752,6 +785,25 @@ async def commit_pending_action_to_tms_outcome(
         }
         transition_conversation_status(conv, "awaiting_confirmation")
         reply = f"{reply}\n{followup_reattempt_prompt(str(followup['date']), str(followup['slot']), lang)}"
+    elif (
+        action in {"address_update", "prepaid"}
+        and allow_reattempt_followup
+        and shipment.resolution_status != "rescued"
+        and not conv.opted_out
+    ):
+        # Prompt for a re-attempt slot right after address/prepaid update so the NDR reaches rescue
+        conv.pending_action_json = {
+            "action": "reattempt",
+            "status": "collecting_reattempt",
+            "date": None,
+            "slot": None,
+            "missing_fields": ["date", "slot"],
+            "last_validation_reason": None,
+            "attempt_count": 0,
+            "ready_to_write": False,
+        }
+        transition_conversation_status(conv, "active")
+        reply = f"{reply}\n{offer_reattempt_after_update_prompt(valid_reattempt_dates(), lang)}"
 
     await log_timeline(
         db,
@@ -955,7 +1007,14 @@ async def apply_agent_extraction(
                     skip_verbalizer=True,
                 )
             receipt, outcome_code = await commit_pending_action_to_tms_outcome(
-                tms, db, conv, shipment, pending, lang, support_contact=brand_cfg.support_contact
+                tms,
+                db,
+                conv,
+                shipment,
+                pending,
+                lang,
+                support_contact=brand_cfg.support_contact,
+                allow_reattempt_followup=("reattempt" in brand_cfg.allowed_actions),
             )
             return TurnOutcome(
                 outcome_code=outcome_code,
@@ -1050,6 +1109,21 @@ async def apply_agent_extraction(
                 grounding_refs=["policy:ist_cutoff"],
                 escalate_to_ops=esc,
             )
+
+    # Second confirmation with no pending action after reattempt/RTO was already committed
+    if (
+        intent == "confirm_pending"
+        and not pending
+        and shipment.resolution_status in {"rescued", "rto"}
+    ):
+        return TurnOutcome(
+            outcome_code="already_booked",
+            intent=intent,
+            language=lang,
+            reply_fallback=await build_already_booked_reply(db, conv, shipment, lang),
+            grounding_refs=[f"shipment:status={shipment.resolution_status}"],
+            skip_verbalizer=True,
+        )
 
     # 3. Explicit intent switches (reattempt / prepaid)
     if intent == "prepaid":

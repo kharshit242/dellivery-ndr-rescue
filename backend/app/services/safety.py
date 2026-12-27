@@ -37,17 +37,49 @@ _UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Two-to-three capitalized words immediately following [UNIT_N] without a comma (e.g. "B wing 1203 Lodha Palava")
+# Floor identifiers (e.g. "3rd floor", "2nd flr", "ground floor", "floor 4")
+_FLOOR_RE = re.compile(
+    r"\b(?:\d{1,2}(?:st|nd|rd|th)|ground|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|top|lower|upper|mezzanine)\s+(?:floor|flr\.?)\b"
+    r"|\b(?:floor|flr\.?)\s*(?:no\.?\s*)?#?\s*\d{1,2}[A-Za-z]?\b",
+    re.IGNORECASE,
+)
+
+# Two-to-three capitalized words immediately following [UNIT_N] with space or comma (e.g. "B wing 1203 Lodha Palava", "3rd floor, Lake View")
 _POST_UNIT_SOCIETY_RE = re.compile(
-    r"(\[(?:UNIT_\d+|REDACTED_UNIT)\]\s+)([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){1,2})\b"
+    r"(\[(?:UNIT_\d+|REDACTED_UNIT)\](?:\s+|,\s+))([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){1,2})\b"
 )
 _POST_UNIT_SKIP_WORDS = {
     "near", "opp", "opposite", "behind", "beside", "landmark", "next", "road", "street",
+    "salai", "veedhi", "theru", "sarani", "marg", "lane", "gali", "main", "cross",
     "mumbai", "pune", "delhi", "new", "bengaluru", "bangalore", "chennai", "hyderabad",
     "kolkata", "jaipur", "lucknow", "patna", "ahmedabad", "surat", "indore", "bhopal",
-    "pincode", "pin", "sector", "phase", "deliver", "tomorrow", "today", "morning",
-    "afternoon", "evening", "please", "thank", "thanks", "sorry",
+    "nagpur", "coimbatore", "kochi", "gurugram", "gurgaon", "noida", "thane", "chandigarh",
+    "india", "maharashtra", "karnataka", "tamil", "nadu", "kerala", "telangana", "gujarat",
+    "rajasthan", "sbi", "hdfc", "icici", "axis", "kotak", "atm", "bank", "temple", "school",
+    "hospital", "station", "metro", "mall", "bus", "stop", "gate", "petrol", "pump", "church",
+    "mosque", "college", "market", "circle", "signal", "junction", "flyover", "bridge",
+    "railway", "office", "shop", "store", "hotel", "restaurant", "cafe", "pharmacy", "clinic",
+    "salon", "bakery", "pincode", "pin", "sector", "phase", "deliver", "tomorrow", "today",
+    "morning", "afternoon", "evening", "please", "pls", "thank", "thanks", "sorry", "call",
 }
+
+# Care-of / relation / honorific third-party names
+_CARE_OF_NAME_RE = re.compile(
+    r"(\b(?i:c\s*/\s*o|s\s*/\s*o|d\s*/\s*o|w\s*/\s*o|care\s+of)\s*\.?\s*:?\s*)"
+    r"([A-Za-z][A-Za-z.']*(?:\s+[A-Za-z][A-Za-z.']*){0,2})\b"
+)
+_RELATION_NAME_EN_RE = re.compile(
+    r"(\b(?i:(?:my|our|his|her|their|ask|with|from|for|to)\s+"
+    r"(?:wife|husband|mother|mom|father|dad|son|daughter|brother|sister|friend|colleague|"
+    r"neighbour|neighbor|roommate|flatmate|uncle|aunt|aunty|cousin|relative|spouse|partner|"
+    r"bhai|behen|bahen|beta|beti|maa|papa|mama|chacha|bhabhi|dost)|"
+    r"(?:mera|meri|mere|hamara|hamari)\s+(?:wife|husband|bhai|behen|bahen|beta|beti|dost|papa|maa|chacha|mama|bhabhi|padosi))\s+)"
+    r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b"
+)
+_HONORIFIC_NAME_RE = re.compile(
+    r"(\b(?i:mr|mrs|ms|miss|dr|prof|shri|smt|sri|kumari)\.?\s+)"
+    r"((?:[A-Z]\.?\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b"
+)
 
 # Self-introduced customer names that differ from the stored shipment name
 _INTRO_NAME_EN_RE = re.compile(
@@ -70,15 +102,19 @@ _NON_NAME_WORDS = {
     "interested", "ready", "confirmed", "ok", "okay", "sure", "fine", "good", "happy",
     "upset", "angry", "looking", "asking", "sending", "updating", "moving", "shifted",
     "mumbai", "pune", "delhi", "bengaluru", "bangalore", "chennai", "hyderabad", "kolkata",
-    "jaipur", "lucknow", "patna", "flat", "house", "near", "tomorrow", "today", "morning",
-    "afternoon", "evening", "the", "a", "an", "my", "no", "yes",
+    "jaipur", "lucknow", "patna", "flat", "house", "near", "opp", "opposite", "behind",
+    "beside", "deliver", "delivery", "will", "can", "collect", "receive", "accept", "take",
+    "stay", "stays", "lives", "said", "called", "wants", "is", "was", "has", "had", "also",
+    "only", "just", "tomorrow", "today", "morning", "afternoon", "evening", "the", "a", "an",
+    "my", "no", "yes", "floor", "flr", "salai", "veedhi", "theru", "road", "street",
 }
 
-# English bare house/building number + street/road/colony (e.g. "12, MG Road", "45/B Park Street", "4th Cross")
+# English bare house/building number + street/road/colony (e.g. "12, MG Road", "45/B Park Street", "14/2 Rajaji Salai")
 _STREET_ADDR_RE = re.compile(
     r"\b\d{1,4}(?:st|nd|rd|th|[A-Za-z])?(?:[/\-]\d{1,4}[A-Za-z]?)?,?\s+"
     r"(?:[A-Za-z0-9.'-]+\s+){0,3}"
     r"(?:Road|Rd\.?|Street|St\.?|Lane|Ln\.?|Avenue|Ave\.?|Marg|Cross|Main|Nagar|Colony|"
+    r"Salai|Veedhi|Theru|Sarani|"
     r"Vihar|Enclave|Layout|Extension|Ext\.?|Park|Plaza|Square|Chowk|Bazar|Bazaar|Gali|"
     r"Society|Apartments?|Heights|Residency|Towers?|Complex|Sector|Phase)\b",
     re.IGNORECASE,
@@ -575,14 +611,54 @@ def mask_phone_display(phone: str | None) -> str:
     return f"******{digits[-4:]}" if len(digits) >= 4 else "******"
 
 
+def _trim_name_trailing_stopwords(name: str) -> str:
+    tokens = name.split()
+    while tokens and tokens[-1].strip(".,").lower() in _NON_NAME_WORDS:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def _mask_prefixed_name_pattern(
+    text: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+    *,
+    skip_landmark_ctx: bool = False,
+) -> str:
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text
+    parts: list[str] = []
+    last = 0
+    for m in matches:
+        prefix_text = m.group(1)
+        raw_name = m.group(2)
+        if skip_landmark_ctx:
+            before = text[max(0, m.start() - 48) : m.start()]
+            after = text[m.end() : m.end() + 28]
+            if _LANDMARK_PRE_CTX_RE.search(before) or _LANDMARK_POST_CTX_RE.match(after):
+                continue
+        trimmed = _trim_name_trailing_stopwords(raw_name)
+        if not trimmed or trimmed.split()[0].strip(".,").lower() in _NON_NAME_WORDS:
+            continue
+        trailing = raw_name[len(trimmed) :]
+        parts.append(text[last : m.start()])
+        parts.append(f"{prefix_text}{replacement}{trailing}")
+        last = m.end()
+    if last == 0:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def _mask_intro_names(text: str, replacement: str) -> str:
-    """Masks self-introduced names that differ from the stored shipment name."""
+    """Masks self-introduced and third-party (C/o, relation, honorific) names."""
     def _en_repl(m: re.Match[str]) -> str:
-        name = m.group(2)
-        first = name.split()[0].lower()
-        if first in _NON_NAME_WORDS:
+        name = _trim_name_trailing_stopwords(m.group(2))
+        if not name or name.split()[0].lower() in _NON_NAME_WORDS:
             return m.group(0)
-        return f"{m.group(1)}{replacement}"
+        trailing = m.group(2)[len(name) :]
+        return f"{m.group(1)}{replacement}{trailing}"
 
     def _hi_lat_repl(m: re.Match[str]) -> str:
         prefix = m.group(1) or m.group(3) or ""
@@ -595,6 +671,9 @@ def _mask_intro_names(text: str, replacement: str) -> str:
     out = _INTRO_NAME_HI_LATIN_RE.sub(_hi_lat_repl, out)
     out = _INTRO_NAME_HI_RE.sub(rf"\1{replacement}", out)
     out = _INTRO_NAME_TA_RE.sub(rf"\1{replacement}", out)
+    out = _mask_prefixed_name_pattern(out, _CARE_OF_NAME_RE, replacement)
+    out = _mask_prefixed_name_pattern(out, _RELATION_NAME_EN_RE, replacement)
+    out = _mask_prefixed_name_pattern(out, _HONORIFIC_NAME_RE, replacement, skip_landmark_ctx=True)
     return out
 
 
@@ -604,25 +683,29 @@ def redact_for_logs(text: str, extra_pii: list[str] | None = None) -> str:
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _scrub_extra_pii(out, extra_pii, "[REDACTED_PII]")
     out = _mask_intro_names(out, "[REDACTED_PII]")
-    for pattern in (_UNIT_RE, _STREET_ADDR_RE, _HI_UNIT_RE, _TA_UNIT_RE):
+    for pattern in (_UNIT_RE, _FLOOR_RE, _HI_UNIT_RE, _TA_UNIT_RE):
         out = pattern.sub("[REDACTED_UNIT]", out)
+    for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
+        out = _sub_freeform_buildings(out, ff_pattern, lambda _span: "[REDACTED_UNIT]")
+    out = _STREET_ADDR_RE.sub("[REDACTED_UNIT]", out)
+    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
+        out = _sub_pattern_skip_landmark(out, l_pattern, lambda _span: "[REDACTED_UNIT]")
     out = _POST_UNIT_SOCIETY_RE.sub(
         lambda m: m.group(0)
-        if any(w.lower() in _POST_UNIT_SKIP_WORDS for w in m.group(2).split())
+        if (
+            any(w.lower() in _POST_UNIT_SKIP_WORDS for w in m.group(2).split())
+            or _LANDMARK_POST_CTX_RE.match(out[m.end() : m.end() + 28])
+        )
         else f"{m.group(1)}[REDACTED_UNIT]",
         out,
     )
-    for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
-        out = _sub_pattern_skip_landmark(out, l_pattern, lambda _span: "[REDACTED_UNIT]")
-    for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
-        out = _sub_freeform_buildings(out, ff_pattern, lambda _span: "[REDACTED_UNIT]")
     return out
 
 
 def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, MaskContext]:
     """
-    Scrubs ASCII/Devanagari/Tamil phone numbers, emails, and known/introduced PII permanently,
-    and reversibly tokenizes EN/HI/TA house/flat/wing units, numbered streets, and freeform
+    Scrubs ASCII/Devanagari/Tamil phone numbers, emails, and known/introduced/third-party PII permanently,
+    and reversibly tokenizes EN/HI/TA house/flat/wing/floor units, numbered streets, and freeform
     building/society names (excluding landmark-preceded/followed spans) so raw PII never reaches the LLM.
     """
     ctx = MaskContext()
@@ -652,19 +735,21 @@ def mask_for_llm(text: str, extra_pii: list[str] | None = None) -> tuple[str, Ma
         cand = match.group(2)
         if any(w.lower() in _POST_UNIT_SKIP_WORDS for w in cand.split()):
             return match.group(0)
+        if _LANDMARK_POST_CTX_RE.match(out[match.end() : match.end() + 28]):
+            return match.group(0)
         idx += 1
         token = f"[UNIT_{idx}]"
         ctx.unit_map[token] = cand
         return f"{match.group(1)}{token}"
 
-    for pattern in (_UNIT_RE, _HI_UNIT_RE, _TA_UNIT_RE):
+    for pattern in (_UNIT_RE, _FLOOR_RE, _HI_UNIT_RE, _TA_UNIT_RE):
         out = pattern.sub(_replace_unit, out)
-    out = _POST_UNIT_SOCIETY_RE.sub(_replace_post_unit_society, out)
     for ff_pattern in (_FREEFORM_EN_BUILDING_RE, _FREEFORM_HI_BUILDING_RE, _FREEFORM_TA_BUILDING_RE):
         out = _sub_freeform_buildings(out, ff_pattern, _replace_freeform)
     out = _STREET_ADDR_RE.sub(_replace_unit, out)
     for l_pattern in (_HI_STREET_RE, _TA_STREET_RE):
         out = _sub_pattern_skip_landmark(out, l_pattern, _replace_freeform)
+    out = _POST_UNIT_SOCIETY_RE.sub(_replace_post_unit_society, out)
     return out, ctx
 
 

@@ -43,6 +43,7 @@ _DEFAULT_INSECURE_SECRETS = {
 _DEFAULT_INSECURE_PASSWORDS = {
     "",
     "DelliveryOps@2026",
+    "Oc6dsF89z7MxI_56yr4bfc47",
 }
 _DEFAULT_INSECURE_WEBHOOK_SECRETS = {
     "",

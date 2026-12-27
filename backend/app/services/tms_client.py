@@ -359,7 +359,11 @@ class TMSClient:
         valid_items: list[dict[str, Any]] = []
         for item in raw_items:
             if not isinstance(item, dict):
-                logger.warning("Skipping malformed non-dict NDR item on page=%d: %r", page, item)
+                logger.warning(
+                    "Skipping malformed non-dict NDR item on page=%d (type=%s)",
+                    page,
+                    type(item).__name__,
+                )
                 continue
             if not (item.get("ndr_id") or item.get("awb")):
                 logger.warning("Skipping NDR item missing both ndr_id and awb on page=%d", page)

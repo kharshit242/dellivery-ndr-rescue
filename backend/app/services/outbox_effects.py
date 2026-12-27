@@ -30,12 +30,16 @@ def apply_tms_write_outcome(
             shipment.address_city = str(payload["city"])
         if payload.get("pincode"):
             shipment.address_pincode = str(payload["pincode"])
-        transition_shipment_status(shipment, "rescued")
-        shipment.final_action = "address_update"
+        # TMS still holds NDR with next_attempt=null until a re-attempt is booked
+        if shipment.resolution_status not in {"rescued", "rto"}:
+            transition_shipment_status(shipment, "active")
+            shipment.final_action = "address_update"
     elif action_type == "prepaid":
         shipment.payment_mode = "PREPAID"
-        transition_shipment_status(shipment, "rescued")
-        shipment.final_action = "prepaid"
+        # TMS still holds NDR with next_attempt=null until a re-attempt is booked
+        if shipment.resolution_status not in {"rescued", "rto"}:
+            transition_shipment_status(shipment, "active")
+            shipment.final_action = "prepaid"
     elif action_type == "rto":
         transition_shipment_status(shipment, "rto")
         shipment.final_action = "rto"
@@ -48,9 +52,17 @@ def apply_tms_write_outcome(
 
     if conv is not None:
         conv.pending_action_json = None
-        conv.resolved_at = now
         if action_type == "opt_out":
             conv.opted_out = True
+            conv.resolved_at = now
             transition_conversation_status(conv, "opted_out")
+        elif action_type in {"reattempt", "rto"}:
+            conv.resolved_at = now
+            if not conv.opted_out:
+                transition_conversation_status(conv, "resolved")
         elif not conv.opted_out:
-            transition_conversation_status(conv, "resolved")
+            if shipment.resolution_status == "rescued":
+                conv.resolved_at = conv.resolved_at or now
+                transition_conversation_status(conv, "resolved")
+            else:
+                transition_conversation_status(conv, "active")

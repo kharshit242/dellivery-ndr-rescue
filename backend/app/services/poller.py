@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
 from sqlalchemy import and_, desc, func, or_, select, text
 from sqlalchemy.exc import DataError, IntegrityError
 
@@ -16,11 +17,13 @@ from app.services.orchestrator import NDROrchestrator
 from app.services.orchestrator_templates import (
     committed_action_reply,
     followup_reattempt_prompt,
+    offer_reattempt_after_update_prompt,
 )
 from app.services.outbox_effects import apply_tms_write_outcome
 from app.services.safety import redact_for_logs
 from app.services.state_machine import transition_conversation_status
 from app.services.tms_client import DELIVERY_ACTION_TYPES, TMSClient, TMSClientError, hash_api_key
+from app.services.validators import valid_reattempt_dates
 
 logger = logging.getLogger("dellivery.poller")
 IST = ZoneInfo("Asia/Kolkata")
@@ -147,9 +150,27 @@ async def sync_open_ndrs(
                         ).scalar_one_or_none()
                         if existing_active is None:
                             awbs_to_start.append(shipment.awb)
+                except ValidationError as exc:
+                    skipped += 1
+                    err_summary = [
+                        {
+                            "loc": ".".join(str(p) for p in err.get("loc", ())),
+                            "type": err.get("type"),
+                        }
+                        for err in exc.errors(include_input=False)
+                    ]
+                    logger.warning(
+                        "Skipping malformed NDR %s during sync: validation_errors=%s",
+                        redact_for_logs(ndr_key)[:64],
+                        err_summary,
+                    )
                 except (ValueError, TypeError, KeyError, OverflowError, IntegrityError, DataError) as exc:
                     skipped += 1
-                    logger.warning("Skipping malformed NDR %s during sync: %s", ndr_key, exc)
+                    logger.warning(
+                        "Skipping malformed NDR %s during sync (%s)",
+                        redact_for_logs(ndr_key)[:64],
+                        type(exc).__name__,
+                    )
 
             await db.commit()
 
@@ -167,7 +188,7 @@ async def sync_open_ndrs(
                     if replies:
                         started += 1
             except Exception as exc:
-                logger.warning("Auto-outreach failed for awb=%s: %s", awb, exc)
+                logger.warning("Auto-outreach failed for awb=%s (%s)", awb, type(exc).__name__)
 
     return {
         "ingested": ingested,
@@ -371,6 +392,23 @@ async def retry_failed_outbox_writes(
                             }
                             transition_conversation_status(conv, "awaiting_confirmation")
                             receipt = f"{receipt}\n{followup_reattempt_prompt(str(followup['date']), str(followup['slot']), lang)}"
+                        elif (
+                            rec.action_type in {"address_update", "prepaid"}
+                            and not conv.opted_out
+                            and shipment.resolution_status != "rescued"
+                        ):
+                            conv.pending_action_json = {
+                                "action": "reattempt",
+                                "status": "collecting_reattempt",
+                                "date": None,
+                                "slot": None,
+                                "missing_fields": ["date", "slot"],
+                                "last_validation_reason": None,
+                                "attempt_count": 0,
+                                "ready_to_write": False,
+                            }
+                            transition_conversation_status(conv, "active")
+                            receipt = f"{receipt}\n{offer_reattempt_after_update_prompt(valid_reattempt_dates(), lang)}"
                         extra_pii = [shipment.customer_phone, shipment.customer_name, shipment.address_line1]
                         db.add(
                             Message(

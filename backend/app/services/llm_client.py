@@ -140,7 +140,7 @@ def _extract_json_payload(raw_text: str) -> str:
     return cleaned
 
 
-def _build_gemini_http_options(timeout_ms: int = 10_000) -> types.HttpOptions:
+def _build_gemini_http_options(timeout_ms: int = 7_000) -> types.HttpOptions:
     """Explicit HTTP timeout and disabled SDK retries for google-genai (AUD-23)."""
     kwargs: dict[str, Any] = {"timeout": timeout_ms}
     retry_cls = getattr(types, "HttpRetryOptions", None)
@@ -151,7 +151,7 @@ def _build_gemini_http_options(timeout_ms: int = 10_000) -> types.HttpOptions:
 
 class LLMClient:
     OVERALL_DEADLINE_SECONDS = 15.0
-    PER_PROVIDER_TIMEOUT_SECONDS = 10.0
+    PER_PROVIDER_TIMEOUT_SECONDS = 7.0
 
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -191,6 +191,8 @@ class LLMClient:
             if settings.nvidia_nim_api_key
             else None
         )
+        if self._nim is None:
+            logger.warning("NVIDIA NIM fallback client NOT initialized (NVIDIA_NIM_API_KEY not set)")
         self._nim_schema = AgentDecision.model_json_schema()
         self._nim_extract_schema = AgentExtraction.model_json_schema()
         self._nim_verbalize_schema = VerbalizedReply.model_json_schema()

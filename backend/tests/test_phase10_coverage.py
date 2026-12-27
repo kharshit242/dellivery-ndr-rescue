@@ -113,10 +113,18 @@ def test_outbox_effects_all_actions():
         payload={"line1": "Flat 9, Park", "city": "Mumbai", "pincode": "400013"},
     )
     assert s.address_line1 == "Flat 9, Park" and s.address_city == "Mumbai" and s.address_pincode == "400013"
+    assert s.resolution_status == "active" and s.final_action == "address_update" and c.status == "active"
 
     s, c = _pair()
     apply_tms_write_outcome(shipment=s, conv=c, action_type="prepaid", payload={})
-    assert s.payment_mode == "PREPAID" and s.resolution_status == "rescued"
+    assert s.payment_mode == "PREPAID" and s.resolution_status == "active" and s.final_action == "prepaid" and c.status == "active"
+
+    # Once already rescued (re-attempt booked), subsequent address/prepaid update preserves rescued status
+    s, c = _pair()
+    s.resolution_status = "rescued"
+    s.final_action = "reattempt"
+    apply_tms_write_outcome(shipment=s, conv=c, action_type="prepaid", payload={})
+    assert s.payment_mode == "PREPAID" and s.resolution_status == "rescued" and s.final_action == "reattempt"
 
     s, c = _pair()
     apply_tms_write_outcome(shipment=s, conv=c, action_type="rto", payload={"reason": "cancel"})
@@ -404,8 +412,9 @@ async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
             # 3. Ops filters, detail, metrics, eval-report, takeover, reply, voice preview, brands, manual actions
             assert (await client.get("/api/ops/auth/me", headers=ops_hdr)).status_code == 200
             assert (await client.get("/api/ops/eval-report", headers=ops_hdr)).status_code == 200
-            assert (await client.get("/api/ops/metrics", headers=ops_hdr)).json()["rescued"] == 1
-            assert (await client.get("/api/ops/shipments?status=resolved&reason_code=COD_NOT_READY&brand=Wakefit&language=en&contact_state=contacted", headers=ops_hdr)).json()["total_matching"] == 1
+            # Prepaid-only update keeps NDR active (not overstated as rescued until re-attempt is booked)
+            assert (await client.get("/api/ops/metrics", headers=ops_hdr)).json()["rescued"] == 0
+            assert (await client.get("/api/ops/shipments?status=active&reason_code=COD_NOT_READY&brand=Wakefit&language=en&contact_state=contacted", headers=ops_hdr)).json()["total_matching"] == 1
             assert (await client.get("/api/ops/shipments/DLV-E2E1", headers=ops_hdr)).status_code == 200
             assert (await client.post(f"/api/ops/conversations/{cid}/takeover", headers=ops_hdr, json={"mode": "human"})).status_code == 200
             assert (await client.post(f"/api/ops/conversations/{cid}/reply", headers=ops_hdr, json={"text": "Link sent!"})).status_code == 200
@@ -419,6 +428,7 @@ async def test_ops_and_chat_routes_end_to_end(sf, monkeypatch):
             if tomorrow.weekday() == 6:
                 tomorrow += timedelta(days=1)
             assert (await client.post("/api/ops/shipments/DLV-E2E1/manual-action", headers=ops_hdr, json={"action": "reattempt", "date": tomorrow.isoformat(), "slot": "evening"})).status_code == 200
+            assert (await client.get("/api/ops/metrics", headers=ops_hdr)).json()["rescued"] == 1
             assert (await client.post("/api/ops/shipments/DLV-E2E1/manual-action", headers=ops_hdr, json={"action": "address_update", "line1": "Flat 9, Park", "landmark": "SBI ATM", "pincode": "411021"})).status_code == 200
             assert (await client.post("/api/ops/shipments/DLV-E2E1/manual-action", headers=ops_hdr, json={"action": "prepaid"})).status_code == 200
             assert (await client.post("/api/ops/shipments/DLV-E2E1/manual-action", headers=ops_hdr, json={"action": "rto", "reason": "Manual test"})).status_code == 200

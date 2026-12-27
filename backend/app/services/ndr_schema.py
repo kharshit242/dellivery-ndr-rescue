@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class NDRPayload(BaseModel):
     """Strict ingestion schema for TMS poller and webhook NDR payloads (AUD-04)."""
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
     awb: str
     ndr_id: str | None = None

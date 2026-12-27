@@ -213,6 +213,10 @@ export function humanizeTimelineEvent(ev: TimelineItem): {
       return { title: "AI Outreach Sent", summary: cleanSummary, tone: "sky" };
     case "customer_replied":
       return { title: "Customer Replied", summary: cleanSummary, tone: "sky" };
+    case "agent_replied":
+      return { title: "AI Replied", summary: cleanSummary, tone: "sky" };
+    case "action_proposed":
+      return { title: "Action Proposed", summary: cleanSummary, tone: "violet" };
     case "pincode_checked": {
       const ok = Boolean(d.valid) && Boolean(d.serviceable);
       const pin = String(d.pincode || "");

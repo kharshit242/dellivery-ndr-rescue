@@ -45,6 +45,26 @@ LOCALIZED_SLOTS: dict[str, dict[str, str]] = {
     "ta": {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"},
 }
 
+LOCALIZED_WEEKDAYS: dict[str, tuple[str, ...]] = {
+    "en": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+    "hinglish": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+    "hi": ("सोम", "मंगल", "बुध", "गुरु", "शुक्र", "शनि", "रवि"),
+    "ta": ("திங்கள்", "செவ்வாய்", "புதன்", "வியாழன்", "வெள்ளி", "சனி", "ஞாயிறு"),
+}
+
+LOCALIZED_MONTHS: dict[str, tuple[str, ...]] = {
+    "en": ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
+    "hinglish": ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
+    "hi": (
+        "जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून",
+        "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर",
+    ),
+    "ta": (
+        "ஜனவரி", "பிப்ரவரி", "மார்ச்", "ஏப்ரல்", "மே", "ஜூன்",
+        "ஜூலை", "ஆகஸ்ட்", "செப்டம்பர்", "அக்டோபர்", "நவம்பர்", "டிசம்பர்",
+    ),
+}
+
 GROUNDING_BUNDLE: dict[str, dict[str, str]] = {
     "address_fee": {
         "en": "There is no extra charge for updating your delivery address within a serviceable pincode.",
@@ -96,11 +116,19 @@ class TurnOutcome:
     escalate_to_ops: bool = False
 
 
-def format_date_with_weekday(date_iso: str) -> str:
-    """Formats '2026-12-29' as 'Tue, 29 Dec' so customers can catch wrong-day bookings immediately."""
+def format_short_date(d: date, lang: str = "en") -> str:
+    """Formats a date using localized weekday and month names for en/hinglish/hi/ta."""
+    key = lang if lang in LOCALIZED_WEEKDAYS else "en"
+    wd = LOCALIZED_WEEKDAYS[key][d.weekday()]
+    mo = LOCALIZED_MONTHS[key][d.month - 1]
+    return f"{wd}, {d.day} {mo}"
+
+
+def format_date_with_weekday(date_iso: str, lang: str = "en") -> str:
+    """Formats '2026-12-29' with localized weekday and month so customers catch wrong-day bookings immediately."""
     try:
         d = date.fromisoformat((date_iso or "").strip()[:10])
-        return f"{d.strftime('%a')}, {d.day} {d.strftime('%b')}"
+        return format_short_date(d, lang)
     except ValueError:
         return date_iso
 
@@ -251,7 +279,7 @@ VERBALIZE_SYSTEM_PROMPT = f"""You are Stage 2 (grounded WhatsApp reply writer) f
 STRICT GROUNDING RULES:
 1. Mirror `language` EXACTLY:
    - 'en' -> English only (no Devanagari or Tamil)
-   - 'hinglish' -> Roman-script Hindi/English mix (no Devanagari or Tamil)
+   - 'hinglish' -> Natural Roman-script Hindi grammar throughout (no Devanagari or Tamil). Every sentence — including the opening apology or lead-in — MUST be written in Roman Hindi/Hinglish (e.g., "Maafi chahte hain", "Kripya neeche apna address check karein"). NEVER open with a pure English sentence like "Sincere apologies for the inconvenience." or "Please review your details below."
    - 'hi' -> Hindi in Devanagari script ONLY
    - 'ta' -> Tamil in Tamil script ONLY
 2. Match `brand_tone` using its style guide:
@@ -362,7 +390,7 @@ def slot_passed_reply(
     slot: str | None, open_today: list[str], valid_dates: list[date], today: date, lang: str
 ) -> str:
     future_dates = [d for d in valid_dates if d > today]
-    dates_str = ", ".join(d.strftime("%a %d %b") for d in (future_dates or valid_dates))
+    dates_str = ", ".join(format_short_date(d, lang) for d in (future_dates or valid_dates))
     if open_today:
         slot_labels = LOCALIZED_SLOTS[lang]
         open_str = ", ".join(slot_labels.get(s, s) for s in open_today)
@@ -388,7 +416,7 @@ def pick_date_slot_reply(
     validation_reason: str | None = None,
     escalation_contact: str | None = None,
 ) -> str:
-    dates_str = ", ".join(d.strftime("%a %d %b") for d in valid_dates)
+    dates_str = ", ".join(format_short_date(d, lang) for d in valid_dates)
     prefix = ""
     if validation_reason == "out_of_window":
         prefix = {
@@ -450,7 +478,7 @@ def confirm_reattempt_summary(date_iso: str, slot: str, sunday_shifted: bool, la
             "hi": "ध्यान दें: रविवार को डिलीवरी नहीं होती, इसलिए सोमवार चुना गया है।",
             "ta": "குறிப்பு: ஞாயிற்றுக்கிழமை டெலிவரி இல்லை, எனவே திங்கட்கிழமைக்கு மாற்றப்பட்டுள்ளது.",
         }[lang])
-    lines.append(f"{format_date_with_weekday(date_iso)} ({slot_label})")
+    lines.append(f"{format_date_with_weekday(date_iso, lang)} ({slot_label})")
     return lines
 
 
@@ -754,8 +782,50 @@ def tms_write_rejected_reply(action: str, support_contact: str, lang: str) -> st
     }[lang]
 
 
+def offer_reattempt_after_update_prompt(valid_dates: list[date], lang: str) -> str:
+    dates_str = ", ".join(format_short_date(d, lang) for d in valid_dates)
+    return {
+        "en": f"Now which delivery date ({dates_str} — no Sundays) and slot (morning, afternoon, or evening) would you like me to book?",
+        "hinglish": f"Ab delivery ke liye kaunsi date ({dates_str} — Sunday nahi) aur slot (subah, dopahar, ya shaam) book karein?",
+        "hi": f"अब डिलीवरी के लिए कृपया कोई तारीख ({dates_str} — रविवार छोड़कर) और समय (सुबह, दोपहर या शाम) बताएं।",
+        "ta": f"இப்போது டெலிவரிக்கு எந்த தேதி ({dates_str} — ஞாயிறு தவிர) மற்றும் நேரம் (காலை, மதியம் அல்லது மாலை) வேண்டும் எனத் தெரிவிக்கவும்.",
+    }[lang]
+
+
+def already_booked_reply(
+    action: str | None,
+    brand: str,
+    lang: str,
+    *,
+    date_iso: str | None = None,
+    slot: str | None = None,
+) -> str:
+    if action == "rto":
+        return {
+            "en": f"Your order is already marked for return to {brand}.",
+            "hinglish": f"Aapka order pehle hi {brand} ko return (RTO) mark ho chuka hai.",
+            "hi": f"आपका ऑर्डर पहले ही {brand} को वापस (रिटर्न) करने के लिए दर्ज हो चुका है।",
+            "ta": f"உங்கள் ஆர்டர் ஏற்கனவே {brand}-க்கு திருப்பி அனுப்பப் பதிவு செய்யப்பட்டுள்ளது.",
+        }[lang]
+    if date_iso and slot:
+        date_lbl = format_date_with_weekday(date_iso, lang)
+        slot_lbl = LOCALIZED_SLOTS.get(lang, LOCALIZED_SLOTS["en"]).get(slot, slot)
+        return {
+            "en": f"You're already booked for {date_lbl} ({slot_lbl}).",
+            "hinglish": f"Aapki delivery pehle hi {date_lbl} ({slot_lbl}) ke liye book ho chuki hai.",
+            "hi": f"आपकी डिलीवरी पहले ही {date_lbl} ({slot_lbl}) के लिए तय हो चुकी है।",
+            "ta": f"உங்கள் டெலிவரி ஏற்கனவே {date_lbl} ({slot_lbl}) அன்று பதிவு செய்யப்பட்டுள்ளது.",
+        }[lang]
+    return {
+        "en": "Your delivery re-attempt is already booked.",
+        "hinglish": "Aapki delivery re-attempt pehle hi book ho chuki hai.",
+        "hi": "आपकी दोबारा डिलीवरी पहले ही तय हो चुकी है।",
+        "ta": "உங்கள் மறுடெலிவரி ஏற்கனவே பதிவு செய்யப்பட்டுள்ளது.",
+    }[lang]
+
+
 def followup_reattempt_prompt(date_iso: str, slot: str, lang: str) -> str:
-    date_lbl = format_date_with_weekday(date_iso)
+    date_lbl = format_date_with_weekday(date_iso, lang)
     slot_lbl = LOCALIZED_SLOTS.get(lang, LOCALIZED_SLOTS["en"]).get(slot, slot)
     return {
         "en": f"Would you also like me to schedule delivery for {date_lbl} ({slot_lbl})? Reply YES to confirm.",
@@ -769,7 +839,7 @@ def committed_action_reply(
     action: str, pending: dict[str, Any], brand: str, pay_link: str, lang: str
 ) -> str:
     if action == "reattempt":
-        date_lbl = format_date_with_weekday(str(pending["date"]))
+        date_lbl = format_date_with_weekday(str(pending["date"]), lang)
         slot_lbl = LOCALIZED_SLOTS.get(lang, LOCALIZED_SLOTS["en"]).get(
             str(pending["slot"]), str(pending["slot"])
         )
